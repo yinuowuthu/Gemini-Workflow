@@ -14,6 +14,7 @@ const CHANNEL_PRESETS = [
 ];
 
 const RECOMMENDED_MODELS = {
+  'antigravity-native': ['Claude Opus 5.5 (High)', 'Claude Sonnet 5.5 (High)', 'Gemini 4 Neon (High)', 'Gemini 4 Neon (Medium)'],
   paratera: ['DeepSeek-V4.1-Flash-1017', 'Kimi-K3.1-Pro'],
   'openai-codex-cli': ['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-5.6-sol'],
 };
@@ -135,6 +136,7 @@ function applyServerData(data) {
   }
   if (Array.isArray(data.nativeModels) && data.nativeModels.length > 0) {
     state.nativeModels = [...data.nativeModels];
+    state.channelModels['antigravity-native'] = [...data.nativeModels];
   }
   state.draftKeys = {};
   state.clearKeys = {};
@@ -188,7 +190,7 @@ async function fetchModelsForChannel(channelId, silent = false) {
 
 async function prefetchAllConfiguredChannels() {
   const targets = Object.entries(state.channels)
-    .filter(([, ch]) => ch.type === 'openai-codex-cli' || ch.hasApiKey)
+    .filter(([, ch]) => ch.type === 'antigravity-native' || ch.type === 'openai-codex-cli' || ch.hasApiKey)
     .map(([id]) => id);
   // Keep concurrency <= 2 to stay within host in-flight limits
   for (let i = 0; i < targets.length; i += 2) {
@@ -235,6 +237,11 @@ async function saveAll(reset = false) {
             ...(state.draftKeys[id]?.trim() ? { apiKey: state.draftKeys[id].trim() } : {}),
             ...(state.clearKeys[id] ? { clearApiKey: true } : {}),
           };
+        } else if (ch.type === 'antigravity-native') {
+          channelsPayload[id] = {
+            type: 'antigravity-native',
+            label: ch.label || 'Antigravity 原生模型（无需 API Key）',
+          };
         } else {
           channelsPayload[id] = {
             type: 'openai-codex-cli',
@@ -279,9 +286,11 @@ async function testChannel(channelId) {
     const data = parseToolResult(res);
     if (data.ok) {
       const detail =
-        ch?.type === 'openai-codex-cli'
-          ? `${data.version || 'codex'} · ${data.loginStatus || '已登录'} (${data.latencyMs}ms)`
-          : `${data.model} 返回 "${data.reply}" (${data.latencyMs}ms)`;
+        ch?.type === 'antigravity-native'
+          ? `${data.reply || '可用'} (${data.latencyMs}ms)`
+          : ch?.type === 'openai-codex-cli'
+            ? `${data.version || 'codex'} · ${data.loginStatus || '已登录'} (${data.latencyMs}ms)`
+            : `${data.model} 返回 "${data.reply}" (${data.latencyMs}ms)`;
       state.testResults[channelId] = { ok: true, text: `连通正常：${detail}` };
     } else {
       state.testResults[channelId] = {
@@ -348,7 +357,7 @@ function addCustomChannel() {
 }
 
 function removeCustomChannel(id) {
-  if (id === 'paratera' || id === 'openai-codex-cli') return;
+  if (id === 'antigravity-native' || id === 'paratera' || id === 'openai-codex-cli') return;
   const usedBy = Object.entries(state.roles)
     .filter(([, r]) => r.channel === id)
     .map(([k]) => k);
@@ -405,7 +414,7 @@ function render() {
     .map((id) => {
       const ch = state.channels[id];
       const testRes = state.testResults[id];
-      const isBuiltin = id === 'paratera' || id === 'openai-codex-cli';
+      const isBuiltin = id === 'antigravity-native' || id === 'paratera' || id === 'openai-codex-cli';
       const fetchedCount = (state.channelModels[id] || []).length;
       const isLoadingModels = Boolean(state.modelLoading[id]);
       const modelErr = state.modelErrors[id];
@@ -458,6 +467,28 @@ function render() {
                 <span>保存时清除当前渠道已存密钥</span>
               </label>
             ` : ''}
+            ${errHtml}
+            ${testHtml}
+          </div>
+        `;
+      }
+
+      if (ch.type === 'antigravity-native') {
+        return `
+          <div class="card">
+            <div class="card-head">
+              <div class="head-left">
+                <strong>${esc(ch.label || id)}</strong>
+                <code class="tag">${esc(id)}</code>
+                <span class="badge badge-host">宿主原生 · 免 Key</span>
+                ${modelsBadge}
+              </div>
+              <div class="actions">
+                <button class="btn btn-sm" data-action="fetch-models" data-ch="${esc(id)}" ${state.busy || isLoadingModels ? 'disabled' : ''}>刷新模型</button>
+                <button class="btn btn-sm" data-action="test" data-ch="${esc(id)}" ${state.busy ? 'disabled' : ''}>检测状态</button>
+              </div>
+            </div>
+            <p class="subtitle" style="margin:0">直接使用当前 Antigravity 账号内置的 Claude 5.5 / Gemini 4 / Orchestrator 等模型（由宿主会话或子代理运行）。</p>
             ${errHtml}
             ${testHtml}
           </div>

@@ -47,6 +47,10 @@ export const ANTIGRAVITY_NATIVE_MODELS = Object.freeze([
 ]);
 
 export const DEFAULT_CHANNELS = Object.freeze({
+  'antigravity-native': Object.freeze({
+    type: 'antigravity-native',
+    label: 'Antigravity 原生模型（无需 API Key）',
+  }),
   paratera: Object.freeze({
     type: 'openai-compatible',
     label: 'Paratera（默认）',
@@ -92,6 +96,9 @@ export function createDefaultSettings(env = process.env) {
   return {
     version: 1,
     channels: {
+      'antigravity-native': {
+        ...DEFAULT_CHANNELS['antigravity-native'],
+      },
       paratera: {
         ...DEFAULT_CHANNELS.paratera,
         baseUrl: env.PARATERA_BASE_URL || DEFAULT_CHANNELS.paratera.baseUrl,
@@ -214,12 +221,20 @@ export function normalizeAndValidateSettings(raw, existing = null, env = process
         codexPath: String(ch.codexPath || '').trim(),
         reasoningEffort: effort,
       };
+    } else if (type === 'antigravity-native') {
+      outChannels[id] = {
+        type: 'antigravity-native',
+        label: String(ch.label || DEFAULT_CHANNELS['antigravity-native'].label).trim().slice(0, 64),
+      };
     } else {
       throw cfgErr('EINVALIDCONFIG', `channel "${id}" has unsupported type "${type}"`);
     }
   }
 
-  // Ensure built-in channels always exist if user didn't pass any
+  // Always ensure built-in antigravity-native channel is available even when migrating older settings.json
+  if (!outChannels['antigravity-native']) {
+    outChannels['antigravity-native'] = { ...defaults.channels['antigravity-native'] };
+  }
   if (Object.keys(outChannels).length === 0) {
     Object.assign(outChannels, defaults.channels);
   }
@@ -304,6 +319,11 @@ export async function sanitizeSettingsForUi(settings, env = process.env) {
         hasApiKey: Boolean(resolved.key),
         apiKeySource: resolved.source,
         apiKeyPreview: maskSecret(resolved.key),
+      };
+    } else if (ch.type === 'antigravity-native') {
+      channels[id] = {
+        type: ch.type,
+        label: ch.label,
       };
     } else {
       channels[id] = {

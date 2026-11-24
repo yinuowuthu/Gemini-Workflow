@@ -527,6 +527,11 @@ export function createFormationService({
         baseUrl: reviewChannel.baseUrl,
         fetchImpl,
       });
+    } else if (reviewChannel.type === 'antigravity-native') {
+      throw fail(
+        'ENATIVEHOST',
+        `Review 角色当前路由到 Antigravity 原生模型（${reviewRole.model}），无法由外部 MCP 进程直接调用；请在 Formation Settings 中将 Review 切换为 openai-codex-cli 或任意 OpenAI 兼容 API 渠道。`
+      );
     } else {
       throw fail('EPROVIDER', `unsupported review channel type "${reviewChannel.type}"`);
     }
@@ -774,6 +779,21 @@ export function createFormationService({
       throw fail('EINVALIDARGS', `unknown channel "${id}"`);
     }
     const t0 = Date.now();
+    if (ch.type === 'antigravity-native') {
+      const models = await listAntigravityNativeModels({
+        env,
+        fallback: (await sanitizeSettingsForUi(settings, env)).nativeModels,
+        fetchImpl,
+      });
+      return {
+        ok: true,
+        channelId: id,
+        type: ch.type,
+        latencyMs: Date.now() - t0,
+        count: models.length,
+        reply: `共 ${models.length} 个 Antigravity 原生模型可用（无需 API Key）`,
+      };
+    }
     if (ch.type === 'openai-codex-cli') {
       const probe = await probeCodexCli({ codexBin: ch.codexPath || env.CODEX_CLI_PATH, env });
       return {
@@ -817,6 +837,15 @@ export function createFormationService({
     const ch = settings.channels?.[id];
     if (!ch) {
       throw fail('EINVALIDARGS', `unknown channel "${id}"`);
+    }
+    if (ch.type === 'antigravity-native') {
+      const view = await sanitizeSettingsForUi(settings, env);
+      const models = await listAntigravityNativeModels({
+        env,
+        fallback: view.nativeModels,
+        fetchImpl,
+      });
+      return { ok: true, channelId: id, models, count: models.length, source: 'antigravity-ls' };
     }
     if (ch.type === 'openai-codex-cli') {
       const models = await listCodexLocalModels();

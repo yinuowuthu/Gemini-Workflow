@@ -529,6 +529,13 @@ export function createGenerate({
       });
     }
 
+    if (channelCfg.type === 'antigravity-native') {
+      throw providerErr(
+        'ENATIVEHOST',
+        `角色 "${role}" 当前路由到 Antigravity 原生模型（${model}），需由 Antigravity 主会话/子代理执行；如需由 formation_run 自动隔离调度，请在 Formation Settings 中将其切换为 Paratera / OpenAI 兼容 API 或 Codex CLI 渠道。`
+      );
+    }
+
     throw providerErr('EPROVIDER', `unsupported channel type "${channelCfg.type}"`);
   };
 }
