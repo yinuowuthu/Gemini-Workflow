@@ -26,6 +26,8 @@ import {
   callCodexCli,
   callOpenAICompatible,
   createGenerate,
+  listCodexLocalModels,
+  listOpenAICompatibleModels,
   probeCodexCli,
 } from './providers.mjs';
 
@@ -802,6 +804,27 @@ export function createFormationService({
     };
   }
 
+  async function listChannelModels({ channelId } = {}) {
+    const settings = await loadSettings(env);
+    const id = String(channelId || '').trim();
+    const ch = settings.channels?.[id];
+    if (!ch) {
+      throw fail('EINVALIDARGS', `unknown channel "${id}"`);
+    }
+    if (ch.type === 'openai-codex-cli') {
+      const models = await listCodexLocalModels();
+      return { ok: true, channelId: id, models, source: 'codex-local' };
+    }
+    const { key } = await resolveChannelApiKey(id, ch, env);
+    const models = await listOpenAICompatibleModels({
+      channelId: id,
+      baseUrl: ch.baseUrl,
+      apiKey: key,
+      fetchImpl,
+    });
+    return { ok: true, channelId: id, models, count: models.length, source: 'api' };
+  }
+
   return {
     planLock,
     executeRun,
@@ -813,6 +836,7 @@ export function createFormationService({
     getSettingsView,
     saveUserSettings,
     testChannel,
+    listChannelModels,
   };
 }
 
@@ -985,6 +1009,7 @@ const TOOL_DEFINITIONS = [
       properties: {
         channels: { type: 'object' },
         roles: { type: 'object' },
+        hostRoles: { type: 'object' },
         reset: { type: 'boolean' },
       },
     },
@@ -999,6 +1024,18 @@ const TOOL_DEFINITIONS = [
       properties: {
         channelId: { type: 'string' },
         model: { type: 'string' },
+      },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'formation_settings_models',
+    description: 'App-only: fetch available models from a configured channel (/v1/models or local Codex CLI).',
+    inputSchema: {
+      type: 'object',
+      required: ['channelId'],
+      properties: {
+        channelId: { type: 'string' },
       },
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -1110,6 +1147,7 @@ function startStdioServer() {
         else if (name === 'formation_settings' || name === 'formation_settings_get') out = await svc.getSettingsView();
         else if (name === 'formation_settings_save') out = await svc.saveUserSettings(args);
         else if (name === 'formation_settings_test') out = await svc.testChannel(args);
+        else if (name === 'formation_settings_models') out = await svc.listChannelModels(args);
         else throw fail('EUNKNOWNTOOL', `unknown tool "${name}"`);
 
         if (!isNotification) {

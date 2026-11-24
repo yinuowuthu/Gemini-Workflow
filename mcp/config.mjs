@@ -9,6 +9,21 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const ROLES = Object.freeze(['code', 'write', 'research', 'figure', 'review']);
+export const HOST_ROLES = Object.freeze(['plan', 'report']);
+
+export const DEFAULT_HOST_ROLES = Object.freeze({
+  plan: Object.freeze({ channel: 'antigravity-native', model: 'Claude Opus 4.6' }),
+  report: Object.freeze({ channel: 'antigravity-native', model: 'Gemini 4 Pro' }),
+});
+
+export const ANTIGRAVITY_NATIVE_MODELS = Object.freeze([
+  'Claude Opus 4.6',
+  'Claude Sonnet 4.6',
+  'Gemini 4 Pro',
+  'Gemini 4 Neon (High)',
+  'Gemini 4 Neon (Medium)',
+  'Gemini 4 Flash',
+]);
 
 export const DEFAULT_CHANNELS = Object.freeze({
   paratera: Object.freeze({
@@ -74,6 +89,10 @@ export function createDefaultSettings(env = process.env) {
       research: { ...DEFAULT_ROLE_ASSIGNMENTS.research },
       figure: { ...DEFAULT_ROLE_ASSIGNMENTS.figure },
       review: { ...DEFAULT_ROLE_ASSIGNMENTS.review },
+    },
+    hostRoles: {
+      plan: { ...DEFAULT_HOST_ROLES.plan },
+      report: { ...DEFAULT_HOST_ROLES.report },
     },
   };
 }
@@ -199,10 +218,22 @@ export function normalizeAndValidateSettings(raw, existing = null, env = process
     outRoles[role] = { channel, model };
   }
 
+  const outHostRoles = {};
+  const rawHostRoles = input.hostRoles && typeof input.hostRoles === 'object' ? input.hostRoles : prev.hostRoles;
+  for (const hr of HOST_ROLES) {
+    const r = rawHostRoles?.[hr] || prev.hostRoles?.[hr] || defaults.hostRoles[hr];
+    const model = String(r?.model || '').trim() || defaults.hostRoles[hr].model;
+    outHostRoles[hr] = {
+      channel: 'antigravity-native',
+      model: model.slice(0, 128),
+    };
+  }
+
   return {
     version: 1,
     channels: outChannels,
     roles: outRoles,
+    hostRoles: outHostRoles,
   };
 }
 
@@ -267,5 +298,7 @@ export async function sanitizeSettingsForUi(settings, env = process.env) {
     settingsFile: getSettingsFilePath(env),
     channels,
     roles: settings.roles,
+    hostRoles: settings.hostRoles || createDefaultSettings(env).hostRoles,
+    nativeModels: [...ANTIGRAVITY_NATIVE_MODELS],
   };
 }

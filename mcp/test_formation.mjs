@@ -316,6 +316,7 @@ test('MCP stdio JSON-RPC handshake and tools/list over real child process', asyn
         'formation_settings_get',
         'formation_settings_save',
         'formation_settings_test',
+        'formation_settings_models',
       ]
     );
     const resources = responses[2].result.resources;

@@ -181,6 +181,68 @@ export async function callOpenAICompatible({
 // Backward-compatible alias
 export const callParatera = callOpenAICompatible;
 
+const BUILTIN_CODEX_MODELS = [
+  'gpt-6.2-sol',
+  'gpt-6.1-sol',
+  'gpt-6-astra',
+  'gpt-5.6-sol',
+  'gpt-5.6-terra',
+  'gpt-5.6-luna',
+];
+
+export async function listOpenAICompatibleModels({
+  channelId = 'paratera',
+  baseUrl,
+  apiKey,
+  fetchImpl = globalThis.fetch,
+}) {
+  if (!apiKey || apiKey === '${PARATERA_API_KEY}') {
+    throw providerErr('EAUTH', `渠道 "${channelId}" 未配置 API Key，无法拉取可用模型列表。`);
+  }
+  const url = `${baseUrl.replace(/\/+$/, '')}/models`;
+  let res;
+  try {
+    res = await fetchImpl(url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+  } catch (e) {
+    throw providerErr('ETRANSPORT', `拉取 ${channelId} 模型列表网络失败：${e.message}`);
+  }
+  const raw = await res.text();
+  if (!res.ok) {
+    throw providerErr('EPROVIDER', `拉取 ${channelId} 模型列表失败 (HTTP ${res.status}): ${raw.slice(0, 200)}`);
+  }
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw providerErr('EPROVIDER', `${channelId} /models 返回非 JSON`);
+  }
+  const items = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [];
+  const ids = [...new Set(items.map((x) => (typeof x === 'string' ? x : x?.id || x?.slug || '')).filter(Boolean))].sort(
+    (a, b) => a.localeCompare(b)
+  );
+  return ids;
+}
+
+export async function listCodexLocalModels() {
+  const found = new Set(BUILTIN_CODEX_MODELS);
+  try {
+    const cachePath = path.join(os.homedir(), '.codex', 'models_cache.json');
+    const raw = await fs.readFile(cachePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    for (const m of parsed?.models || []) {
+      if (m?.slug && m?.visibility !== 'hide') {
+        found.add(String(m.slug));
+      }
+    }
+  } catch {
+    /* fallback to built-in list */
+  }
+  return [...found];
+}
+
 export function resolveCodexBin(codexBin, env = process.env) {
   if (codexBin && String(codexBin).trim()) return String(codexBin).trim();
   if (env.CODEX_CLI_PATH && String(env.CODEX_CLI_PATH).trim()) return String(env.CODEX_CLI_PATH).trim();
