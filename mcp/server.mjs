@@ -22,7 +22,8 @@ import {
   sanitizeSettingsForUi,
   saveSettings,
 } from './config.mjs';
-import { preflightPlanInputs, runPlan, validatePlan } from './core.mjs';
+import { DEFAULT_LIMITS, preflightPlanInputs, runPlan, validatePlan } from './core.mjs';
+export { DEFAULT_LIMITS };
 import {
   REVIEW_OUTPUT_SCHEMA,
   WORKER_SYSTEM,
@@ -38,22 +39,6 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SETTINGS_APP_URI = 'ui://gemini-workflow/settings.html';
 const SETTINGS_HTML_PATH = path.join(__dirname, 'ui', 'settings.html');
-
-export const DEFAULT_LIMITS = Object.freeze({
-  maxNodes: 8,
-  concurrency: 4,
-  maxCalls: 12,
-  maxInputBytesPerCall: 163840,
-  maxTotalInputBytes: 655360,
-  maxOutputTokensPerCall: 8192,
-  maxTotalReservedOutputTokens: 98304,
-  maxArtifactBytes: 65536,
-  maxTaskArtifactBytes: 131072,
-  callTimeoutMs: 150000,
-  runTimeoutMs: 600000,
-  maxRepairs: 1,
-  maxSummaryChars: 2000,
-});
 
 const RUN_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const RESERVED_WIN_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)$/i;

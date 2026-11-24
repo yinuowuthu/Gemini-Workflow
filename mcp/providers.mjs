@@ -224,9 +224,17 @@ export async function callOpenAICompatible({
   const text = choice?.message?.content;
   if (typeof text !== 'string' || !text.trim()) {
     if (finishReason === 'length') {
+      const compTok = data?.usage?.completion_tokens;
+      const reasTok = data?.usage?.completion_tokens_details?.reasoning_tokens;
+      const hasReasoning = Boolean(choice?.message?.reasoning_content);
+      const diag = [
+        Number.isFinite(compTok) ? `completion_tokens=${compTok}` : null,
+        Number.isFinite(reasTok) ? `reasoning_tokens=${reasTok}` : null,
+        `hasReasoning=${hasReasoning}`,
+      ].filter(Boolean).join(', ');
       throw providerErr(
         'ETRUNCATED',
-        `${channelId} 输出达到 max_tokens (${maxTokens}) 上限且正文为空（可能推理过程耗尽输出额度），请拆分节点或精简输出要求。`
+        `${channelId} 输出达到 max_tokens (${maxTokens}) 上限且正文为空（${diag}；可能推理过程耗尽输出额度），请拆分节点或精简输出要求。`
       );
     }
     throw providerErr(

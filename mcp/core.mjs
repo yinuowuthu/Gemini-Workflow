@@ -18,17 +18,20 @@ import path from 'node:path';
 const ROLES = ['code', 'write', 'research', 'figure', 'review'];
 const FORMATS = ['text', 'json', 'python', 'svg'];
 
-const DEFAULT_LIMITS = Object.freeze({
+const MAX_CALLS = 12;
+const MAX_OUTPUT_TOKENS_PER_CALL = 32768;
+
+export const DEFAULT_LIMITS = Object.freeze({
   maxNodes: 8,
   concurrency: 4,
-  maxCalls: 12,
+  maxCalls: MAX_CALLS,
   maxInputBytesPerCall: 163840,
   maxTotalInputBytes: 655360,
-  maxOutputTokensPerCall: 8192,
-  maxTotalReservedOutputTokens: 98304,
+  maxOutputTokensPerCall: MAX_OUTPUT_TOKENS_PER_CALL,
+  maxTotalReservedOutputTokens: MAX_CALLS * MAX_OUTPUT_TOKENS_PER_CALL,
   maxArtifactBytes: 65536,
   maxTaskArtifactBytes: 131072,
-  callTimeoutMs: 150000,
+  callTimeoutMs: 300000,
   runTimeoutMs: 600000,
   maxRepairs: 1,
   maxSummaryChars: 2000,
@@ -1152,6 +1155,12 @@ export async function runPlan(plan, options) {
             finishReason,
             usage: persistableUsage(raw && raw.usage),
           });
+          if (finishReason === 'length') {
+            throw err(
+              'ETRUNCATED',
+              `model output truncated at maxOutputTokensPerCall (${limits.maxOutputTokensPerCall}); split this task into smaller nodes instead of retrying`
+            );
+          }
           let parsed = null;
           let rejection = null;
           try {
@@ -1160,12 +1169,6 @@ export async function runPlan(plan, options) {
             rejection = e;
           }
           if (rejection) {
-            if (finishReason === 'length') {
-              throw err(
-                'ETRUNCATED',
-                `model output truncated at maxOutputTokensPerCall (${limits.maxOutputTokensPerCall}); split this task into smaller nodes instead of retrying`
-              );
-            }
             node.error = { code: 'EACCEPT', message: rejection.message };
             if (node.repairs < limits.maxRepairs) {
               node.repairs += 1;

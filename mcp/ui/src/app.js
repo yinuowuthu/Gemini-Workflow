@@ -166,7 +166,7 @@ let state = {
   dashWorkspaceInput: '',
   dashRecentWorkspaces: [],
   dashRecentRuns: [],
-  dashSelectedRunId: '',
+  dashPinnedRunId: '',
   dashRun: null,
   dashShowArchived: false,
   dashFingerprint: '',
@@ -181,6 +181,7 @@ let state = {
 
 let pollTimer = null;
 let copyTimer = null;
+let dashboardRead = null;
 
 function esc(str) {
   return String(str ?? '')
@@ -214,11 +215,17 @@ function markSettingsDirty() {
   }
 }
 
-function isUserEditing() {
-  const el = document.activeElement;
-  if (!el) return false;
-  const tag = el.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+function canPollDashboard() {
+  return (
+    state.dashAutoRefresh &&
+    state.activeTab === 'dashboard' &&
+    !document.hidden &&
+    !document.activeElement?.matches('#dash-ws-input, [data-repair-text]')
+  );
+}
+
+function pollDashboard() {
+  if (canPollDashboard()) void refreshDashboard(true);
 }
 
 function applyServerData(data) {
@@ -294,6 +301,10 @@ async function prefetchAllConfiguredChannels() {
 }
 
 async function refreshDashboard(silent = false) {
+  if (silent && dashboardRead) return;
+  dashboardRead?.abort();
+  const request = new AbortController();
+  dashboardRead = request;
   if (!silent) {
     state.dashLoading = true;
     render();
@@ -301,8 +312,12 @@ async function refreshDashboard(silent = false) {
   try {
     const args = {};
     if (state.dashWorkspace) args.workspaceRoot = state.dashWorkspace;
-    if (state.dashSelectedRunId) args.runId = state.dashSelectedRunId;
-    const res = await app.callServerTool({ name: 'formation_dashboard_get', arguments: args });
+    if (state.dashPinnedRunId) args.runId = state.dashPinnedRunId;
+    const res = await app.callServerTool(
+      { name: 'formation_dashboard_get', arguments: args },
+      { signal: request.signal, timeout: 10_000 }
+    );
+    if (dashboardRead !== request || (silent && !canPollDashboard())) return;
     const data = parseToolResult(res);
     if (data.ok === false) {
       if (!silent) setBanner('error', data.error?.message || '读取编队状态失败');
@@ -316,6 +331,9 @@ async function refreshDashboard(silent = false) {
       r: data.run || null,
     });
     const changed = nextFingerprint !== state.dashFingerprint;
+    const prevRunId = state.dashRun?.runId || '';
+    const nextRunId = data.run?.runId || '';
+    const wsChanged = (data.workspaceRoot || '') !== state.dashWorkspace;
 
     state.dashFingerprint = nextFingerprint;
     state.dashWorkspace = data.workspaceRoot || '';
@@ -325,7 +343,11 @@ async function refreshDashboard(silent = false) {
     state.dashRecentWorkspaces = Array.isArray(data.recentWorkspaces) ? data.recentWorkspaces : [];
     state.dashRecentRuns = Array.isArray(data.recentRuns) ? data.recentRuns : [];
     state.dashRun = data.run || null;
-    state.dashSelectedRunId = data.run?.runId || '';
+    if (wsChanged || prevRunId !== nextRunId) {
+      state.dashArtifactPreview = null;
+      state.dashRepairChecked = {};
+      state.dashRepairFeedback = {};
+    }
     state.dashLastUpdated = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
     if (state.dashRun?.stage === 'REVIEW_BLOCKED' && Array.isArray(state.dashRun.review?.blocking_issues)) {
@@ -346,8 +368,12 @@ async function refreshDashboard(silent = false) {
       if (tsEl) tsEl.textContent = `更新于 ${state.dashLastUpdated}`;
     }
   } catch (e) {
-    if (!silent) setBanner('error', `读取编队状态失败：${e.message}`);
+    if (dashboardRead === request && !silent) {
+      setBanner('error', `读取编队状态失败：${e.message}`);
+    }
   } finally {
+    if (dashboardRead !== request) return;
+    dashboardRead = null;
     if (!silent) {
       state.dashLoading = false;
       render();
@@ -361,12 +387,7 @@ function syncPolling() {
     pollTimer = null;
   }
   if (!state.dashAutoRefresh || state.activeTab !== 'dashboard') return;
-  pollTimer = setInterval(() => {
-    if (state.dashBusy || state.dashLoading) return;
-    if (!state.dashWorkspace) return;
-    if (isUserEditing()) return;
-    refreshDashboard(true);
-  }, 3500);
+  pollTimer = setInterval(pollDashboard, 3500);
 }
 
 async function runIntervention(action) {
@@ -375,20 +396,24 @@ async function runIntervention(action) {
   state.dashBusy = true;
   state.banner = null;
   render();
+  let invoked = false;
   try {
     let toolName = '';
     let args = { workspaceRoot: state.dashWorkspace, runId: run.runId };
     let okMsg = '';
+    let isLongOp = false;
 
     if (action === 'run') {
       toolName = 'formation_run';
       okMsg = 'Stage 2 执行已完成。';
+      isLongOp = true;
     } else if (action === 'cancel') {
       toolName = 'formation_cancel';
       okMsg = '已发送取消信号。';
     } else if (action === 'resume') {
       toolName = 'formation_resume';
       okMsg = '断点续跑已完成。';
+      isLongOp = true;
     } else if (action === 'repair') {
       const repairTasks = (run.nodes || [])
         .filter((n) => state.dashRepairChecked[n.id])
@@ -401,10 +426,12 @@ async function runIntervention(action) {
       toolName = 'formation_resume';
       args.repairTasks = repairTasks;
       okMsg = `已完成局部修复重跑（仅重跑 ${repairTasks.map((t) => t.id).join(', ')}，未改动节点复用缓存）。`;
+      isLongOp = true;
     } else if (action === 'review') {
       toolName = 'formation_review';
       args.reasoningEffort = state.dashReviewEffort || 'high';
       okMsg = '独立 Review 已完成。';
+      isLongOp = true;
     } else if (action === 'preview') {
       const mappings = [];
       for (const n of run.nodes || []) {
@@ -427,7 +454,9 @@ async function runIntervention(action) {
       okMsg = '编队已结束，工作区写锁已释放。';
     }
 
-    const res = await app.callServerTool({ name: toolName, arguments: args });
+    invoked = true;
+    const callOpts = isLongOp ? { timeout: 660_000 } : undefined;
+    const res = await app.callServerTool({ name: toolName, arguments: args }, callOpts);
     const data = parseToolResult(res);
     if (data.ok === false && data.verdict !== 'BLOCK') {
       setBanner('error', data.error?.message || `操作 ${toolName} 失败`);
@@ -436,10 +465,12 @@ async function runIntervention(action) {
     } else {
       setBanner('success', okMsg);
     }
-    await refreshDashboard(false);
   } catch (e) {
     setBanner('error', `操作失败：${e.message}`);
   } finally {
+    if (invoked) {
+      await refreshDashboard(false);
+    }
     state.dashBusy = false;
     render();
   }
@@ -457,7 +488,7 @@ async function pickFolder() {
     } else if (!data.cancelled && data.workspaceRoot) {
       state.dashWorkspace = data.workspaceRoot;
       state.dashWorkspaceInput = data.workspaceRoot;
-      state.dashSelectedRunId = '';
+      state.dashPinnedRunId = '';
       state.dashShowArchived = false;
       state.dashArtifactPreview = null;
       if (Array.isArray(data.recentWorkspaces)) state.dashRecentWorkspaces = data.recentWorkspaces;
@@ -473,16 +504,19 @@ async function pickFolder() {
 
 async function openArtifactPreview(taskId, outputPath) {
   if (!state.dashRun || !state.dashWorkspace) return;
+  const reqWs = state.dashWorkspace;
+  const reqRunId = state.dashRun.runId;
   try {
     const res = await app.callServerTool({
       name: 'formation_dashboard_artifact',
       arguments: {
-        workspaceRoot: state.dashWorkspace,
-        runId: state.dashRun.runId,
+        workspaceRoot: reqWs,
+        runId: reqRunId,
         taskId,
         outputPath,
       },
     });
+    if (state.dashWorkspace !== reqWs || state.dashRun?.runId !== reqRunId) return;
     const data = parseToolResult(res);
     if (data.ok === false) {
       setBanner('error', data.error?.message || '读取产物预览失败');
@@ -593,7 +627,7 @@ function renderDashboardHtml() {
   const runOptions = state.dashRecentRuns
     .map(
       (r) =>
-        `<option value="${esc(r.runId)}" ${r.runId === state.dashSelectedRunId ? 'selected' : ''}>${esc(r.name)} (${esc(r.stage)}${r.active ? ' · 活跃' : ''})</option>`
+        `<option value="${esc(r.runId)}" ${r.runId === state.dashPinnedRunId ? 'selected' : ''}>${esc(r.name)} (${esc(r.stage)}${r.active ? ' · 活跃' : ''})</option>`
     )
     .join('');
 
@@ -615,7 +649,7 @@ function renderDashboardHtml() {
               <option value="">${wsOptions ? '最近工作区...' : '暂无已保存工作区'}</option>
               ${wsOptions}
             </select>
-            ${runOptions ? `<select id="dash-run-select" style="flex:1">${runOptions}</select>` : ''}
+            ${runOptions ? `<select id="dash-run-select" style="flex:1"><option value="" ${!state.dashPinnedRunId ? 'selected' : ''}>跟随当前运行</option>${runOptions}</select>` : ''}
           </div>
         </div>
       </div>
@@ -720,8 +754,9 @@ function renderDashboardHtml() {
   const kbUsed = Number(((b.inputBytes || 0) / 1024).toFixed(1));
   const kbMax = Math.round((lim.maxTotalInputBytes || 655360) / 1024);
   const outUsed = b.outputTokensReserved || 0;
-  const outMax = lim.maxTotalReservedOutputTokens || 98304;
+  const outMax = lim.maxTotalReservedOutputTokens || 0;
   const fmtTok = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+  const outMaxLabel = outMax > 0 ? fmtTok(outMax) : '—';
 
   const canRepair = run.stage === 'REVIEW_BLOCKED' && (run.reviewRepairs || 0) < 1;
   const selectedRepairCount = (run.nodes || []).filter(
@@ -905,7 +940,7 @@ function renderDashboardHtml() {
       <div class="metrics-grid">
         ${renderMetricBar('节点调用', `${b.calls || 0} / ${lim.maxCalls || 12}`, b.calls || 0, lim.maxCalls || 12)}
         ${renderMetricBar('累计输入', `${kbUsed} / ${kbMax} KB`, kbUsed, kbMax)}
-        ${renderMetricBar('输出预留', `${fmtTok(outUsed)} / ${fmtTok(outMax)}`, outUsed, outMax)}
+        ${renderMetricBar('输出预留', `${fmtTok(outUsed)} / ${outMaxLabel}`, outUsed, outMax || 1)}
         ${renderMetricBar('审查修复', `${run.reviewRepairs || 0} / 1`, run.reviewRepairs || 0, 1)}
       </div>
       ${
@@ -1472,6 +1507,7 @@ function render() {
   document.getElementById('chk-auto-refresh')?.addEventListener('change', (e) => {
     state.dashAutoRefresh = e.target.checked;
     syncPolling();
+    if (state.dashAutoRefresh) pollDashboard();
   });
   document.getElementById('btn-dash-refresh')?.addEventListener('click', () => refreshDashboard(false));
   document.getElementById('btn-dash-pick')?.addEventListener('click', pickFolder);
@@ -1480,7 +1516,7 @@ function render() {
     const val = document.getElementById('dash-ws-input')?.value?.trim() || '';
     state.dashWorkspace = val;
     state.dashWorkspaceInput = val;
-    state.dashSelectedRunId = '';
+    state.dashPinnedRunId = '';
     state.dashShowArchived = false;
     state.dashArtifactPreview = null;
     refreshDashboard(false);
@@ -1501,14 +1537,14 @@ function render() {
     if (!e.target.value) return;
     state.dashWorkspace = e.target.value;
     state.dashWorkspaceInput = e.target.value;
-    state.dashSelectedRunId = '';
+    state.dashPinnedRunId = '';
     state.dashShowArchived = false;
     state.dashArtifactPreview = null;
     refreshDashboard(false);
   });
   document.getElementById('dash-run-select')?.addEventListener('change', (e) => {
-    state.dashSelectedRunId = e.target.value;
-    state.dashShowArchived = true;
+    state.dashPinnedRunId = e.target.value;
+    state.dashShowArchived = Boolean(e.target.value);
     state.dashArtifactPreview = null;
     refreshDashboard(false);
   });
@@ -1684,8 +1720,9 @@ async function boot() {
   const ctx = app.getHostContext();
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  await Promise.all([refreshDashboard(false), refreshFromServer()]);
+  document.addEventListener('visibilitychange', pollDashboard);
   syncPolling();
+  await Promise.all([refreshDashboard(false), refreshFromServer()]);
 }
 
 boot().catch((e) => setBanner('error', `初始化失败：${e.message}`));
