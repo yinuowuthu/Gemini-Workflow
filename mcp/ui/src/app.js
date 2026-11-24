@@ -53,40 +53,36 @@ const PIPELINE_STAGES = [
   {
     badge: 'Stage 1',
     kind: 'host',
-    title: '规划与拆解（Lead）',
-    desc: '负责拆解任务与锁定 formation_plan_lock（默认 Antigravity 原生，也可切换其他渠道）',
+    title: '规划与拆解',
     roles: [
-      { key: 'plan', name: '规划主控', defaultChannel: 'antigravity-native', defaultModel: 'Claude Opus 5.5 (Medium)' },
+      { key: 'plan', name: '规划主控', duty: '拆解任务步骤，明确输入输出边界与验收口径', defaultChannel: 'antigravity-native', defaultModel: 'Claude Opus 5.5 (Medium)' },
     ],
   },
   {
     badge: 'Stage 2',
     kind: 'mcp',
-    title: '隔离执行节点',
-    desc: '通过 formation_run 零工具隔离执行，每个角色可独立指定渠道与模型',
+    title: '执行节点',
     roles: [
-      { key: 'code', name: '代码与数据', defaultChannel: 'paratera', defaultModel: 'DeepSeek-V4.1-Flash-1017' },
-      { key: 'write', name: '写作节点', defaultChannel: 'paratera', defaultModel: 'DeepSeek-V4.1-Flash-1017' },
-      { key: 'research', name: '资料分析', defaultChannel: 'paratera', defaultModel: 'DeepSeek-V4.1-Flash-1017' },
+      { key: 'code', name: '代码与数据', duty: '编写代码、数据处理脚本与计算实现', defaultChannel: 'paratera', defaultModel: 'DeepSeek-V4.1-Flash-1017' },
+      { key: 'write', name: '写作节点', duty: '起草章节初稿、技术说明与段落改写', defaultChannel: 'paratera', defaultModel: 'DeepSeek-V4.1-Flash-1017' },
+      { key: 'research', name: '资料分析', duty: '提炼文献要点、对比数据与整理材料', defaultChannel: 'paratera', defaultModel: 'DeepSeek-V4.1-Flash-1017' },
     ],
   },
   {
     badge: 'Stage 3',
     kind: 'mcp',
-    title: '独立审查与审图',
-    desc: '通过 formation_review 只读核验并签发 REVIEW_PASSED 闸门（默认 Codex CLI，也可切到任意渠道）',
+    title: '独立审查',
     roles: [
-      { key: 'review', name: '独立 Review', defaultChannel: 'openai-codex-cli', defaultModel: 'gpt-6.2-sol' },
-      { key: 'figure', name: '图表与视觉', defaultChannel: 'openai-codex-cli', defaultModel: 'gpt-6.2-sol' },
+      { key: 'review', name: '独立审查', duty: '核对产物正确性、数据口径与边界问题，决定是否放行', defaultChannel: 'openai-codex-cli', defaultModel: 'gpt-6.2-sol' },
+      { key: 'figure', name: '图表与视觉', duty: '生成图表结构或核查成品图的排版与标注', defaultChannel: 'openai-codex-cli', defaultModel: 'gpt-6.2-sol' },
     ],
   },
   {
     badge: 'Stage 4',
     kind: 'host',
-    title: '报告撰写与交付（Reporter）',
-    desc: 'Review 通过后撰写正式报告与交付（默认 Antigravity 原生，也可切换其他渠道）',
+    title: '报告交付',
     roles: [
-      { key: 'report', name: '报告撰写', defaultChannel: 'antigravity-native', defaultModel: 'Gemini 4 Neon (Medium)' },
+      { key: 'report', name: '报告撰写', duty: '汇总已审产物，按中文学术规范整理最终成稿', defaultChannel: 'antigravity-native', defaultModel: 'Gemini 4 Neon (Medium)' },
     ],
   },
 ];
@@ -453,11 +449,11 @@ function render() {
             </div>
             <div class="grid-2">
               <label class="field">
-                <span>Base URL (OpenAI 兼容)</span>
+                <span>Base URL</span>
                 <input type="text" data-bind="ch-url" data-ch="${esc(id)}" value="${esc(ch.baseUrl || '')}" placeholder="https://llmapi.paratera.com/v1" />
               </label>
               <label class="field">
-                <span>API Key（留空保持不变）</span>
+                <span>API Key</span>
                 <input type="password" data-bind="ch-key" data-ch="${esc(id)}" value="${esc(state.draftKeys[id] || '')}" placeholder="${ch.hasApiKey ? '已保存，输入新密钥可覆盖' : '填入你的 API Key'}" />
               </label>
             </div>
@@ -476,11 +472,10 @@ function render() {
       if (ch.type === 'antigravity-native') {
         return `
           <div class="card">
-            <div class="card-head">
+            <div class="card-head" style="margin-bottom:0">
               <div class="head-left">
                 <strong>${esc(ch.label || id)}</strong>
                 <code class="tag">${esc(id)}</code>
-                <span class="badge badge-host">宿主原生 · 免 Key</span>
                 ${modelsBadge}
               </div>
               <div class="actions">
@@ -488,7 +483,6 @@ function render() {
                 <button class="btn btn-sm" data-action="test" data-ch="${esc(id)}" ${state.busy ? 'disabled' : ''}>检测状态</button>
               </div>
             </div>
-            <p class="subtitle" style="margin:0">直接使用当前 Antigravity 账号内置的 Claude 5.5 / Gemini 4 / Orchestrator 等模型（由宿主会话或子代理运行）。</p>
             ${errHtml}
             ${testHtml}
           </div>
@@ -562,13 +556,14 @@ function render() {
               </div>
               ${isCustom ? '<span class="badge badge-info">已自定义</span>' : '<span class="badge badge-muted">默认</span>'}
             </div>
+            <div class="role-duty">${esc(r.duty)}</div>
             <div class="grid-2">
               <label class="field">
                 <span>渠道</span>
                 <select data-bind="role-ch" data-scope="${isHost ? 'host' : 'mcp'}" data-role="${esc(r.key)}">${chOptions}</select>
               </label>
               <label class="field">
-                <span>模型（实时待选列表）</span>
+                <span>模型</span>
                 ${modelSelectHtml}
               </label>
             </div>
@@ -582,7 +577,6 @@ function render() {
         <div class="stage-head">
           <span class="stage-pill ${stage.kind === 'host' ? 'stage-pill-host' : ''}">${esc(stage.badge)}</span>
           <span class="stage-title">${esc(stage.title)}</span>
-          <span class="stage-desc">${esc(stage.desc)}</span>
         </div>
         <div class="role-cards">${cardsHtml}</div>
       </div>
@@ -592,8 +586,7 @@ function render() {
   root.innerHTML = `
     <header class="topbar">
       <div>
-        <h1>Gemini Workflow · 四阶段渠道与模型配置</h1>
-        <p class="subtitle">本地保存至 <code>${esc(state.settingsFile || 'PLUGIN_DATA/settings.json')}</code>，密钥不进入模型上下文。</p>
+        <h1>Formation Settings</h1>
       </div>
       <div class="actions">
         <button class="btn" id="btn-reset" ${state.busy ? 'disabled' : ''}>恢复默认</button>
@@ -602,16 +595,16 @@ function render() {
     </header>
     ${bannerHtml}
     <section class="sec">
-      <h2>1. 外部渠道与 API Key</h2>
+      <h2>1. 渠道与 API Key</h2>
       ${channelsHtml}
       <details class="card add-box">
-        <summary>+ 添加自定义 OpenAI 兼容渠道（支持 Claude / Gemini / DeepSeek / OpenRouter 等）</summary>
+        <summary>+ 添加自定义渠道</summary>
         <div class="preset-row">
-          <span class="preset-label">快速填充：</span>
+          <span class="preset-label">预设：</span>
           ${presetsHtml}
         </div>
         <div class="grid-2" style="margin-top:10px">
-          <label class="field"><span>渠道 ID（英文标识）</span><input id="new-ch-id" placeholder="例如 openrouter" /></label>
+          <label class="field"><span>渠道 ID</span><input id="new-ch-id" placeholder="例如 openrouter" /></label>
           <label class="field"><span>显示名称</span><input id="new-ch-label" placeholder="例如 OpenRouter" /></label>
           <label class="field"><span>Base URL</span><input id="new-ch-url" placeholder="https://openrouter.ai/api/v1" /></label>
           <label class="field"><span>API Key</span><input id="new-ch-key" type="password" placeholder="sk-..." /></label>
@@ -620,7 +613,7 @@ function render() {
       </details>
     </section>
     <section class="sec">
-      <h2>2. 四阶段模型分配（Claude · DeepSeek · Codex · Gemini）</h2>
+      <h2>2. 各环节模型分配</h2>
       ${stagesHtml}
     </section>
   `;
