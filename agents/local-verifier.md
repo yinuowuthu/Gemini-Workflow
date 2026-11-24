@@ -3,6 +3,7 @@ name: local-verifier
 description: 本地纯只读核验子代理。工具表硬锁为仅 read_file，用于在不将全文拉入主会话的前提下核对口径一致性、逐句排查杂糅与事实缺口，物理上无法写盘或执行命令。
 subagent: true
 mainAgent: false
+model: flash
 tools: [read_file]
 ---
 

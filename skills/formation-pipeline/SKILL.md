@@ -10,10 +10,13 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
 ## 阶段流转与硬门禁
 
 ```text
-[Stage 1A: 需求对齐（先讨论，防走歪）]
-  主会话先与用户简明确认：任务目标、拆分步骤、产出路径与关键口径/假设
-    -> 未经用户确认不直接锁计划或开跑（用户已明确授权直接执行时除外）
-    -> 外部文献/网页检索在 Stage 1 完成并落盘到 _work/，Stage 2 无联网
+[Stage 1A: 派发摸底 & 需求对齐（主会话坐等，Claude 单次循环硬限 <= 5 次调用）]
+  0) 摸底外包：凡涉及拆 docx/抽批注、翻代码库、查实验输出或外部文献检索，主会话第 1 次调用直接派发 `scout` 子代理（默认 model=flash，调用时仍显式传 Model="flash"），
+     指定任务专属摘要路径 _work/scout_brief_<tag>.md（<= 200 行 / 16 KB），派发后立刻结束本轮坐等回报；主会话严禁自己连跑多轮碎命令摸底。
+     （Claude 主会话及未解析的 auto 会话由 PreInvocation Hook 代码级硬限单次循环 <= 5 次调用：第 4 次预警收尾，第 5 次仅限纯文字回复禁止再调工具，第 6 次物理熔断）
+  1) 需求对齐：主会话只读专属薄摘要，与用户简明确认任务目标、拆分步骤、产出路径与关键口径/假设
+    -> 未经用户确认一律不锁计划（如需自动推进 Stage 2/3，单独由用户口头或按钮授权）
+    -> 外部文献/网页检索由 scout 在 Stage 1 完成并落盘到 _work/，Stage 2 无联网
           │
           ▼
 [Stage 1B: 锁定规划]
@@ -50,20 +53,19 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
     -> 若 PASS 且产物哈希与 state.json 完全一致：写入 review_gate.json，stage=REVIEW_PASSED
           │
           ▼
-[Stage 4: 报告撰写 / 合并交付 / 脚本验收（推荐切回或新开 Gemini 对话轻装接手）]
-  0) 接手方式：若 Stage 1 讨论较长，可直接新开一条干净的 Gemini 对话（粘贴面板「复制 Stage 4 接手指令」即可），0 历史上下文负担；也可原地切回 Gemini。
-  1) 写报告：派发 `gemini-reporter` 子代理（tools 硬锁为 read_file/write_file/edit_file，无 run_command）或由主会话切模型写稿
+[Stage 4: 切 Gemini 撰写 / 质检 / 合并交付（全部验收后再解锁）]
+  0) 强制入口：必须切回或新开一条已确认的 Gemini 主会话接手（可粘贴面板「复制 Stage 4 接手指令」），禁止在 Claude 主会话继续跑质检和收尾。
+  1) 核验状态与写报告：先调 formation_status 核验 REVIEW_PASSED 与白名单，再派发 `gemini-reporter` 子代理（tools 硬锁为 read_file/write_file/edit_file，无 run_command）或在 Gemini 主会话写稿
      - 派发时必须在 Prompt 中显式提供 runId、隔离区产物完整相对路径（.formation/runs/<runId>/tasks/...）与 allowedReportOutputs 白名单；所有中间脚本/JSON 放 _work/
-     - 注意：受宿主平台限制，invoke_subagent 不会自动读取 settings.json 中的 hostRoles.report；如需确保由 Gemini 撰稿，请切换主会话模型或显式指定子代理 Model
      - PreToolUse 钩子核验 review_gate.json 的 status==REVIEW_PASSED 与哈希一致性后，
        仅放行 plan.json 中声明的 allowedReportOutputs 与 _work/
-     - 严格按 speak-human + brief.md + cn-academic-docx 成稿；需要跑 Python/Visio 脚本时只写好文本或脚本文件
-  2) 如需将已审代码/产物落回业务目录：调用 formation_apply(runId, dryRun=true/false)
-     - 仅在 REVIEW_PASSED 后可用，自动备份原文件到 .formation/runs/<runId>/backups/
-  3) 收尾与代跑质检：调用 formation_close(runId) 解除 active_run.json 锁后，由主会话代跑命令行验收：
+     - 严格按 speak-human + brief.md + cn-academic-docx 成稿；需要跑 Python/Visio 脚本时先在 _work/ 生成并质检
+  2) 先在活动锁内完成质检与合并（质检失败保留活动锁，绝不提前关闭）：
      - 中文稿：lint_text.py
      - Word：probe_template.py / 生成脚本 / lint_docx.py
      - 框图/数据图：visio-figure/build.ps1 + measure.py / matplotlib 绘图脚本 + read_file 审图
+     - 如需将已审代码/产物落回业务目录：调用 formation_apply(runId, dryRun=true/false)（写前自动备份到 .formation/runs/<runId>/backups/）
+  3) 最后解锁收尾：确认最终报告路径、质检结果与业务代码合并全部通过后，最后一步才调用 formation_close(runId) 归档 active_run.json 并恢复工作区常态权限。
 ```
 
 ## MCP 工具速查

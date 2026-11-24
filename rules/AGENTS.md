@@ -6,7 +6,7 @@
 
 按任务类型自动加载对应技能，不要求用户记技能名或工具名：
 
-- **多步骤科研/工程任务**（写代码跑数据、多文件实现、实验分析并出报告）→ 加载 `formation-pipeline` 与 `multi-agent-division`，走四阶段编队。
+- **多步骤科研/工程任务**（写代码跑数据、多文件实现、按批注修订报告、实验分析并出报告）→ 加载 `formation-pipeline` 与 `multi-agent-division`，走四阶段编队。
 - **中文起草、改稿、去 AI 味** → 动笔前必须读取 `speak-human` 技能与 `skills/speak-human/brief.md`，按标准执行。
 - **Word (`.docx`) 排版、模板填充、格式巡检** → 加载 `cn-academic-docx`。
 - **系统框图、流程图、架构图** → 加载 `visio-figure`。
@@ -30,7 +30,10 @@
 
 ## 四阶段硬权限编队（详规见 `formation-pipeline`）
 
-1. **阶段 1 · 对齐并锁定规划（锁完即停，省主控额度）**：先用简明清单与用户确认目标、步骤、产出路径与口径，**未经确认不锁计划**；确认后调 `formation_plan_lock` 锁白名单与 DAG，不亲自写大段代码或正文。**锁完计划后默认在此停手交棒**（除非用户明确要求在对话中全自动跑完），提示用户直接在 **Formation Console → 运行看板** 点按钮推进阶段 2 与阶段 3（面板直连 MCP，0 消耗对话模型额度）。
+1. **阶段 1 · 主会话坐等摸底 + 5 次调用硬熔断 + 锁完即停（严控主控额度）**：
+   - **主会话严禁亲自跑碎命令摸底**：凡涉及拆 `.docx`/抽批注、翻代码库、读数据输出或外部文献检索，主会话第 1 次调用直接派发 `scout` 子代理（默认 `model: flash`，调用时仍显式传 `Model: "flash"`）并指定专属摘要路径 `_work/scout_brief_<tag>.md`（≤ 200 行 / 16 KB），随后立刻结束本轮坐等回报，绝不自己连跑多轮 `run_command` / `read_file`。
+   - **硬熔断上限 ≤ 5 次调用**：Claude 主会话（及路由未解析的 `auto` 会话）单次执行循环由 `PreInvocation` Hook 代码级硬限 ≤ 5 次调用（第 4 次收尾预警，第 5 次仅限纯文字回复禁止再调工具，第 6 次物理熔断；仅当用户独立一行附带 `[[UNLIMIT_TURNS]]` 时放宽至硬上限 15 次）。主会话只负责：派 `scout` → 读薄摘要与用户对齐方案 → 用户确认后在独立轮次调 `formation_plan_lock` 锁白名单与 DAG。
+   - **锁完即停交棒**：未经用户确认不锁计划；锁完计划后默认在此停手交棒（除非用户明确要求在对话中全自动跑完 Stage 2/3），提示用户直接在 **Formation Console → 运行看板** 点按钮推进阶段 2 与阶段 3（面板直连 MCP，0 消耗对话模型额度）。
 2. **阶段 2 · 隔离执行**：由用户在面板点「启动 Stage 2 执行」（或显式授权时由主会话调 `formation_run`），外部执行模型在隔离区落盘（并发 ≤ 4，零工具，内置 Python 语法与中文硬红线零 token 预检），不直接改业务源文件。
 3. **阶段 3 · 独立 Review**：由用户在面板点「触发独立 Review」（或主会话调 `formation_review`，内置中文硬红线零 token 预检与 240s 超时）由只读沙箱出具结构化 `PASS`/`BLOCK` 闸门；编队激活期间不通过命令行访问 `.formation/`；不通过不放行，最多原预算修复 1 次。
-4. **阶段 4 · 交付与质检**：仅在 `REVIEW_PASSED` 后，切回或**新开一条 Gemini 对话**轻装接手，派 `gemini-reporter` 撰写报告文本/脚本；需要运行 `probe_template.py`、`lint_docx.py`、`build.ps1`、`measure.py` 或生成 `.docx` 时由主会话执行；代码落回走 `formation_apply`，最后 `formation_close` 解锁收尾。
+4. **阶段 4 · 切 Gemini 交付、质检后再解锁**：仅在 `REVIEW_PASSED` 后，**必须切回或新开一条已确认的 Gemini 主会话**接手（禁止继续用 Claude 跑质检和收尾）：先核对 `formation_status` 与白名单，在 `_work/` 完成文本/脚本生成与命令行质检（`lint_text.py`、`probe_template.py`、`lint_docx.py`、`build.ps1`、`measure.py` 等），全部验收通过后再落回最终报告与按需 `formation_apply`；质检失败时保留活动锁，**全部核验通过后最后才调用 `formation_close` 解锁收尾**。

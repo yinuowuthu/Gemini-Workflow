@@ -13,5 +13,15 @@
         ]
       }
     ]
+  },
+  "claude-turn-guard": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node hooks/claude_turn_guard.mjs",
+        "timeout": 5
+      }
+    ]
   }
 }

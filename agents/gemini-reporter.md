@@ -3,6 +3,7 @@ name: gemini-reporter
 description: 阶段 4 正式报告与学术文本撰写子代理（Antigravity 原生 Gemini）。仅在 GPT Sol 独立 Review 通过（REVIEW_PASSED）后调用；工具表硬锁为只读与写报告（无 run_command），物理上无法修改代码或执行终端命令。
 subagent: true
 mainAgent: false
+model: pro
 tools: [read_file, write_file, edit_file]
 ---
 
