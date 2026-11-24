@@ -22,8 +22,8 @@ const DEFAULT_LIMITS = Object.freeze({
   maxNodes: 8,
   concurrency: 4,
   maxCalls: 12,
-  maxInputBytesPerCall: 81920,
-  maxTotalInputBytes: 327680,
+  maxInputBytesPerCall: 163840,
+  maxTotalInputBytes: 655360,
   maxOutputTokensPerCall: 8192,
   maxTotalReservedOutputTokens: 98304,
   maxArtifactBytes: 65536,
@@ -74,7 +74,9 @@ function assertObject(v, label) {
 
 function assertNoExtra(obj, allowed, label) {
   for (const k of Object.keys(obj)) {
-    if (!allowed.includes(k)) throw invalidPlan(`${label} has unsupported field "${k}"`);
+    if (!allowed.includes(k)) {
+      throw invalidPlan(`${label} has unsupported field "${k}" (allowed fields: ${allowed.join(', ')})`);
+    }
   }
 }
 

@@ -43,8 +43,8 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxNodes: 8,
   concurrency: 4,
   maxCalls: 12,
-  maxInputBytesPerCall: 81920,
-  maxTotalInputBytes: 327680,
+  maxInputBytesPerCall: 163840,
+  maxTotalInputBytes: 655360,
   maxOutputTokensPerCall: 8192,
   maxTotalReservedOutputTokens: 98304,
   maxArtifactBytes: 65536,
@@ -412,6 +412,54 @@ export function createFormationService({
     const reportWhitelist = [...new Set(allowedReportOutputs.map((p, i) => normalizeRelPath(p, `allowedReportOutputs[${i}]`)))];
     const applyWhitelist = [...new Set(allowedApplyTargets.map((p, i) => normalizeRelPath(p, `allowedApplyTargets[${i}]`)))];
     const cleanSpec = specPath ? normalizeRelPath(specPath, 'specPath') : null;
+
+    // Preflight workspace input existence & byte-budget check before locking, so oversized plans fail fast at Stage 1B.
+    const preflightErrors = [];
+    let totalKnownInputBytes = 0;
+    const PROMPT_OVERHEAD_BYTES = 2048;
+    for (const task of validatedPlan.tasks) {
+      let taskBytes = Buffer.byteLength(task.instruction || '', 'utf8') + PROMPT_OVERHEAD_BYTES;
+      const fileSizes = [];
+      for (const inp of task.inputs || []) {
+        if (inp.from !== 'workspace') continue;
+        const absInp = path.join(rootReal, ...inp.path.split('/'));
+        let st;
+        try {
+          st = await fs.stat(absInp);
+        } catch {
+          preflightErrors.push(`task "${task.id}": workspace input "${inp.path}" does not exist`);
+          continue;
+        }
+        if (!st.isFile()) {
+          preflightErrors.push(`task "${task.id}": workspace input "${inp.path}" is not a regular file`);
+          continue;
+        }
+        fileSizes.push(`${inp.path}=${st.size}B`);
+        if (st.size > DEFAULT_LIMITS.maxInputBytesPerCall) {
+          preflightErrors.push(
+            `task "${task.id}": workspace input "${inp.path}" is ${st.size} bytes (exceeds maxInputBytesPerCall=${DEFAULT_LIMITS.maxInputBytesPerCall}); slice/trim it into _work/ before locking`
+          );
+        }
+        taskBytes += st.size;
+      }
+      totalKnownInputBytes += taskBytes;
+      if (taskBytes > DEFAULT_LIMITS.maxInputBytesPerCall) {
+        preflightErrors.push(
+          `task "${task.id}": estimated input is ${taskBytes} bytes (exceeds maxInputBytesPerCall=${DEFAULT_LIMITS.maxInputBytesPerCall} by ${taskBytes - DEFAULT_LIMITS.maxInputBytesPerCall} bytes; files: ${fileSizes.join(', ')})`
+        );
+      }
+    }
+    if (totalKnownInputBytes > DEFAULT_LIMITS.maxTotalInputBytes) {
+      preflightErrors.push(
+        `plan total estimated workspace inputs = ${totalKnownInputBytes} bytes (exceeds maxTotalInputBytes=${DEFAULT_LIMITS.maxTotalInputBytes})`
+      );
+    }
+    if (preflightErrors.length > 0) {
+      throw fail(
+        'EINPUTTOOBIG',
+        `Plan rejected at lock preflight (0 tokens spent):\n- ${preflightErrors.join('\n- ')}`
+      );
+    }
 
     const runId = requestedRunId || `run-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`;
     const paths = getRunPaths(rootReal, runId);
