@@ -19,12 +19,33 @@ const RECOMMENDED_MODELS = {
 };
 
 const DEFAULT_NATIVE_MODELS = [
-  'Claude Opus 4.6',
-  'Claude Sonnet 4.6',
-  'Gemini 4 Pro',
+  'Claude Opus 5.5 (High)',
+  'Claude Opus 5.5 (Medium)',
+  'Claude Opus 5.5 (Low)',
+  'Claude Sonnet 5.5 (High)',
+  'Claude Sonnet 5.5 (Medium)',
+  'Claude Sonnet 5.5 (Low)',
+  'Gemini 4 Neon (XHigh)',
   'Gemini 4 Neon (High)',
   'Gemini 4 Neon (Medium)',
-  'Gemini 4 Flash',
+  'Gemini 4 Neon (Low)',
+  'Gemini 4 Carbon (High)',
+  'Gemini 4 Carbon (Medium)',
+  'Gemini 4 Carbon (Low)',
+  'Gemini 4 Argon (High)',
+  'Gemini 4 Argon (Medium)',
+  'Gemini 4 Argon (Low)',
+  'Gemini 4 Hydrogen (XHigh)',
+  'Gemini 4 Hydrogen (High)',
+  'Gemini 4 Hydrogen (Medium)',
+  'Gemini 4 Hydrogen (Low)',
+  'Gemini 3.8 Flash (High)',
+  'Gemini 3.8 Flash (Medium)',
+  'Gemini 3.8 Flash (Low)',
+  'Orchestrator (Neon)',
+  'Orchestrator (Carbon)',
+  'Orchestrator (Argon)',
+  'GPT-OSS 120B (Medium)',
 ];
 
 const PIPELINE_STAGES = [
@@ -34,7 +55,7 @@ const PIPELINE_STAGES = [
     title: '规划与拆解（Lead）',
     desc: '由 Antigravity 主会话直接执行 formation_plan_lock，不消耗外部 API Key（需在顶部模型选择器切到对应模型）',
     roles: [
-      { key: 'plan', name: '规划主控', defaultModel: 'Claude Opus 4.6' },
+      { key: 'plan', name: '规划主控', defaultModel: 'Claude Opus 5.5 (High)' },
     ],
   },
   {
@@ -64,20 +85,20 @@ const PIPELINE_STAGES = [
     title: '报告撰写与交付（Reporter）',
     desc: 'Review 通过后由 Antigravity 原生模型 / gemini-reporter 子代理按写作规范出稿',
     roles: [
-      { key: 'report', name: '报告撰写', defaultModel: 'Gemini 4 Pro' },
+      { key: 'report', name: '报告撰写', defaultModel: 'Gemini 4 Neon (High)' },
     ],
   },
 ];
 
-const app = new App({ name: 'Formation Settings', version: '1.2.0' }, {});
+const app = new App({ name: 'Formation Settings', version: '1.2.1' }, {});
 
 let state = {
   settingsFile: '',
   channels: {},
   roles: {},
   hostRoles: {
-    plan: { channel: 'antigravity-native', model: 'Claude Opus 4.6' },
-    report: { channel: 'antigravity-native', model: 'Gemini 4 Pro' },
+    plan: { channel: 'antigravity-native', model: 'Claude Opus 5.5 (High)' },
+    report: { channel: 'antigravity-native', model: 'Gemini 4 Neon (High)' },
   },
   nativeModels: [...DEFAULT_NATIVE_MODELS],
   channelModels: {},      // channelId -> string[]

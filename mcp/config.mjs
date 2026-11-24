@@ -12,17 +12,38 @@ export const ROLES = Object.freeze(['code', 'write', 'research', 'figure', 'revi
 export const HOST_ROLES = Object.freeze(['plan', 'report']);
 
 export const DEFAULT_HOST_ROLES = Object.freeze({
-  plan: Object.freeze({ channel: 'antigravity-native', model: 'Claude Opus 4.6' }),
-  report: Object.freeze({ channel: 'antigravity-native', model: 'Gemini 4 Pro' }),
+  plan: Object.freeze({ channel: 'antigravity-native', model: 'Claude Opus 5.5 (High)' }),
+  report: Object.freeze({ channel: 'antigravity-native', model: 'Gemini 4 Neon (High)' }),
 });
 
 export const ANTIGRAVITY_NATIVE_MODELS = Object.freeze([
-  'Claude Opus 4.6',
-  'Claude Sonnet 4.6',
-  'Gemini 4 Pro',
+  'Claude Opus 5.5 (High)',
+  'Claude Opus 5.5 (Medium)',
+  'Claude Opus 5.5 (Low)',
+  'Claude Sonnet 5.5 (High)',
+  'Claude Sonnet 5.5 (Medium)',
+  'Claude Sonnet 5.5 (Low)',
+  'Gemini 4 Neon (XHigh)',
   'Gemini 4 Neon (High)',
   'Gemini 4 Neon (Medium)',
-  'Gemini 4 Flash',
+  'Gemini 4 Neon (Low)',
+  'Gemini 4 Carbon (High)',
+  'Gemini 4 Carbon (Medium)',
+  'Gemini 4 Carbon (Low)',
+  'Gemini 4 Argon (High)',
+  'Gemini 4 Argon (Medium)',
+  'Gemini 4 Argon (Low)',
+  'Gemini 4 Hydrogen (XHigh)',
+  'Gemini 4 Hydrogen (High)',
+  'Gemini 4 Hydrogen (Medium)',
+  'Gemini 4 Hydrogen (Low)',
+  'Gemini 3.8 Flash (High)',
+  'Gemini 3.8 Flash (Medium)',
+  'Gemini 3.8 Flash (Low)',
+  'Orchestrator (Neon)',
+  'Orchestrator (Carbon)',
+  'Orchestrator (Argon)',
+  'GPT-OSS 120B (Medium)',
 ]);
 
 export const DEFAULT_CHANNELS = Object.freeze({

@@ -243,6 +243,36 @@ export async function listCodexLocalModels() {
   return [...found];
 }
 
+export async function listAntigravityNativeModels({ env = process.env, fallback = [], fetchImpl = globalThis.fetch } = {}) {
+  const token = env.ANTIGRAVITY_CSRF_TOKEN;
+  const addr = env.ANTIGRAVITY_LS_ADDRESS || 'localhost:5387';
+  if (token && typeof fetchImpl === 'function') {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2500);
+    try {
+      const res = await fetchImpl(`http://${addr}/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-codeium-csrf-token': token,
+        },
+        body: '{}',
+        signal: ctrl.signal,
+      });
+      if (res.ok) {
+        const data = JSON.parse(await res.text());
+        const labels = [...new Set((data?.clientModelConfigs || []).map((c) => c?.label).filter(Boolean))];
+        if (labels.length > 0) return labels;
+      }
+    } catch {
+      /* fallback to static list */
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return [...fallback];
+}
+
 export function resolveCodexBin(codexBin, env = process.env) {
   if (codexBin && String(codexBin).trim()) return String(codexBin).trim();
   if (env.CODEX_CLI_PATH && String(env.CODEX_CLI_PATH).trim()) return String(env.CODEX_CLI_PATH).trim();

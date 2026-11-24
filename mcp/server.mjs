@@ -26,6 +26,7 @@ import {
   callCodexCli,
   callOpenAICompatible,
   createGenerate,
+  listAntigravityNativeModels,
   listCodexLocalModels,
   listOpenAICompatibleModels,
   probeCodexCli,
@@ -744,9 +745,15 @@ export function createFormationService({
 
   async function getSettingsView() {
     const settings = await loadSettings(env);
+    const view = await sanitizeSettingsForUi(settings, env);
+    view.nativeModels = await listAntigravityNativeModels({
+      env,
+      fallback: view.nativeModels,
+      fetchImpl,
+    });
     return {
       ok: true,
-      ...(await sanitizeSettingsForUi(settings, env)),
+      ...view,
     };
   }
 
