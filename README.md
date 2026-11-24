@@ -1,13 +1,13 @@
 # Gemini Workflow Plugin
 
-面向科研与工程协作的四阶段硬权限多模型编队 Antigravity 插件，打包中文学术写作标准（`speak-human`）、Word 规范化（`cn-academic-docx`）、Visio 出图（`visio-figure`）与低上下文效率脚本（`multi-agent-division`）。
+面向科研与工程协作的四阶段硬权限多模型编队 Antigravity 插件，打包中文学术写作标准（`speak-human`）、Word 规范化（`cn-academic-docx`）、Visio 框图（`visio-figure`）、科研数据图（`sci-plot`）与低上下文效率脚本（`multi-agent-division`）。
 
 ## 核心特性
 
 - **四阶段硬权限隔离**：
-  1. **规划（Stage 1）**：主会话调用 `formation_plan_lock` 锁定 DAG 计划、输入/输出白名单与 SHA256 指纹。
-  2. **执行（Stage 2）**：`formation_run` 零 Shell/写盘工具隔离执行，产物仅落 `.formation/runs/<runId>/tasks/`，硬控输入字节与调用预算。
-  3. **独立 Review（Stage 3）**：`formation_review` 默认走本机官方 OpenAI Codex CLI 只读沙箱（`-s read-only`），也支持在设置面板切换为任意 OpenAI 兼容 API 渠道；必须返回结构化 `PASS` / `BLOCK` 并写入哈希校验的 `review_gate.json`。
+  1. **规划（Stage 1）**：主会话先对齐需求，再调用 `formation_plan_lock` 锁定 DAG 计划、输入/输出白名单与 SHA256 指纹。
+  2. **执行（Stage 2）**：`formation_run` 零 Shell/写盘工具隔离执行（并发 ≤ 4），内置 Python AST 语法与中文硬红线零 token 预检，产物仅落 `.formation/runs/<runId>/tasks/`，硬控输入字节（80 KB/次、320 KB 总计）与调用预算。
+  3. **独立 Review（Stage 3）**：`formation_review` 默认走本机官方 OpenAI Codex CLI 只读沙箱（`-s read-only`，`gpt-6.2-sol`，日常默认 `high`、终审可切 `max`；自动禁用无关 Apps/Plugins 省 7,000+ token），也支持切换为任意 OpenAI 兼容 API 渠道；单包上限 128 KB，超限零 token 快速拦截；必须返回结构化 `PASS` / `BLOCK` 并写入哈希校验的 `review_gate.json`。
   4. **写报告与交付（Stage 4）**：跨平台 Node.js `PreToolUse` 钩子（`hooks/formation_guard.mjs`）校验 `REVIEW_PASSED` 与产物 SHA256 后仅放行白名单路径。
 - **可视化配置面板（MCP App）**：内置 **Formation Settings** 面板（侧边栏 / `+` 菜单直接打开），支持填写自己的 API Key、添加自定义 OpenAI 兼容渠道、为 5 个角色（`code` / `write` / `research` / `figure` / `review`）自由指定渠道与模型，并一键测试连通性。
 - **密钥隔离**：所有 API Key 与个性化渠道仅保存在本机 `${PLUGIN_DATA}/settings.json`（不写入插件仓库、不进入模型上下文）。
@@ -57,10 +57,11 @@ git clone https://github.com/yinuowuthu/Gemini-Workflow.git "$HOME\.gemini\confi
 - `mcp/ui/settings.html`：自包含 MCP App 配置面板（前端源码见 `mcp/ui/src/app.js`）
 - `rules/AGENTS.md`：常驻中文写作标准与编队规则
 - `agents/`：受限子代理（`gemini-reporter.md`、`local-verifier.md`）
-- `skills/`：`formation-pipeline`、`multi-agent-division`、`speak-human`、`cn-academic-docx`、`visio-figure`
+- `skills/`：`formation-pipeline`、`multi-agent-division`、`speak-human`、`cn-academic-docx`、`visio-figure`、`sci-plot`
 
 ## 运行单元测试
 
 ```bash
-node --test mcp/test_formation.mjs
+node mcp/test_formation.mjs
+python hooks/test_guard.py
 ```

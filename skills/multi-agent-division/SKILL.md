@@ -23,7 +23,7 @@ description: 多智能体分工、成本控制与低上下文协作规范。适�
 
 1. **先定口径**：多个任务会共用同一数字、单位、分位数或时间窗口时，先写 `_work/spec_*.md`，所有任务显式引用它。
 2. **明确白名单**：每单写清输入文件（绝对或工作区相对路径）、允许输出路径、禁止碰的文件、自检命令与判定标准。
-3. **控制并发与粒度**：同时运行不超过 2 个并行节点；写入范围互不重叠才并行，生成类脚本保持单写入者。
+3. **控制并发与粒度**：同时运行不超过 4 个并行节点；写入范围互不重叠才并行，生成类脚本保持单写入者。
 4. **先备份再合并**：改动业务源文件前确认在 git 中或已备份；已定稿的批量字面替换优先用 `safe_patch.py`。
 
 ## 低上下文铁律与内置效率脚本
@@ -47,7 +47,8 @@ description: 多智能体分工、成本控制与低上下文协作规范。适�
 
 ## 验收
 
-- 数字优先用脚本、断言或独立计算式复核；高风险结论交 `formation_review`（GPT Sol）独立复算。
+- **免费预检先行**：`formation_review` 内置隔离区中文硬红线零 token 预检；对 `_work/` 草稿与 Stage 4 正式报告交付前跑 `skills/speak-human/lint_text.py`（编队激活期间不通过命令行访问 `.formation/`）。
+- 数字优先用脚本、断言或独立计算式复核；高风险结论交 `formation_review`（GPT Sol）独立复算；小改/纯文本复核可用 `reasoningEffort="low"` 省额度。
 - 文字检查任务覆盖、数字口径与引用，正式成稿遵循 `speak-human`，不卡字数与段数，逐句查杂糅。
-- 图表须用 `measure.py` 量化并用 `read_file` 或 `formation_review` 附图片实际审图。
-- Word 成稿交付前必须运行 `cn-academic-docx` 的 `lint_docx.py`。
+- 框图用 `visio-figure/measure.py` 量化，数据图遵循 `sci-plot` 规范，并用 `read_file` 或 `formation_review` 附图片实际审图。
+- Word 成稿交付前必须运行 `cn-academic-docx` 的 `lint_docx.py`（`gemini-reporter` 无命令行权限时由主会话代跑）。

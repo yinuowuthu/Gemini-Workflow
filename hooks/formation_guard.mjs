@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+﻿#!/usr/bin/env node
 // Antigravity PreToolUse hard permission guard for gemini-workflow (cross-platform Node.js, zero deps).
 //
 // Reads hook JSON payload from stdin without blocking on EOF and writes
@@ -24,7 +24,9 @@ const RUN_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 function emit(decision, reason = '') {
   const payload = reason ? { decision, reason } : { decision };
-  process.stdout.write(JSON.stringify(payload) + '\n');
+  process.stdout.write(JSON.stringify(payload) + '\n', () => {
+    process.exit(0);
+  });
 }
 
 function sha256Buf(buf) {
@@ -179,13 +181,14 @@ function verifyReviewGate(runDir, manifest, active) {
     return { ok: false, err: `state.json 缺失或损坏：${e.message}` };
   }
 
+  const cmpAscii = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const entries = [];
-  const tasks = Object.entries(state.nodes || {}).sort(([a], [b]) => a.localeCompare(b));
+  const tasks = Object.entries(state.nodes || {}).sort(([a], [b]) => cmpAscii(a, b));
   for (const [taskId, node] of tasks) {
     if (node.status !== 'completed') {
       return { ok: false, err: `节点 ${taskId} 未完成（status=${node.status}），禁止进入阶段 4` };
     }
-    const outputs = [...(node.outputs || [])].sort((a, b) => (a.path || '').localeCompare(b.path || ''));
+    const outputs = [...(node.outputs || [])].sort((a, b) => cmpAscii(a.path || '', b.path || ''));
     for (const out of outputs) {
       const rel = out.path || '';
       const art = path.join(runDir, 'tasks', taskId, ...rel.split('/'));
@@ -338,9 +341,7 @@ readStdinJson()
   .then((payload) => {
     const [decision, reason] = handleHook(payload || {});
     emit(decision, reason);
-    process.exit(0);
   })
   .catch((e) => {
     emit('deny', `PreToolUse hook 输入解析失败（fail-closed）：${e.message}`);
-    process.exit(0);
   });

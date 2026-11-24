@@ -7,7 +7,7 @@
       ],
       "env": {
         "PARATERA_BASE_URL": "https://llmapi.paratera.com/v1",
-        "CODEX_REVIEW_EFFORT": "medium"
+        "CODEX_REVIEW_EFFORT": "high"
       }
     }
   }

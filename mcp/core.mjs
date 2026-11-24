@@ -10,6 +10,7 @@
 // - output budget is a per-call reservation, not a provider billing hard cap
 // - cancellation is cooperative: a request already accepted by the provider may still be billed
 
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -19,15 +20,15 @@ const FORMATS = ['text', 'json', 'python', 'svg'];
 
 const DEFAULT_LIMITS = Object.freeze({
   maxNodes: 8,
-  concurrency: 2,
+  concurrency: 4,
   maxCalls: 12,
-  maxInputBytesPerCall: 32768,
-  maxTotalInputBytes: 131072,
+  maxInputBytesPerCall: 81920,
+  maxTotalInputBytes: 327680,
   maxOutputTokensPerCall: 8192,
-  maxTotalReservedOutputTokens: 65536,
+  maxTotalReservedOutputTokens: 98304,
   maxArtifactBytes: 65536,
   maxTaskArtifactBytes: 131072,
-  callTimeoutMs: 120000,
+  callTimeoutMs: 150000,
   runTimeoutMs: 600000,
   maxRepairs: 1,
   maxSummaryChars: 2000,
@@ -399,9 +400,9 @@ export function validatePlan(plan, limits, roles) {
 
 async function readJsonIfExists(file) {
   try {
-    return JSON.parse(await fs.readFile(file, 'utf8'));
+    return { exists: true, data: JSON.parse(await fs.readFile(file, 'utf8')) };
   } catch (e) {
-    if (e.code === 'ENOENT') return null;
+    if (e.code === 'ENOENT') return { exists: false, data: null };
     throw e;
   }
 }
@@ -417,15 +418,106 @@ function checkSvg(content) {
   if (reasons.length) throw accept(`SVG rejected: ${reasons.join(', ')}`);
 }
 
-function validateResponse(text, task, limits) {
-  if (typeof text !== 'string' || text.trim() === '') throw accept('model returned no text');
-  let s = text.trim();
-  if (s.startsWith('```')) {
-    s = s.replace(/^```[A-Za-z0-9_-]*[ \t]*\r?\n?/, '').replace(/\r?\n?```$/, '').trim();
+const WRITE_DASH_RE = /——|--(?![a-zA-Z0-9-])/;
+const WRITE_DEFENSIVE_RE =
+  /不能证明|不足以说明|不代表|不等于|不意味着|不能确认|不保证|不能承诺|尚不能|无法证明|更准确地说|需要注意的是|尚待|仍需|暂定|仅作为|仅用于|只能说明|在一定程度上/;
+const WRITE_UNNUMBERED_RE = /见下图|见上图|如下图所示|如图所示|见下表|如表所示|见下式|见上式|如下式所示/;
+
+function checkWriteChineseRedlines(filePath, content) {
+  if (!/\.(md|txt|tex|rst)$/i.test(filePath) || !/[\u4e00-\u9fff]/.test(content)) return;
+  const hits = [];
+  const lines = content.split(/\r?\n/);
+  let inFence = false;
+  for (let i = 0; i < lines.length && hits.length < 6; i++) {
+    const raw = lines[i];
+    if (raw.trim().startsWith('```')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const cleaned = raw.replace(/`[^`]*`/g, '');
+    const m1 = cleaned.match(WRITE_DASH_RE);
+    if (m1) hits.push(`L${i + 1} 破折号 "${m1[0]}"`);
+    const m2 = cleaned.match(WRITE_DEFENSIVE_RE);
+    if (m2) hits.push(`L${i + 1} 防御性表达 "${m2[0]}"`);
+    const m3 = cleaned.match(WRITE_UNNUMBERED_RE);
+    if (m3) hits.push(`L${i + 1} 无编号引用 "${m3[0]}"`);
   }
+  if (hits.length > 0) {
+    throw accept(`中文写作硬红线违规（${filePath}）：${hits.join('；')}。请删除破折号、防御性表达并补全图表/公式编号后重输出。`);
+  }
+}
+
+function checkPythonSyntax(filePath, content) {
+  return new Promise((resolve, reject) => {
+    const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+    const child = spawn(pyBin, ['-c', 'import sys, ast; ast.parse(sys.stdin.read())'], {
+      stdio: ['pipe', 'ignore', 'pipe'],
+      windowsHide: true,
+    });
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+      resolve(); // never block run if python interpreter hangs
+    }, 3000);
+    child.stderr.on('data', (d) => {
+      if (stderr.length < 1000) stderr += d.toString('utf8');
+    });
+    child.stdin.on('error', () => {});
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve(); // python not installed -> skip syntax precheck gracefully
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        const msg = stderr.trim().split(/\r?\n/).slice(-3).join(' | ') || `exit ${code}`;
+        reject(accept(`Python syntax error in "${filePath}": ${msg}`));
+        return;
+      }
+      resolve();
+    });
+    try {
+      child.stdin.write(content, 'utf8');
+      child.stdin.end();
+    } catch {
+      /* handled by close/error */
+    }
+  });
+}
+
+function parseJsonObjectLoose(text) {
+  const s = text.trim();
+  try {
+    return JSON.parse(s);
+  } catch {
+    /* try fenced block */
+  }
+  const fenced = s.match(/```(?:json)?[ \t]*\r?\n?([\s\S]*?)\r?\n?```/i);
+  if (fenced) {
+    try {
+      return JSON.parse(fenced[1].trim());
+    } catch {
+      /* try outer braces */
+    }
+  }
+  const start = s.indexOf('{');
+  const end = s.lastIndexOf('}');
+  if (start >= 0 && end > start) {
+    return JSON.parse(s.slice(start, end + 1));
+  }
+  throw new Error('not valid JSON');
+}
+
+async function validateResponse(text, task, limits) {
+  if (typeof text !== 'string' || text.trim() === '') throw accept('model returned no text');
   let obj;
   try {
-    obj = JSON.parse(s);
+    obj = parseJsonObjectLoose(text);
   } catch {
     throw accept('model reply is not valid JSON');
   }
@@ -461,6 +553,11 @@ function validateResponse(text, task, limits) {
       }
     } else if (o.format === 'svg') {
       checkSvg(f.content);
+    } else if (o.format === 'python') {
+      await checkPythonSyntax(o.path, f.content);
+    }
+    if (task.role === 'write') {
+      checkWriteChineseRedlines(o.path, f.content);
     }
     for (const needle of o.mustContain) {
       if (!f.content.includes(needle)) throw accept(`output "${o.path}" is missing required text ${JSON.stringify(needle)}`);
@@ -475,7 +572,7 @@ function validateResponse(text, task, limits) {
 
 export async function runPlan(plan, options) {
   if (!isPlainObject(options)) throw err('EINVALIDOPTIONS', 'options must be an object');
-  const { root, runDir, roles, generate, signal, onProgress, systemPrompts } = options;
+  const { root, runDir, roles, generate, signal, onProgress, systemPrompts, repairNotes } = options;
   const limits = normalizeLimits(options.limits);
   const normalizedRoles = normalizeRoles(roles);
   if (!normalizedRoles) throw err('EINVALIDROLES', 'options.roles must define all five fixed roles');
@@ -484,6 +581,14 @@ export async function runPlan(plan, options) {
   if (typeof root !== 'string' || root.trim() === '') throw err('EINVALIDOPTIONS', 'options.root must be a directory path');
   if (typeof runDir !== 'string' || runDir.trim() === '') throw err('EINVALIDOPTIONS', 'options.runDir must be a path');
   const systems = normalizeSystemPrompts(systemPrompts);
+  const normalizedRepairs =
+    repairNotes && isPlainObject(repairNotes)
+      ? Object.fromEntries(
+          Object.entries(repairNotes)
+            .filter(([k, v]) => typeof k === 'string' && typeof v === 'string' && v.trim())
+            .map(([k, v]) => [k, v.trim().slice(0, 4000)])
+        )
+      : null;
 
   const rootReal = await fs.realpath(path.resolve(root)).catch(() => {
     throw err('EROOT', `root does not exist: ${root}`);
@@ -504,19 +609,43 @@ export async function runPlan(plan, options) {
   const statePath = path.join(runReal, 'state.json');
   const lockPath = path.join(runReal, 'lock');
 
-  let lockHandle = null;
-  try {
-    lockHandle = await fs.open(lockPath, 'wx');
-    await lockHandle.writeFile(JSON.stringify({ pid: process.pid, startedAt: nowIso() }));
-  } catch (e) {
-    if (e.code === 'EEXIST') {
-      throw err('ELOCKED', `runDir is locked by another writer (${lockPath}); do not delete the lock while a run is active, verify and remove it manually`);
+  const isPidAlive = (pid) => {
+    if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (e) {
+      return e && e.code === 'EPERM';
     }
-    throw e;
-  }
+  };
 
-  // created after the lock: a losing writer must not leave directories behind
-  const tasksRoot = await ensureDirChain(path.join(runReal, 'tasks'), runReal, 'ERUNDIR');
+  let lockHandle = null;
+  for (let lockAttempt = 0; lockAttempt < 2; lockAttempt++) {
+    try {
+      lockHandle = await fs.open(lockPath, 'wx');
+      break;
+    } catch (e) {
+      if (e.code === 'EEXIST' && lockAttempt === 0) {
+        let stale = false;
+        try {
+          const rawLock = JSON.parse(await fs.readFile(lockPath, 'utf8'));
+          if (rawLock && typeof rawLock.pid === 'number' && !isPidAlive(rawLock.pid)) {
+            stale = true;
+          }
+        } catch {
+          stale = false;
+        }
+        if (stale) {
+          await fs.unlink(lockPath).catch(() => undefined);
+          continue;
+        }
+      }
+      if (e.code === 'EEXIST') {
+        throw err('ELOCKED', `runDir is locked by another writer (${lockPath}); do not delete the lock while a run is active, verify and remove it manually`);
+      }
+      throw e;
+    }
+  }
 
   let tmpSeq = 0;
   let writeChain = Promise.resolve();
@@ -535,11 +664,16 @@ export async function runPlan(plan, options) {
   let saveState = null;
   let ownsState = false;
   try {
+    await lockHandle.writeFile(JSON.stringify({ pid: process.pid, startedAt: nowIso() }));
+    // created after the lock inside try/finally so any failure cleans up the lock
+    const tasksRoot = await ensureDirChain(path.join(runReal, 'tasks'), runReal, 'ERUNDIR');
+
     const fingerprint = sha256(JSON.stringify({ plan: thePlan, roles: normalizedRoles, limits, system: systems || {} }));
     const stateStat = await fs.lstat(statePath).catch(() => null);
     if (stateStat && stateStat.isSymbolicLink()) throw err('ESTATE', 'state.json is a symlink; refusing to read it');
-    const existing = await readJsonIfExists(statePath);
-    if (existing) {
+    const existingRes = await readJsonIfExists(statePath);
+    if (existingRes.exists) {
+      const existing = existingRes.data;
       assertStateShape(existing);
       if (existing.fingerprint !== fingerprint) {
         throw err('EFINGERPRINT', 'state.json fingerprint does not match this plan/roles/limits/systemPrompts; use a fresh runDir instead of reusing this one');
@@ -548,6 +682,7 @@ export async function runPlan(plan, options) {
         throw err('EFINGERPRINT', 'state.json was created with different options.systemPrompts');
       }
       state = existing;
+      state.status = 'running';
       resumed = true;
       ownsState = true;
     } else {
@@ -640,6 +775,20 @@ export async function runPlan(plan, options) {
         n.outputs = [];
         n.summary = '';
         repaired.push(t.id);
+      }
+    }
+    // Explicit review-driven repairs: reset only targeted nodes (and let descendants cascade below)
+    // while keeping state.budget intact so untouched completed nodes are reused with zero re-billing.
+    if (resumed && normalizedRepairs) {
+      for (const taskId of Object.keys(normalizedRepairs)) {
+        const n = state.nodes[taskId];
+        if (!n) throw err('EINVALIDREPAIR', `repair task "${taskId}" is not in plan`);
+        n.status = 'pending';
+        n.outputs = [];
+        n.summary = '';
+        n.endedAt = null;
+        n.repairs = 0;
+        if (!repaired.includes(taskId)) repaired.push(taskId);
       }
     }
     // a re-run upstream invalidates every completed descendant: new code must not ship with old docs
@@ -742,6 +891,7 @@ export async function runPlan(plan, options) {
 
     const buildInputs = async (task) => {
       const parts = [];
+      const digestEntries = [];
       for (const inp of task.inputs) {
         if (inp.from === 'workspace') {
           const target = path.resolve(rootReal, inp.path);
@@ -758,6 +908,7 @@ export async function runPlan(plan, options) {
           if (st.size > limits.maxInputBytesPerCall) throw err('EINPUTTOOBIG', `workspace input ${inp.path} is ${st.size} bytes`, 'task');
           const buf = await fs.readFile(real);
           parts.push({ label: `workspace:${inp.path}`, text: buf.toString('utf8') });
+          digestEntries.push({ from: inp.from, task: '', path: inp.path, sha256: sha256(buf) });
         } else {
           const dep = nodeOf(inp.task);
           if (!dep || dep.status !== 'completed') throw err('EDEP', `dependency "${inp.task}" is not completed`, 'task');
@@ -765,11 +916,13 @@ export async function runPlan(plan, options) {
           if (!rec) throw err('EDEP', `dependency "${inp.task}" has no output "${inp.path}"`, 'task');
           const file = await realFileInside(path.join(tasksRoot, inp.task, rec.path), tasksRoot, 'EHASH', `dependency artifact "${inp.task}/${rec.path}"`);
           const buf = await fs.readFile(file);
-          if (sha256(buf) !== rec.sha256) throw err('EHASH', `dependency artifact changed on disk: ${inp.task}/${rec.path}`, 'task');
+          const actualHash = sha256(buf);
+          if (actualHash !== rec.sha256) throw err('EHASH', `dependency artifact changed on disk: ${inp.task}/${rec.path}`, 'task');
           parts.push({ label: `task:${inp.task}:${inp.path}`, text: buf.toString('utf8') });
+          digestEntries.push({ from: inp.from, task: inp.task, path: inp.path, sha256: actualHash });
         }
       }
-      return parts;
+      return { parts, inputDigest: sha256(JSON.stringify(digestEntries)) };
     };
 
     const buildPrompt = (task, parts) => {
@@ -784,6 +937,11 @@ export async function runPlan(plan, options) {
       ];
       for (const p of parts) {
         lines.push(`<<<${p.label}>>>`, p.text, '<<<END>>>');
+      }
+      if (normalizedRepairs && normalizedRepairs[task.id]) {
+        lines.push('');
+        lines.push('REVIEW_REPAIR_FEEDBACK (previous output was BLOCKED by independent review; fix all listed issues):');
+        lines.push(normalizedRepairs[task.id]);
       }
       lines.push('');
       lines.push(
@@ -874,6 +1032,10 @@ export async function runPlan(plan, options) {
       return written;
     };
 
+    const persistedCompleted = new Set(
+      thePlan.tasks.filter((t) => nodeOf(t.id).status === 'completed').map((t) => t.id)
+    );
+
     const execTask = async (task) => {
       const node = nodeOf(task.id);
       node.status = 'running';
@@ -881,24 +1043,29 @@ export async function runPlan(plan, options) {
       delete node.error;
       emit({ type: 'task-start', taskId: task.id });
       try {
-        const parts = await buildInputs(task);
-        const inputDigest = await inputFingerprint(task);
-        if (!inputDigest) throw err('EINPUTPATH', 'cannot hash the declared inputs of this task', 'task');
+        const { parts, inputDigest } = await buildInputs(task);
         node.inputDigest = inputDigest;
         let prompt = buildPrompt(task, parts);
         for (;;) {
+          if (stopped || signal?.aborted) {
+            throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled before call');
+          }
           const system = systems && systems[task.role] ? systems[task.role] : ROLE_SYSTEM[task.role];
           const bytes = Buffer.byteLength(system, 'utf8') + Buffer.byteLength(prompt, 'utf8');
           reserveCall(bytes); // throws before any counter changes
           node.attempts += 1;
           const attempt = node.attempts;
           await saveState(); // calls/bytes/reservation/attempt persisted before generate
+          if (stopped || signal?.aborted) {
+            throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled before model invocation');
+          }
           emit({ type: 'call-start', taskId: task.id, attempt, bytes });
           const raw = await callModel(task, system, prompt, attempt);
           const text = raw && typeof raw.text === 'string' ? raw.text : '';
           const taskDir = await ensureDirChain(path.join(tasksRoot, task.id), tasksRoot, 'ERUNDIR');
           await fs.writeFile(path.join(taskDir, `raw-${attempt}.txt`), text);
           if (!Array.isArray(node.calls)) node.calls = [];
+          const finishReason = raw && typeof raw.finishReason === 'string' ? raw.finishReason : null;
           node.calls.push({
             attempt,
             role: task.role,
@@ -907,16 +1074,23 @@ export async function runPlan(plan, options) {
             at: nowIso(),
             inputBytes: bytes,
             maxTokens: limits.maxOutputTokensPerCall,
+            finishReason,
             usage: persistableUsage(raw && raw.usage),
           });
           let parsed = null;
           let rejection = null;
           try {
-            parsed = validateResponse(text, task, limits);
+            parsed = await validateResponse(text, task, limits);
           } catch (e) {
             rejection = e;
           }
           if (rejection) {
+            if (finishReason === 'length') {
+              throw err(
+                'ETRUNCATED',
+                `model output truncated at maxOutputTokensPerCall (${limits.maxOutputTokensPerCall}); split this task into smaller nodes instead of retrying`
+              );
+            }
             node.error = { code: 'EACCEPT', message: rejection.message };
             if (node.repairs < limits.maxRepairs) {
               node.repairs += 1;
@@ -938,6 +1112,7 @@ export async function runPlan(plan, options) {
           node.endedAt = nowIso();
           delete node.error;
           await saveState(); // artifacts are on disk and hashed before downstream is scheduled
+          persistedCompleted.add(task.id);
           emit({ type: 'task-done', taskId: task.id, outputs: outputs.map((o) => o.path) });
           return;
         }
@@ -946,7 +1121,10 @@ export async function runPlan(plan, options) {
         node.status = code === 'ECANCEL' ? 'cancelled' : 'failed';
         node.error = { code, message: String(e.message || e) };
         node.endedAt = nowIso();
-        if (code === 'EMAXCALLS' || code === 'EINPUTTOTAL' || code === 'EOUTPUTTOTAL' || code === 'ETIMEOUT_RUN' || code === 'ECANCEL') {
+        if (code === 'EMAXCALLS' || code === 'EINPUTTOTAL' || code === 'EOUTPUTTOTAL') {
+          // Stop scheduling new work, but let already-billed in-flight sibling calls finish cleanly
+          if (!stopped) stopped = { code, message: node.error.message };
+        } else if (code === 'ETIMEOUT_RUN' || code === 'ECANCEL') {
           if (!stopped) stopped = { code, message: node.error.message };
           abortAll({ code, message: node.error.message });
         }
@@ -958,7 +1136,7 @@ export async function runPlan(plan, options) {
     const isReady = (task) => {
       const n = nodeOf(task.id);
       if (n.status !== 'pending') return false;
-      return task.dependsOn.every((d) => nodeOf(d).status === 'completed');
+      return task.dependsOn.every((d) => persistedCompleted.has(d) && nodeOf(d).status === 'completed');
     };
 
     const inflight = new Map();

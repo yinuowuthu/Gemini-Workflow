@@ -7,13 +7,16 @@
 //   Stage 3 (Official Codex GPT Sol)-> formation_review (OS read-only sandbox, writes signed review_gate.json)
 //   Stage 4 (Antigravity Gemini)    -> PreToolUse hook checks review_gate.json; formation_apply merges approved outputs
 
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   buildRoleRoutes,
   createDefaultSettings,
+  getPluginDataDir,
   loadSettings,
   resolveChannelApiKey,
   sanitizeSettingsForUi,
@@ -38,15 +41,15 @@ const SETTINGS_HTML_PATH = path.join(__dirname, 'ui', 'settings.html');
 
 export const DEFAULT_LIMITS = Object.freeze({
   maxNodes: 8,
-  concurrency: 2,
+  concurrency: 4,
   maxCalls: 12,
-  maxInputBytesPerCall: 32768,
-  maxTotalInputBytes: 131072,
+  maxInputBytesPerCall: 81920,
+  maxTotalInputBytes: 327680,
   maxOutputTokensPerCall: 8192,
-  maxTotalReservedOutputTokens: 65536,
+  maxTotalReservedOutputTokens: 98304,
   maxArtifactBytes: 65536,
   maxTaskArtifactBytes: 131072,
-  callTimeoutMs: 120000,
+  callTimeoutMs: 150000,
   runTimeoutMs: 600000,
   maxRepairs: 1,
   maxSummaryChars: 2000,
@@ -54,7 +57,37 @@ export const DEFAULT_LIMITS = Object.freeze({
 
 const RUN_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const RESERVED_WIN_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)$/i;
-const MAX_REVIEW_BYTES = 48000;
+const MAX_REVIEW_BYTES = 131072;
+const REVIEW_TIMEOUT_MS = 240000;
+const REVIEW_TIMEOUT_HIGH_MS = 600000;
+
+const PRECHECK_DASH_RE = /——|--(?![a-zA-Z0-9-])/;
+const PRECHECK_DEFENSIVE_RE =
+  /不能证明|不足以说明|不代表|不等于|不意味着|不能确认|不保证|不能承诺|尚不能|无法证明|更准确地说|需要注意的是|尚待|仍需|暂定|仅作为|仅用于|只能说明|在一定程度上/;
+const PRECHECK_UNNUMBERED_RE = /见下图|见上图|如下图所示|如图所示|见下表|如表所示|见下式|见上式|如下式所示/;
+
+function precheckChineseText(label, content) {
+  if (!/[\u4e00-\u9fff]/.test(content)) return [];
+  const hits = [];
+  const lines = content.split(/\r?\n/);
+  let inFence = false;
+  for (let i = 0; i < lines.length && hits.length < 15; i++) {
+    const raw = lines[i];
+    if (raw.trim().startsWith('```')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const cleaned = raw.replace(/`[^`]*`/g, '');
+    const m1 = cleaned.match(PRECHECK_DASH_RE);
+    if (m1) hits.push(`${label}:L${i + 1} 破折号 "${m1[0]}"`);
+    const m2 = cleaned.match(PRECHECK_DEFENSIVE_RE);
+    if (m2) hits.push(`${label}:L${i + 1} 防御性表达 "${m2[0]}"`);
+    const m3 = cleaned.match(PRECHECK_UNNUMBERED_RE);
+    if (m3) hits.push(`${label}:L${i + 1} 无编号引用 "${m3[0]}"`);
+  }
+  return hits;
+}
 
 function sha256(bufOrStr) {
   return createHash('sha256').update(bufOrStr).digest('hex');
@@ -164,14 +197,47 @@ function getRunPaths(rootReal, runId) {
   };
 }
 
-async function computeArtifactsDigest(runDir, state) {
+function cmpAscii(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function sliceUtf8Bytes(str, maxBytes) {
+  if (maxBytes <= 0) return '';
+  const buf = Buffer.from(String(str ?? ''), 'utf8');
+  if (buf.length <= maxBytes) return String(str ?? '');
+  let end = maxBytes;
+  // Back off continuation bytes (10xxxxxx) so we never split a multi-byte UTF-8 sequence
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString('utf8');
+}
+
+async function computeArtifactsDigest(runDir, state, plan = null) {
   const entries = [];
-  const tasks = Object.entries(state.nodes || {}).sort(([a], [b]) => a.localeCompare(b));
+  const snapshotMap = new Map();
+  const tasks = Object.entries(state.nodes || {}).sort(([a], [b]) => cmpAscii(a, b));
+  if (plan && Array.isArray(plan.tasks)) {
+    const stateTaskIds = new Set(tasks.map(([id]) => id));
+    for (const pt of plan.tasks) {
+      if (!stateTaskIds.has(pt.id)) {
+        throw fail('EUNFINISHED', `plan task "${pt.id}" is missing from state.json`);
+      }
+      const node = state.nodes[pt.id];
+      const declaredPaths = new Set((pt.outputs || []).map((o) => o.path.toLowerCase()));
+      const actualPaths = new Set((node?.outputs || []).map((o) => String(o.path || '').toLowerCase()));
+      for (const dp of declaredPaths) {
+        if (!actualPaths.has(dp)) {
+          throw fail('EUNFINISHED', `plan output "${pt.id}/${dp}" is missing from state.json`);
+        }
+      }
+    }
+  }
   for (const [taskId, node] of tasks) {
     if (node.status !== 'completed') {
       throw fail('EUNFINISHED', `task "${taskId}" is not completed (status=${node.status})`);
     }
-    const outputs = [...(node.outputs || [])].sort((a, b) => a.path.localeCompare(b.path));
+    const outputs = [...(node.outputs || [])].sort((a, b) => cmpAscii(a.path, b.path));
     for (const out of outputs) {
       const abs = path.join(runDir, 'tasks', taskId, ...out.path.split('/'));
       const st = await fs.lstat(abs);
@@ -187,10 +253,12 @@ async function computeArtifactsDigest(runDir, state) {
         );
       }
       entries.push({ taskId, path: out.path, sha256: actualHash, bytes: buf.length });
+      snapshotMap.set(`${taskId}::${out.path.toLowerCase()}`, { taskId, path: out.path, sha256: actualHash, buf });
     }
   }
   return {
     entries,
+    snapshotMap,
     artifactsHash: sha256(JSON.stringify(entries)),
   };
 }
@@ -240,12 +308,25 @@ function validateReviewResult(obj) {
   if (!Array.isArray(obj.non_blocking) || !Array.isArray(obj.evidence)) {
     throw fail('EINVALIDREVIEW', 'review non_blocking and evidence must be arrays');
   }
+  const clipStr = (v, n) => {
+    const s = String(v ?? '').trim();
+    return s.length <= n ? s : s.slice(0, n - 1) + '…';
+  };
   return {
     verdict: obj.verdict,
-    summary: obj.summary.trim().slice(0, 800),
-    blocking_issues: obj.blocking_issues.slice(0, 20),
-    non_blocking: obj.non_blocking.slice(0, 20),
-    evidence: obj.evidence.slice(0, 30),
+    summary: clipStr(obj.summary, 600),
+    blocking_issues: obj.blocking_issues.slice(0, 12).map((b) =>
+      b && typeof b === 'object'
+        ? {
+            location: clipStr(b.location, 120),
+            issue: clipStr(b.issue, 280),
+            impact: clipStr(b.impact, 240),
+            fix: clipStr(b.fix, 280),
+          }
+        : { location: '', issue: clipStr(b, 280), impact: '', fix: '' }
+    ),
+    non_blocking: obj.non_blocking.slice(0, 10).map((x) => clipStr(x, 220)),
+    evidence: obj.evidence.slice(0, 15).map((x) => clipStr(x, 220)),
   };
 }
 
@@ -257,16 +338,70 @@ export function createFormationService({
   codexImpl = callCodexCli,
 } = {}) {
   const inflight = new Map();
+  let lastWorkspaceRoot = '';
+
+  const recentWsFile = () => path.join(getPluginDataDir(env), 'recent_workspaces.json');
+
+  async function loadRecentWorkspaces() {
+    const out = [];
+    const seen = new Set();
+    const push = (p) => {
+      if (typeof p !== 'string' || !p.trim()) return;
+      const norm = p.trim();
+      const key = process.platform === 'win32' ? norm.toLowerCase() : norm;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(norm);
+      }
+    };
+    if (lastWorkspaceRoot) push(lastWorkspaceRoot);
+    try {
+      const raw = await fs.readFile(recentWsFile(), 'utf8');
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) arr.forEach(push);
+    } catch {
+      /* optional */
+    }
+    const defaultScratch = path.join(os.homedir(), '.gemini', 'antigravity', 'scratch');
+    push(defaultScratch);
+    const existing = [];
+    for (const p of out) {
+      try {
+        const st = await fs.stat(p);
+        if (st.isDirectory()) existing.push(p);
+      } catch {
+        /* drop deleted/temp directories */
+      }
+      if (existing.length >= 6) break;
+    }
+    return existing;
+  }
+
+  async function recordRecentWorkspace(rootReal) {
+    lastWorkspaceRoot = rootReal;
+    try {
+      const list = await loadRecentWorkspaces();
+      const key = process.platform === 'win32' ? rootReal.toLowerCase() : rootReal;
+      const next = [rootReal, ...list.filter((p) => (process.platform === 'win32' ? p.toLowerCase() : p) !== key)].slice(0, 6);
+      const dir = getPluginDataDir(env);
+      await fs.mkdir(dir, { recursive: true });
+      await atomicWriteJson(recentWsFile(), next);
+    } catch {
+      /* non-fatal */
+    }
+  }
 
   async function planLock({
     workspaceRoot,
     plan,
+    userGoal = '',
     allowedReportOutputs = [],
     allowedApplyTargets = [],
     specPath = null,
     runId: requestedRunId = null,
   }) {
     const rootReal = await resolveWorkspaceRoot(workspaceRoot);
+    await recordRecentWorkspace(rootReal);
     const activeSettings = await loadSettings(env);
     const activeRoles = buildRoleRoutes(activeSettings);
     const validatedPlan = validatePlan(plan, DEFAULT_LIMITS, activeRoles);
@@ -302,6 +437,7 @@ export function createFormationService({
     const planHash = sha256(planSerialized);
     await fs.writeFile(paths.planFile, planSerialized, 'utf8');
 
+    const cleanGoal = typeof userGoal === 'string' ? userGoal.trim().slice(0, 6000) : '';
     const manifest = {
       version: 1,
       runId,
@@ -310,6 +446,7 @@ export function createFormationService({
       createdAt: nowIso(),
       updatedAt: nowIso(),
       planHash,
+      userGoal: cleanGoal,
       specPath: cleanSpec,
       allowedReportOutputs: reportWhitelist,
       allowedApplyTargets: applyWhitelist,
@@ -340,8 +477,9 @@ export function createFormationService({
     };
   }
 
-  async function executeRun({ workspaceRoot, runId, isResume = false }) {
+  async function executeRun({ workspaceRoot, runId, isResume = false, repairTasks = null }) {
     const rootReal = await resolveWorkspaceRoot(workspaceRoot);
+    await recordRecentWorkspace(rootReal);
     const paths = getRunPaths(rootReal, runId);
     const lockKey = `${rootReal}::${runId}`;
     if (inflight.has(lockKey)) {
@@ -357,6 +495,39 @@ export function createFormationService({
       throw fail('ECLOSED', `run "${runId}" is already closed`);
     }
 
+    let repairNotes = null;
+    if (repairTasks !== null && repairTasks !== undefined) {
+      if (!isResume) {
+        throw fail('EINVALIDARGS', 'repairTasks is only allowed with formation_resume');
+      }
+      if (manifest.stage !== 'REVIEW_BLOCKED') {
+        throw fail('ESTAGE', `repairTasks requires stage REVIEW_BLOCKED, got "${manifest.stage}"`);
+      }
+      const prevReviewRepairs = Number(manifest.reviewRepairs || 0);
+      if (prevReviewRepairs >= 1) {
+        throw fail('EMAXREPAIRS', 'this run has already used its 1 allowed post-review repair');
+      }
+      if (!Array.isArray(repairTasks) || repairTasks.length === 0 || repairTasks.length > 8) {
+        throw fail('EINVALIDARGS', 'repairTasks must be a non-empty array (1-8 items)');
+      }
+      const validIds = new Set((plan.tasks || []).map((t) => t.id));
+      repairNotes = {};
+      for (const item of repairTasks) {
+        const id = String(item?.id || '').trim();
+        const fb = String(item?.feedback || '').trim();
+        if (!id || !validIds.has(id)) {
+          throw fail('EINVALIDARGS', `repairTasks references unknown task id "${id}"`);
+        }
+        if (!fb) {
+          throw fail('EINVALIDARGS', `repairTasks["${id}"].feedback must be non-empty`);
+        }
+        repairNotes[id] = fb.slice(0, 4000);
+      }
+      manifest.reviewRepairs = prevReviewRepairs + 1;
+    }
+
+    const prevStage = manifest.stage;
+    const prevReviewGateHash = manifest.reviewGateHash ?? null;
     const controller = new AbortController();
     inflight.set(lockKey, controller);
     try {
@@ -381,6 +552,7 @@ export function createFormationService({
         roles: activeRoles,
         limits: DEFAULT_LIMITS,
         systemPrompts: WORKER_SYSTEM,
+        repairNotes,
         generate,
         signal: controller.signal,
       });
@@ -408,12 +580,27 @@ export function createFormationService({
       });
 
       return { ...result, stage: manifest.stage, resumed: isResume || result.resumed };
+    } catch (e) {
+      // Never leave manifest/active_run stuck in RUNNING if runPlan throws early (e.g. ELOCKED/EFINGERPRINT)
+      manifest.stage = e?.code === 'ELOCKED' ? prevStage : 'FAILED';
+      manifest.reviewGateHash = e?.code === 'ELOCKED' ? prevReviewGateHash : null;
+      manifest.updatedAt = nowIso();
+      await atomicWriteJson(paths.manifestFile, manifest).catch(() => undefined);
+      await atomicWriteJson(paths.activeFile, {
+        version: 1,
+        runId,
+        stage: manifest.stage,
+        planHash: manifest.planHash,
+        reviewGateHash: manifest.reviewGateHash,
+        updatedAt: manifest.updatedAt,
+      }).catch(() => undefined);
+      throw e;
     } finally {
       inflight.delete(lockKey);
     }
   }
 
-  async function reviewRun({ workspaceRoot, runId, focus = '', images = [], reasoningEffort = 'medium' }) {
+  async function reviewRun({ workspaceRoot, runId, focus = '', images = [], reasoningEffort = '' }) {
     const rootReal = await resolveWorkspaceRoot(workspaceRoot);
     const paths = getRunPaths(rootReal, runId);
     const { raw: planRaw, data: plan } = await readJsonSafe(paths.planFile, 'ERUNNOTFOUND');
@@ -429,7 +616,7 @@ export function createFormationService({
     }
 
     const { data: state } = await readJsonSafe(paths.stateFile);
-    const { entries, artifactsHash } = await computeArtifactsDigest(paths.runDir, state);
+    const { entries, snapshotMap, artifactsHash } = await computeArtifactsDigest(paths.runDir, state, plan);
     if (manifest.artifactsHash && manifest.artifactsHash !== artifactsHash) {
       throw fail('ETAMPER', 'artifacts hash changed after execution');
     }
@@ -445,17 +632,26 @@ export function createFormationService({
       validatedImages.push(abs);
     }
 
-    // Build bounded read-only review packet
+    // Build bounded read-only review packet (UTF-8 byte accurate; high-priority blocks first)
     const chunks = [];
+    const truncatedItems = [];
     let usedBytes = 0;
     const appendChunk = (title, content) => {
-      const block = `\n=== ${title} ===\n${content}\n`;
+      const header = `\n=== ${title} ===\n`;
+      const footer = '\n';
+      const block = `${header}${content}${footer}`;
       const bLen = Buffer.byteLength(block, 'utf8');
       if (usedBytes + bLen > MAX_REVIEW_BYTES) {
-        const remain = Math.max(0, MAX_REVIEW_BYTES - usedBytes - 120);
+        truncatedItems.push(title);
+        const truncHeader = `\n=== ${title} (truncated) ===\n`;
+        const truncFooter = '\n...[TRUNCATED]\n';
+        const overhead = Buffer.byteLength(truncHeader + truncFooter, 'utf8');
+        const remain = MAX_REVIEW_BYTES - usedBytes - overhead;
         if (remain > 0) {
-          chunks.push(`\n=== ${title} (truncated) ===\n${block.slice(0, remain)}\n...[TRUNCATED]\n`);
-          usedBytes = MAX_REVIEW_BYTES;
+          const clipped = sliceUtf8Bytes(content, remain);
+          const part = `${truncHeader}${clipped}${truncFooter}`;
+          chunks.push(part);
+          usedBytes += Buffer.byteLength(part, 'utf8');
         }
         return;
       }
@@ -463,36 +659,68 @@ export function createFormationService({
       usedBytes += bLen;
     };
 
-    appendChunk('PLAN', JSON.stringify(plan, null, 2));
+    // Build review content from the exact hashed snapshot bytes (no TOCTOU double-read)
+    const precheckHits = [];
+    const artifactContents = [];
+    for (const item of entries) {
+      const snap = snapshotMap.get(`${item.taskId}::${item.path.toLowerCase()}`);
+      const content = snap.buf.toString('utf8');
+      if (/\.(md|txt|tex|rst)$/i.test(item.path)) {
+        precheckHits.push(...precheckChineseText(`${item.taskId}/${item.path}`, content));
+      }
+      artifactContents.push({ item, content });
+    }
+
+    if (manifest.userGoal) {
+      appendChunk('USER_GOAL (用户初始原始目标，审查必须核对产出与初始目标对齐)', manifest.userGoal);
+    }
     if (focus && String(focus).trim()) {
       appendChunk('REVIEW_FOCUS', String(focus).trim());
     }
-    if (manifest.specPath) {
-      try {
-        const specAbs = await fs.realpath(path.join(rootReal, ...manifest.specPath.split('/')));
-        if (inside(rootReal, specAbs)) {
-          appendChunk(`SPEC: ${manifest.specPath}`, await fs.readFile(specAbs, 'utf8'));
-        }
-      } catch {
-        appendChunk(`SPEC: ${manifest.specPath}`, '[SPEC FILE UNREADABLE]');
-      }
+    if (precheckHits.length > 0) {
+      appendChunk('LOCAL_PRECHECK (零 token 确定性预检命中，请逐条核实)', precheckHits.slice(0, 30).join('\n'));
     }
-    for (const item of entries) {
-      const abs = path.join(paths.runDir, 'tasks', item.taskId, ...item.path.split('/'));
-      const content = await fs.readFile(abs, 'utf8');
+    if (manifest.specPath) {
+      let specAbs;
+      try {
+        specAbs = await fs.realpath(path.join(rootReal, ...manifest.specPath.split('/')));
+      } catch {
+        throw fail('ESPECMISSING', `locked specPath "${manifest.specPath}" is missing or unreadable`);
+      }
+      if (!inside(rootReal, specAbs)) {
+        throw fail('EESCAPE', `locked specPath "${manifest.specPath}" escapes workspaceRoot`);
+      }
+      appendChunk(`SPEC: ${manifest.specPath}`, await fs.readFile(specAbs, 'utf8'));
+    }
+    appendChunk('PLAN', JSON.stringify(plan, null, 2));
+    for (const { item, content } of artifactContents) {
       appendChunk(`ARTIFACT ${item.taskId}/${item.path} (sha256=${item.sha256.slice(0, 12)})`, content);
     }
 
-    const reviewPrompt = [
+    const reviewLines = [
       '请作为独立只读审查者核对以下计划与隔离区产物。',
       '审查原则：',
-      '1. 核对产物是否满足计划指令、口径规格与必含项；',
-      '2. 若产物包含中文报告、论文或文字段落，必须按 speak-human 逐句核查 11 类问题：杂糅、聊天腔、翻译腔、频繁否定、防御性找补、破折号、引号强调、冒号分号密集、生造名词、替材料下总评、数字丢主体；',
-      '3. 仅基于真实证据指出阻断问题（影响正确性、主要结论或出现明显上述写作违规）与非阻断建议，不凑问题数量；',
-      '4. 若没有阻断问题，verdict 填 "PASS" 且 blocking_issues 为空数组；若有阻断问题，verdict 填 "BLOCK" 并写清位置、影响与修改建议；',
-      '5. 严格返回符合 JSON Schema 的单个 JSON 对象。',
-      chunks.join(''),
-    ].join('\n');
+      '1. 核对产物是否同时满足【用户初始目标 USER_GOAL】、【计划指令 PLAN】、【口径规格 SPEC】与必含项；若计划拆分或最终产物遗漏、偏离了用户初始目标，同样判 BLOCK；',
+      '2. 中文稿件核查（speak-human）：若产物包含中文报告、论文或文字段落，必须逐句核查 11 类问题：杂糅、聊天腔、翻译腔、频繁否定、防御性表达（0 出现硬红线，原稿自带未删净同样判 BLOCK，含否定找补及其换皮变体如尚待/仍需/暂定/仅作为/仅用于/只能说明/在一定程度上）、破折号、引号强调、冒号分号密集、生造名词、替材料下总评、数字丢主体；同时排查同义重申、词面注水与过度切碎；',
+      '3. 代码与数据脚本核查：若产物包含代码或数据处理脚本，核对逻辑与公式正确性、边界条件、单位与口径一致性、是否存在硬编码假数据；若生成 Word (.docx) 核对双通道中英文字体/OMML 公式/三线表规范；若生成图表脚本核对分辨率 ≥ 300 dpi 与中文字体防乱码配置；',
+    ];
+    if (validatedImages.length > 0) {
+      reviewLines.push(
+        '4. 附图视觉审查：已附带图片文件，请重点核查框图（字占图宽约 4.8%、标题大于正文、四边留白对称、无文字裁切或偏心）与数据图（坐标轴物理量与单位齐全、图例不遮挡曲线、字体清晰无重叠）；'
+      );
+    }
+    if (truncatedItems.length > 0) {
+      reviewLines.push(
+        `[截断警告] 以下内容超出 ${MAX_REVIEW_BYTES} 字节审查上限而被截断：${truncatedItems.join('；')}。若被截断产物包含未核查的关键代码或正文，请判 BLOCK 并建议拆分节点后复审。`
+      );
+    }
+    reviewLines.push(
+      '仅基于真实证据指出阻断问题（影响正确性、主要结论或出现明显上述写作/代码/图表违规）与非阻断建议，不凑问题数量；',
+      '若没有阻断问题，verdict 填 "PASS" 且 blocking_issues 为空数组；若有阻断问题，verdict 填 "BLOCK" 并写清位置、影响与修改建议；',
+      '严格返回符合 JSON Schema 的单个 JSON 对象。',
+      chunks.join('')
+    );
+    const reviewPrompt = reviewLines.join('\n');
 
     const activeSettings = await loadSettings(env);
     const reviewRole = activeSettings.roles.review;
@@ -501,43 +729,134 @@ export function createFormationService({
       throw fail('EPROVIDER', `review channel "${reviewRole.channel}" not found in settings`);
     }
 
+    // Fast-fail with zero model tokens if the review packet exceeds MAX_REVIEW_BYTES
+    if (truncatedItems.length > 0) {
+      const gateRecord = {
+        version: 1,
+        runId,
+        verdict: 'BLOCK',
+        status: 'REVIEW_BLOCKED',
+        reviewedAt: nowIso(),
+        reviewer: `${reviewRole.channel}/${reviewRole.model} (preflight-budget-gate)`,
+        sandbox: 'preflight',
+        planHash: manifest.planHash,
+        artifactsHash,
+        summary: `审查材料超出 ${MAX_REVIEW_BYTES} 字节上限而被截断，未调用审查模型以节省额度。`,
+        blocking_issues: [
+          {
+            location: 'review_packet',
+            issue: `以下内容超出 ${MAX_REVIEW_BYTES} 字节审查上限而被截断：${truncatedItems.slice(0, 6).join('；')}`,
+            impact: '存在未完整送审的内容，服务端硬门禁禁止签发 PASS',
+            fix: '请将大产物拆分为更小的任务节点或精简冗余内容后重跑复审',
+          },
+        ],
+        non_blocking: [],
+        evidence: precheckHits.slice(0, 10),
+        truncated: truncatedItems,
+      };
+      await atomicWriteJson(paths.reviewGateFile, gateRecord);
+      manifest.stage = gateRecord.status;
+      manifest.artifactsHash = artifactsHash;
+      manifest.reviewGateHash = null;
+      manifest.updatedAt = nowIso();
+      await atomicWriteJson(paths.manifestFile, manifest);
+      await atomicWriteJson(paths.activeFile, {
+        version: 1,
+        runId,
+        stage: manifest.stage,
+        planHash: manifest.planHash,
+        reviewGateHash: null,
+        updatedAt: manifest.updatedAt,
+      });
+      return {
+        ok: false,
+        runId,
+        stage: manifest.stage,
+        verdict: gateRecord.verdict,
+        reviewer: gateRecord.reviewer,
+        summary: gateRecord.summary,
+        blocking_issues: gateRecord.blocking_issues,
+        non_blocking: gateRecord.non_blocking,
+        evidence: gateRecord.evidence,
+        truncated: truncatedItems,
+        gateFile: paths.reviewGateFile,
+        allowedReportOutputs: manifest.allowedReportOutputs,
+        allowedApplyTargets: manifest.allowedApplyTargets,
+      };
+    }
+
+    const effectiveEffort = reasoningEffort || reviewChannel.reasoningEffort || env.CODEX_REVIEW_EFFORT || 'high';
+    const reviewTimeoutMs =
+      reviewChannel.type === 'openai-codex-cli' && (effectiveEffort === 'xhigh' || effectiveEffort === 'max')
+        ? REVIEW_TIMEOUT_HIGH_MS
+        : REVIEW_TIMEOUT_MS;
+
     let res;
     let sandboxMode = 'read-only';
-    if (reviewChannel.type === 'openai-codex-cli') {
-      res = await codexImpl({
-        model: reviewRole.model,
-        system: WORKER_SYSTEM.review,
-        prompt: reviewPrompt,
-        cwd: paths.runDir,
-        images: validatedImages,
-        reasoningEffort: reasoningEffort || reviewChannel.reasoningEffort || 'medium',
-        outputSchema: REVIEW_OUTPUT_SCHEMA,
-        codexBin: reviewChannel.codexPath || env.CODEX_CLI_PATH,
-      });
-    } else if (reviewChannel.type === 'openai-compatible') {
-      sandboxMode = 'zero-tool-api';
-      const { key } = await resolveChannelApiKey(reviewRole.channel, reviewChannel, env);
-      const schemaHint = `\n\n必须严格输出符合以下 JSON Schema 的单个 JSON 对象，不要附加 markdown 或说明：\n${JSON.stringify(REVIEW_OUTPUT_SCHEMA)}`;
-      res = await callOpenAICompatible({
-        channelId: reviewRole.channel,
-        model: reviewRole.model,
-        system: WORKER_SYSTEM.review,
-        prompt: reviewPrompt + schemaHint,
-        maxTokens: 4096,
-        apiKey: key,
-        baseUrl: reviewChannel.baseUrl,
-        fetchImpl,
-      });
-    } else if (reviewChannel.type === 'antigravity-native') {
-      throw fail(
-        'ENATIVEHOST',
-        `Review 角色当前路由到 Antigravity 原生模型（${reviewRole.model}），无法由外部 MCP 进程直接调用；请在 Formation Settings 中将 Review 切换为 openai-codex-cli 或任意 OpenAI 兼容 API 渠道。`
-      );
-    } else {
-      throw fail('EPROVIDER', `unsupported review channel type "${reviewChannel.type}"`);
+    const reviewCtrl = new AbortController();
+    const reviewTimer = setTimeout(() => {
+      reviewCtrl.abort(fail('ETIMEOUT', `formation_review exceeded ${reviewTimeoutMs}ms`));
+    }, reviewTimeoutMs);
+    try {
+      if (reviewChannel.type === 'openai-codex-cli') {
+        res = await codexImpl({
+          model: reviewRole.model,
+          system: WORKER_SYSTEM.review,
+          prompt: reviewPrompt,
+          cwd: paths.runDir,
+          images: validatedImages,
+          reasoningEffort: effectiveEffort,
+          outputSchema: REVIEW_OUTPUT_SCHEMA,
+          signal: reviewCtrl.signal,
+          codexBin: reviewChannel.codexPath || env.CODEX_CLI_PATH,
+        });
+      } else if (reviewChannel.type === 'openai-compatible') {
+        if (validatedImages.length > 0) {
+          throw fail(
+            'EUNSUPPORTED',
+            `当前 Review 渠道 "${reviewRole.channel}" 为纯文本 OpenAI 兼容 API，不支持审图（images）；请切换为 openai-codex-cli 渠道或移除 images 参数。`
+          );
+        }
+        sandboxMode = 'zero-tool-api';
+        const { key } = await resolveChannelApiKey(reviewRole.channel, reviewChannel, env);
+        const schemaHint = `\n\n必须严格输出符合以下 JSON Schema 的单个 JSON 对象，不要附加 markdown 或说明：\n${JSON.stringify(REVIEW_OUTPUT_SCHEMA)}`;
+        res = await callOpenAICompatible({
+          channelId: reviewRole.channel,
+          model: reviewRole.model,
+          system: WORKER_SYSTEM.review,
+          prompt: reviewPrompt + schemaHint,
+          maxTokens: 8192,
+          signal: reviewCtrl.signal,
+          apiKey: key,
+          baseUrl: reviewChannel.baseUrl,
+          fetchImpl,
+        });
+        if (res.finishReason === 'length') {
+          throw fail('ETRUNCATED', 'API Review 输出达到 max_tokens (8192) 被截断，请精简审查包或拆分子任务后重试。');
+        }
+      } else if (reviewChannel.type === 'antigravity-native') {
+        throw fail(
+          'ENATIVEHOST',
+          `Review 角色当前路由到 Antigravity 原生模型（${reviewRole.model}），无法由外部 MCP 进程直接调用；请在 Formation Settings 中将 Review 切换为 openai-codex-cli 或任意 OpenAI 兼容 API 渠道。`
+        );
+      } else {
+        throw fail('EPROVIDER', `unsupported review channel type "${reviewChannel.type}"`);
+      }
+    } finally {
+      clearTimeout(reviewTimer);
     }
 
     const parsed = validateReviewResult(parseJsonObjectLoose(res.text));
+    // Never issue PASS when review packet was truncated (unreviewed bytes cannot pass the hard gate)
+    if (truncatedItems.length > 0 && parsed.verdict === 'PASS') {
+      parsed.verdict = 'BLOCK';
+      parsed.blocking_issues.unshift({
+        location: 'review_packet',
+        issue: `审查材料超出 ${MAX_REVIEW_BYTES} 字节上限而被截断：${truncatedItems.slice(0, 4).join('；')}`,
+        impact: '存在未完整送审的内容，服务端硬门禁禁止签发 PASS',
+        fix: '请将大产物拆分为更小的任务节点或精简冗余内容后重跑复审',
+      });
+    }
     const gateRecord = {
       version: 1,
       runId,
@@ -552,6 +871,7 @@ export function createFormationService({
       blocking_issues: parsed.blocking_issues,
       non_blocking: parsed.non_blocking,
       evidence: parsed.evidence,
+      truncated: truncatedItems,
     };
 
     const gateSerialized = JSON.stringify(gateRecord, null, 2) + '\n';
@@ -582,31 +902,46 @@ export function createFormationService({
       blocking_issues: gateRecord.blocking_issues,
       non_blocking: gateRecord.non_blocking,
       evidence: gateRecord.evidence,
+      truncated: truncatedItems,
       gateFile: paths.reviewGateFile,
       allowedReportOutputs: manifest.allowedReportOutputs,
       allowedApplyTargets: manifest.allowedApplyTargets,
     };
   }
 
-  async function applyOutputs({ workspaceRoot, runId, mappings, dryRun = true }) {
+  async function applyOutputs({ workspaceRoot, runId, mappings, dryRun = true, previewToWork = false }) {
     const rootReal = await resolveWorkspaceRoot(workspaceRoot);
     const paths = getRunPaths(rootReal, runId);
     const { raw: planRaw } = await readJsonSafe(paths.planFile, 'ERUNNOTFOUND');
     const { data: manifest } = await readJsonSafe(paths.manifestFile, 'ERUNNOTFOUND');
     if (sha256(planRaw) !== manifest.planHash) throw fail('ETAMPER', 'plan.json hash mismatch');
-    if (manifest.stage !== 'REVIEW_PASSED') {
+
+    if (previewToWork) {
+      if (!['EXECUTED', 'REVIEW_BLOCKED', 'REVIEW_PASSED'].includes(manifest.stage)) {
+        throw fail(
+          'ESTAGE',
+          `previewToWork requires stage EXECUTED, REVIEW_BLOCKED, or REVIEW_PASSED, got "${manifest.stage}"`
+        );
+      }
+    } else if (manifest.stage !== 'REVIEW_PASSED') {
       throw fail('EGATELOCKED', `formation_apply denied: stage is "${manifest.stage}", requires REVIEW_PASSED`);
     }
 
-    const { raw: gateRaw, data: gate } = await readJsonSafe(paths.reviewGateFile, 'EGATELOCKED');
-    if (gate.verdict !== 'PASS' || sha256(gateRaw) !== manifest.reviewGateHash) {
-      throw fail('ETAMPER', 'review_gate.json verification failed');
-    }
-
     const { data: state } = await readJsonSafe(paths.stateFile);
-    const { artifactsHash } = await computeArtifactsDigest(paths.runDir, state);
-    if (artifactsHash !== gate.artifactsHash) {
-      throw fail('ETAMPER', 'artifacts modified after REVIEW_PASSED');
+    const { snapshotMap, artifactsHash } = await computeArtifactsDigest(paths.runDir, state);
+
+    if (previewToWork) {
+      if (manifest.artifactsHash && manifest.artifactsHash !== artifactsHash) {
+        throw fail('ETAMPER', 'artifacts modified after execution');
+      }
+    } else {
+      const { raw: gateRaw, data: gate } = await readJsonSafe(paths.reviewGateFile, 'EGATELOCKED');
+      if (gate.verdict !== 'PASS' || sha256(gateRaw) !== manifest.reviewGateHash) {
+        throw fail('ETAMPER', 'review_gate.json verification failed');
+      }
+      if (artifactsHash !== gate.artifactsHash) {
+        throw fail('ETAMPER', 'artifacts modified after REVIEW_PASSED');
+      }
     }
 
     if (!Array.isArray(mappings) || mappings.length === 0) {
@@ -614,24 +949,51 @@ export function createFormationService({
     }
 
     const whitelist = new Set(manifest.allowedApplyTargets || []);
+    const previewPrefix = `_work/preview/${runId}/`;
+    const isDryRun = dryRun !== false;
+    const seenTargets = new Set();
     const ops = [];
     for (const m of mappings) {
-      const taskId = String(m?.taskId || '');
-      const outputPath = normalizeRelPath(m?.outputPath, 'mapping.outputPath');
-      const targetPath = normalizeRelPath(m?.targetPath, 'mapping.targetPath');
-      if (!whitelist.has(targetPath)) {
-        throw fail('EPERMISSION', `targetPath "${targetPath}" is not in locked allowedApplyTargets`);
+      const taskId = String(m?.taskId || '').trim();
+      if (!/^[a-z][a-z0-9-]{0,31}$/.test(taskId)) {
+        throw fail('EINVALIDARGS', `invalid mapping.taskId "${taskId}"`);
       }
-      const srcAbs = path.join(paths.runDir, 'tasks', taskId, ...outputPath.split('/'));
-      const srcBuf = await fs.readFile(srcAbs);
+      const outputPath = normalizeRelPath(m?.outputPath, 'mapping.outputPath');
+      const snap = snapshotMap.get(`${taskId}::${outputPath.toLowerCase()}`);
+      if (!snap) {
+        throw fail(
+          'EPERMISSION',
+          `source "${taskId}/${outputPath}" is not a verified output registered in state.json`
+        );
+      }
+      let targetPath;
+      if (previewToWork) {
+        targetPath = m?.targetPath
+          ? normalizeRelPath(m.targetPath, 'mapping.targetPath')
+          : normalizeRelPath(`${previewPrefix}${taskId}/${snap.path}`, 'mapping.targetPath');
+        if (!targetPath.startsWith(previewPrefix)) {
+          throw fail('EPERMISSION', `previewToWork targetPath must stay inside "${previewPrefix}", got "${targetPath}"`);
+        }
+      } else {
+        targetPath = normalizeRelPath(m?.targetPath, 'mapping.targetPath');
+        if (!whitelist.has(targetPath)) {
+          throw fail('EPERMISSION', `targetPath "${targetPath}" is not in locked allowedApplyTargets`);
+        }
+      }
+      const targetKey = process.platform === 'win32' ? targetPath.toLowerCase() : targetPath;
+      if (seenTargets.has(targetKey)) {
+        throw fail('EINVALIDARGS', `duplicate targetPath "${targetPath}" in mappings`);
+      }
+      seenTargets.add(targetKey);
       const dstAbs = path.join(rootReal, ...targetPath.split('/'));
-      ops.push({ taskId, outputPath, targetPath, srcAbs, dstAbs, srcBuf, srcSha: sha256(srcBuf) });
+      ops.push({ taskId, outputPath: snap.path, targetPath, dstAbs, srcBuf: snap.buf, srcSha: snap.sha256 });
     }
 
-    if (dryRun) {
+    if (isDryRun) {
       return {
         ok: true,
         dryRun: true,
+        previewToWork: Boolean(previewToWork),
         runId,
         planned: ops.map((o) => ({
           from: `${o.taskId}/${o.outputPath}`,
@@ -642,8 +1004,8 @@ export function createFormationService({
       };
     }
 
-    const backupDir = path.join(paths.runDir, 'backups', Date.now().toString(36));
-    await ensureSafeDir(backupDir, rootReal);
+    const backupDir = previewToWork ? null : path.join(paths.runDir, 'backups', Date.now().toString(36));
+    if (backupDir) await ensureSafeDir(backupDir, rootReal);
     const applied = [];
 
     for (const op of ops) {
@@ -651,7 +1013,7 @@ export function createFormationService({
       try {
         const st = await fs.lstat(op.dstAbs);
         if (st.isSymbolicLink()) throw fail('EESCAPE', `target is symlink: ${op.targetPath}`);
-        if (st.isFile()) {
+        if (st.isFile() && backupDir) {
           const bkAbs = path.join(backupDir, ...op.targetPath.split('/'));
           await ensureSafeDir(path.dirname(bkAbs), rootReal);
           await fs.copyFile(op.dstAbs, bkAbs);
@@ -665,11 +1027,12 @@ export function createFormationService({
       applied.push({ to: op.targetPath, sha256: op.srcSha, bytes: op.srcBuf.length });
     }
 
-    return { ok: true, dryRun: false, runId, backupDir, applied };
+    return { ok: true, dryRun: false, previewToWork: Boolean(previewToWork), runId, backupDir, applied };
   }
 
   async function getStatus({ workspaceRoot, runId = null }) {
     const rootReal = await resolveWorkspaceRoot(workspaceRoot);
+    await recordRecentWorkspace(rootReal);
     const activePath = path.join(rootReal, '.formation', 'active_run.json');
     let targetRunId = runId;
     let active = null;
@@ -691,11 +1054,21 @@ export function createFormationService({
       /* not run yet */
     }
     let review = null;
-    try {
-      review = (await readJsonSafe(paths.reviewGateFile)).data;
-    } catch {
-      /* not reviewed yet */
+    if (['REVIEW_PASSED', 'REVIEW_BLOCKED', 'CLOSED'].includes(manifest.stage)) {
+      try {
+        const candidate = (await readJsonSafe(paths.reviewGateFile)).data;
+        if (
+          candidate &&
+          candidate.planHash === manifest.planHash &&
+          (!manifest.artifactsHash || candidate.artifactsHash === manifest.artifactsHash)
+        ) {
+          review = candidate;
+        }
+      } catch {
+        /* not reviewed yet */
+      }
     }
+    const roleById = new Map((state?.plan?.tasks || []).map((t) => [t.id, t.role]));
     return {
       ok: true,
       active: active?.runId === targetRunId,
@@ -709,7 +1082,7 @@ export function createFormationService({
       nodes: state
         ? Object.entries(state.nodes || {}).map(([id, n]) => ({
             id,
-            role: n.role,
+            role: roleById.get(id) || null,
             status: n.status,
             attempts: n.attempts,
             outputs: (n.outputs || []).map((o) => o.path),
@@ -764,7 +1137,13 @@ export function createFormationService({
   }
 
   async function saveUserSettings(input) {
-    const payload = input?.reset ? createDefaultSettings(env) : input;
+    let payload = input;
+    if (input?.reset) {
+      payload = createDefaultSettings(env);
+      if (payload.channels?.paratera) {
+        payload.channels.paratera.clearApiKey = true;
+      }
+    }
     const saved = await saveSettings(payload, env);
     return {
       ok: true,
@@ -810,16 +1189,24 @@ export function createFormationService({
       String(model || '').trim() ||
       Object.values(settings.roles).find((r) => r.channel === id)?.model ||
       'DeepSeek-V4.1-Flash-1017';
-    const res = await callOpenAICompatible({
-      channelId: id,
-      model: targetModel,
-      system: 'Reply with OK only.',
-      prompt: 'Ping',
-      maxTokens: 256,
-      apiKey: key,
-      baseUrl: ch.baseUrl,
-      fetchImpl,
-    });
+    const testCtrl = new AbortController();
+    const testTimer = setTimeout(() => testCtrl.abort(), 20000);
+    let res;
+    try {
+      res = await callOpenAICompatible({
+        channelId: id,
+        model: targetModel,
+        system: 'Reply with OK only.',
+        prompt: 'Ping',
+        maxTokens: 256,
+        signal: testCtrl.signal,
+        apiKey: key,
+        baseUrl: ch.baseUrl,
+        fetchImpl,
+      });
+    } finally {
+      clearTimeout(testTimer);
+    }
     return {
       ok: true,
       channelId: id,
@@ -862,6 +1249,387 @@ export function createFormationService({
     return { ok: true, channelId: id, models, count: models.length, source: 'api' };
   }
 
+  async function getDashboardView({ workspaceRoot = '', runId = null } = {}) {
+    const recentWorkspaces = await loadRecentWorkspaces();
+    let targetWs = typeof workspaceRoot === 'string' && workspaceRoot.trim() ? workspaceRoot.trim() : '';
+
+    if (!targetWs) {
+      for (const candidate of recentWorkspaces) {
+        try {
+          await fs.access(path.join(candidate, '.formation', 'active_run.json'));
+          targetWs = candidate;
+          break;
+        } catch {
+          /* try next */
+        }
+      }
+      if (!targetWs && recentWorkspaces.length > 0) {
+        targetWs = recentWorkspaces[0];
+      }
+    }
+
+    if (!targetWs) {
+      return {
+        ok: true,
+        workspaceRoot: '',
+        recentWorkspaces,
+        activeRunId: null,
+        run: null,
+        recentRuns: [],
+      };
+    }
+
+    let rootReal;
+    try {
+      rootReal = await resolveWorkspaceRoot(targetWs);
+      await recordRecentWorkspace(rootReal);
+    } catch (e) {
+      return {
+        ok: false,
+        workspaceRoot: targetWs,
+        recentWorkspaces,
+        error: { code: e.code || 'EWORKSPACE', message: e.message },
+      };
+    }
+
+    const formationDir = path.join(rootReal, '.formation');
+    const runsDir = path.join(formationDir, 'runs');
+    let active = null;
+    try {
+      active = (await readJsonSafe(path.join(formationDir, 'active_run.json'))).data;
+    } catch {
+      /* no active run */
+    }
+
+    const recentRuns = [];
+    try {
+      const entries = await fs.readdir(runsDir, { withFileTypes: true });
+      for (const ent of entries) {
+        if (!ent.isDirectory() || !RUN_ID_RE.test(ent.name)) continue;
+        try {
+          const { data: m } = await readJsonSafe(path.join(runsDir, ent.name, 'manifest.json'));
+          recentRuns.push({
+            runId: m.runId || ent.name,
+            name: m.name || ent.name,
+            stage: m.stage || 'UNKNOWN',
+            updatedAt: m.updatedAt || m.createdAt || '',
+            active: active?.runId === (m.runId || ent.name),
+          });
+        } catch {
+          /* skip malformed run dir */
+        }
+      }
+    } catch {
+      /* no runs yet */
+    }
+    recentRuns.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+
+    const selectedRunId =
+      (typeof runId === 'string' && runId.trim()) ||
+      active?.runId ||
+      (recentRuns[0]?.runId ?? null);
+
+    if (!selectedRunId) {
+      return {
+        ok: true,
+        workspaceRoot: rootReal,
+        recentWorkspaces: await loadRecentWorkspaces(),
+        activeRunId: active?.runId || null,
+        run: null,
+        recentRuns: recentRuns.slice(0, 8),
+      };
+    }
+
+    const paths = getRunPaths(rootReal, selectedRunId);
+    const { data: manifest } = await readJsonSafe(paths.manifestFile, 'ERUNNOTFOUND');
+    let plan = null;
+    try {
+      plan = (await readJsonSafe(paths.planFile)).data;
+    } catch {
+      /* optional */
+    }
+    let state = null;
+    try {
+      state = (await readJsonSafe(paths.stateFile)).data;
+    } catch {
+      /* not started yet */
+    }
+    let review = null;
+    if (['REVIEW_PASSED', 'REVIEW_BLOCKED', 'CLOSED'].includes(manifest.stage)) {
+      try {
+        const candidate = (await readJsonSafe(paths.reviewGateFile)).data;
+        if (
+          candidate &&
+          candidate.planHash === manifest.planHash &&
+          (!manifest.artifactsHash || candidate.artifactsHash === manifest.artifactsHash)
+        ) {
+          review = candidate;
+        }
+      } catch {
+        /* not reviewed yet */
+      }
+    }
+
+    const planTasks = Array.isArray(plan?.tasks) ? plan.tasks : [];
+    const nodes = planTasks.map((t) => {
+      const sn = state?.nodes?.[t.id] || {};
+      return {
+        id: t.id,
+        role: t.role,
+        route: manifest.roles?.[t.role] || null,
+        dependsOn: t.dependsOn || [],
+        status: sn.status || 'pending',
+        attempts: sn.attempts || 0,
+        repairs: sn.repairs || 0,
+        summary: sn.summary || '',
+        error: sn.error || null,
+        outputs: (sn.outputs || []).map((o) => ({ path: o.path, bytes: o.bytes, sha256: o.sha256 })),
+        declaredOutputs: (t.outputs || []).map((o) => o.path),
+      };
+    });
+
+    const lockKey = `${rootReal}::${selectedRunId}`;
+    return {
+      ok: true,
+      workspaceRoot: rootReal,
+      recentWorkspaces: await loadRecentWorkspaces(),
+      activeRunId: active?.runId || null,
+      recentRuns: recentRuns.slice(0, 8),
+      run: {
+        runId: selectedRunId,
+        name: manifest.name,
+        stage: manifest.stage,
+        isActive: active?.runId === selectedRunId,
+        isInflight: inflight.has(lockKey),
+        createdAt: manifest.createdAt,
+        updatedAt: manifest.updatedAt,
+        specPath: manifest.specPath || null,
+        reviewRepairs: Number(manifest.reviewRepairs || 0),
+        allowedReportOutputs: manifest.allowedReportOutputs || [],
+        allowedApplyTargets: manifest.allowedApplyTargets || [],
+        budget: state?.budget || { calls: 0, inputBytes: 0, outputTokensReserved: 0 },
+        limits: manifest.limits || DEFAULT_LIMITS,
+        nodes,
+        review,
+      },
+    };
+  }
+
+  async function readDashboardArtifact({ workspaceRoot, runId, taskId, outputPath }) {
+    const rootReal = await resolveWorkspaceRoot(workspaceRoot);
+    const paths = getRunPaths(rootReal, runId);
+    const tid = String(taskId || '').trim();
+    if (!/^[a-z][a-z0-9-]{0,31}$/.test(tid)) {
+      throw fail('EINVALIDARGS', `invalid taskId "${tid}"`);
+    }
+    const rel = normalizeRelPath(outputPath, 'outputPath');
+    const tasksRoot = path.join(paths.runDir, 'tasks');
+    const target = path.join(tasksRoot, tid, ...rel.split('/'));
+    if (!inside(tasksRoot, target)) {
+      throw fail('EESCAPE', 'artifact path escapes tasks directory');
+    }
+    const st = await fs.lstat(target);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw fail('ENOTFOUND', 'artifact is not a regular file');
+    }
+    const buf = await fs.readFile(target);
+    const maxPreviewBytes = 24576;
+    const truncated = buf.length > maxPreviewBytes;
+    const text = truncated ? sliceUtf8Bytes(buf.toString('utf8'), maxPreviewBytes) : buf.toString('utf8');
+    return {
+      ok: true,
+      runId,
+      taskId: tid,
+      outputPath: rel,
+      bytes: buf.length,
+      truncated,
+      content: text,
+    };
+  }
+
+  async function pickWorkspaceDir() {
+    if (process.platform !== 'win32') {
+      throw fail('EUNSUPPORTED', '原生文件夹选择框目前仅支持 Windows，请直接输入路径。');
+    }
+    const psScript = [
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;',
+      'Add-Type -AssemblyName System.Windows.Forms;',
+      '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog;',
+      '$dlg.Description = "选择编队工作区目录";',
+      '$dlg.ShowNewFolderButton = $true;',
+      'if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dlg.SelectedPath) }',
+    ].join(' ');
+
+    const selected = await new Promise((resolve, reject) => {
+      const child = spawn('powershell.exe', ['-NoProfile', '-STA', '-Command', psScript], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: false,
+      });
+      let out = '';
+      let err = '';
+      const timer = setTimeout(() => {
+        try {
+          child.kill();
+        } catch {
+          /* ignore */
+        }
+        reject(fail('ETIMEOUT', '文件夹选择超时'));
+      }, 120000);
+      child.stdout.on('data', (c) => {
+        out += c.toString('utf8');
+      });
+      child.stderr.on('data', (c) => {
+        err += c.toString('utf8');
+      });
+      child.on('error', (e) => {
+        clearTimeout(timer);
+        reject(fail('EPICKER', `无法打开文件夹选择框：${e.message}`));
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code !== 0 && !out.trim()) {
+          reject(fail('EPICKER', `文件夹选择框异常退出 (${code})：${err.trim().slice(0, 200)}`));
+          return;
+        }
+        resolve(out.trim());
+      });
+    });
+
+    if (!selected) {
+      return { ok: true, cancelled: true, workspaceRoot: '' };
+    }
+    const rootReal = await resolveWorkspaceRoot(selected);
+    await recordRecentWorkspace(rootReal);
+    return {
+      ok: true,
+      cancelled: false,
+      workspaceRoot: rootReal,
+      recentWorkspaces: await loadRecentWorkspaces(),
+    };
+  }
+
+  async function draftPlanFromGoal({ workspaceRoot, goal, desiredOutputs = '' }) {
+    const rootReal = await resolveWorkspaceRoot(workspaceRoot);
+    await recordRecentWorkspace(rootReal);
+    const goalText = String(goal || '').trim();
+    if (!goalText) {
+      throw fail('EINVALIDARGS', '请先填写任务需求描述');
+    }
+
+    // Collect top-level file listing (non-recursive + 1 level, max 40 entries) for grounded planning
+    const fileHints = [];
+    try {
+      const entries = await fs.readdir(rootReal, { withFileTypes: true });
+      for (const ent of entries) {
+        if (ent.name.startsWith('.') || ent.name === 'node_modules' || ent.name === '__pycache__') continue;
+        if (ent.isFile()) {
+          fileHints.push(ent.name);
+        } else if (ent.isDirectory()) {
+          fileHints.push(`${ent.name}/`);
+          try {
+            const sub = await fs.readdir(path.join(rootReal, ent.name), { withFileTypes: true });
+            for (const s of sub.slice(0, 8)) {
+              if (!s.name.startsWith('.')) fileHints.push(`${ent.name}/${s.name}${s.isDirectory() ? '/' : ''}`);
+            }
+          } catch {
+            /* skip */
+          }
+        }
+        if (fileHints.length >= 40) break;
+      }
+    } catch {
+      /* empty dir ok */
+    }
+
+    const activeSettings = await loadSettings(env);
+    // Pick strongest available external channel for drafting (prefer review/gpt-6.2-sol -> write -> code)
+    const candidateRoles = ['review', 'write', 'code'];
+    let picked = null;
+    for (const rk of candidateRoles) {
+      const r = activeSettings.roles?.[rk];
+      const ch = r ? activeSettings.channels?.[r.channel] : null;
+      if (ch && (ch.type === 'openai-compatible' || ch.type === 'openai-codex-cli')) {
+        picked = { channelId: r.channel, channel: ch, model: r.model };
+        break;
+      }
+    }
+    if (!picked) {
+      throw fail('EPROVIDER', '未找到可用的 API 或 Codex 渠道，请先在「渠道与模型设置」配置 API Key。');
+    }
+
+    const system = [
+      '你是四阶段硬权限编队的任务规划助手。根据用户需求和工作区文件列表，生成一个严格合法的 JSON 计划草案。',
+      '规则：',
+      '1. 只输出一个 JSON 对象，格式：{"plan":{"version":1,"name":string,"tasks":[{"id":string,"role":"code"|"write"|"research"|"figure","instruction":string,"dependsOn":[...],"inputs":[{"from":"workspace","path":string}|{"from":"task","task":string,"path":string}],"outputs":[{"path":string,"format":"text"|"json"|"python"|"svg","mustContain":[...]}]}]},"allowedReportOutputs":[string],"allowedApplyTargets":[string]}',
+      '2. tasks 数量 1~6 个，id 仅小写字母开头含 a-z/0-9/-，不能包含 provider/model/limits 字段。',
+      '3. inputs 中 from="workspace" 的 path 必须是工作区里真实存在的文件；如工作区为空则 inputs 留空数组 []。',
+      '4. 不要解释，只输出合法 JSON。',
+    ].join('\n');
+
+    const prompt = [
+      `工作区目录：${rootReal}`,
+      `工作区现有文件（供参考）：${fileHints.length ? fileHints.join(', ') : '（空目录）'}`,
+      `用户需求：\n${goalText}`,
+      desiredOutputs && String(desiredOutputs).trim() ? `期望产出路径：\n${String(desiredOutputs).trim()}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const draftCtrl = new AbortController();
+    const draftTimer = setTimeout(() => draftCtrl.abort(), 90000);
+    let res;
+    try {
+      if (picked.channel.type === 'openai-compatible') {
+        const { key } = await resolveChannelApiKey(picked.channelId, picked.channel, env);
+        res = await callOpenAICompatible({
+          channelId: picked.channelId,
+          model: picked.model,
+          system,
+          prompt,
+          maxTokens: 4096,
+          signal: draftCtrl.signal,
+          apiKey: key,
+          baseUrl: picked.channel.baseUrl,
+          fetchImpl,
+        });
+      } else {
+        res = await codexImpl({
+          model: picked.model,
+          system,
+          prompt,
+          cwd: rootReal,
+          reasoningEffort: 'low',
+          signal: draftCtrl.signal,
+          codexBin: picked.channel.codexPath || env.CODEX_CLI_PATH,
+        });
+      }
+    } finally {
+      clearTimeout(draftTimer);
+    }
+
+    if (res.finishReason === 'length') {
+      throw fail('ETRUNCATED', '计划草案输出达到 max_tokens 上限被截断，请精简需求描述后重试。');
+    }
+    const parsed = parseJsonObjectLoose(res.text);
+    const activeRoles = buildRoleRoutes(activeSettings);
+    const validatedPlan = validatePlan(parsed.plan || parsed, DEFAULT_LIMITS, activeRoles);
+    const allowedReportOutputs = Array.isArray(parsed.allowedReportOutputs)
+      ? parsed.allowedReportOutputs.map((p, i) => normalizeRelPath(p, `allowedReportOutputs[${i}]`))
+      : [];
+    const allowedApplyTargets = Array.isArray(parsed.allowedApplyTargets)
+      ? parsed.allowedApplyTargets.map((p, i) => normalizeRelPath(p, `allowedApplyTargets[${i}]`))
+      : [];
+
+    return {
+      ok: true,
+      workspaceRoot: rootReal,
+      draftedBy: `${picked.channelId}/${picked.model}`,
+      plan: validatedPlan,
+      allowedReportOutputs,
+      allowedApplyTargets,
+    };
+  }
+
   return {
     planLock,
     executeRun,
@@ -874,6 +1642,10 @@ export function createFormationService({
     saveUserSettings,
     testChannel,
     listChannelModels,
+    getDashboardView,
+    readDashboardArtifact,
+    pickWorkspaceDir,
+    draftPlanFromGoal,
   };
 }
 
@@ -889,6 +1661,7 @@ const TOOL_DEFINITIONS = [
       required: ['workspaceRoot', 'plan'],
       properties: {
         workspaceRoot: { type: 'string', description: 'Absolute path to the active workspace root.' },
+        userGoal: { type: 'string', description: 'Original user goal/requirements verbatim, passed to Stage 3 reviewer to verify end-to-end alignment.' },
         plan: { type: 'object', description: 'Strict v1 DAG plan ({version:1, name, tasks:[...]}). No provider/model/limits allowed.' },
         allowedReportOutputs: {
           type: 'array',
@@ -907,7 +1680,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'formation_run',
     description:
-      'Stage 2 (Paratera DeepSeek): Execute a locked DAG plan in isolated .formation/runs/<runId>/tasks/ with fixed role routes, zero shell/write tools, concurrency <= 2, and strict byte/token/call budgets.',
+      'Stage 2 (Paratera DeepSeek): Execute a locked DAG plan in isolated .formation/runs/<runId>/tasks/ with fixed role routes, zero shell/write tools, concurrency <= 4, and strict byte/token/call budgets.',
     inputSchema: {
       type: 'object',
       required: ['workspaceRoot', 'runId'],
@@ -920,13 +1693,25 @@ const TOOL_DEFINITIONS = [
   {
     name: 'formation_resume',
     description:
-      'Resume an interrupted or failed formation run, verifying hashes to skip unchanged completed nodes without resetting budget.',
+      'Resume an interrupted/failed run, or perform targeted post-review repair (in REVIEW_BLOCKED stage, pass repairTasks to re-run only blocked nodes & descendants while reusing untouched completed nodes without re-billing).',
     inputSchema: {
       type: 'object',
       required: ['workspaceRoot', 'runId'],
       properties: {
         workspaceRoot: { type: 'string' },
         runId: { type: 'string' },
+        repairTasks: {
+          type: 'array',
+          description: 'Optional (REVIEW_BLOCKED only, max once per run): targeted nodes to re-run with review feedback.',
+          items: {
+            type: 'object',
+            required: ['id', 'feedback'],
+            properties: {
+              id: { type: 'string' },
+              feedback: { type: 'string' },
+            },
+          },
+        },
       },
     },
   },
@@ -946,14 +1731,14 @@ const TOOL_DEFINITIONS = [
           items: { type: 'string' },
           description: 'Optional relative image paths inside workspaceRoot for visual review.',
         },
-        reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high'], default: 'medium' },
+        reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], default: 'high' },
       },
     },
   },
   {
     name: 'formation_apply',
     description:
-      'Stage 4 helper: Copy reviewed artifacts from .formation/runs/<runId>/tasks/ into locked allowedApplyTargets (requires REVIEW_PASSED; default dryRun=true; backs up originals before writing).',
+      'Copy artifacts from .formation/runs/<runId>/tasks/. Default mode writes to locked allowedApplyTargets (requires REVIEW_PASSED, dryRun=true, auto-backup). Set previewToWork=true to safely copy into _work/preview/<runId>/ in EXECUTED/REVIEW_BLOCKED stage for rendering PNGs before visual review.',
     inputSchema: {
       type: 'object',
       required: ['workspaceRoot', 'runId', 'mappings'],
@@ -964,15 +1749,16 @@ const TOOL_DEFINITIONS = [
           type: 'array',
           items: {
             type: 'object',
-            required: ['taskId', 'outputPath', 'targetPath'],
+            required: ['taskId', 'outputPath'],
             properties: {
               taskId: { type: 'string' },
               outputPath: { type: 'string' },
-              targetPath: { type: 'string' },
+              targetPath: { type: 'string', description: 'Required unless previewToWork=true (auto-defaults to _work/preview/<runId>/<taskId>/<outputPath>).' },
             },
           },
         },
         dryRun: { type: 'boolean', default: true },
+        previewToWork: { type: 'boolean', default: false },
       },
     },
   },
@@ -1015,9 +1801,9 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'formation_settings',
-    title: 'Formation Settings',
+    title: 'Formation Console',
     description:
-      'Open the Formation Settings panel to configure API keys, custom channels, and per-role models (code/write/research/figure/review). Secrets are saved locally in PLUGIN_DATA and never exposed to the model.',
+      'Open the Formation Console (live run dashboard with manual intervention controls + channel/API key/per-role model settings). Secrets are saved locally in PLUGIN_DATA and never exposed to the model.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -1026,11 +1812,58 @@ const TOOL_DEFINITIONS = [
       ui: { resourceUri: SETTINGS_APP_URI },
       'com.google.antigravity/ui': {
         entrypoints: [
-          { type: 'aux_pane', title: 'Formation Settings' },
-          { type: 'global', title: 'Formation Settings' },
+          { type: 'aux_pane', title: 'Formation Console' },
+          { type: 'global', title: 'Formation Console' },
         ],
       },
     },
+  },
+  {
+    name: 'formation_dashboard_get',
+    description: 'App-only: inspect active/recent formation runs, DAG node statuses, budget, and review gate details.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceRoot: { type: 'string' },
+        runId: { type: 'string' },
+      },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'formation_dashboard_artifact',
+    description: 'App-only: read-only preview of an isolated task artifact (first 24 KB).',
+    inputSchema: {
+      type: 'object',
+      required: ['workspaceRoot', 'runId', 'taskId', 'outputPath'],
+      properties: {
+        workspaceRoot: { type: 'string' },
+        runId: { type: 'string' },
+        taskId: { type: 'string' },
+        outputPath: { type: 'string' },
+      },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'formation_dashboard_pick_dir',
+    description: 'App-only: open a native folder picker dialog to select a workspace directory.',
+    inputSchema: { type: 'object', properties: {} },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'formation_dashboard_draft_plan',
+    description: 'App-only: draft a validated v1 DAG plan from a natural-language task goal for user review before locking.',
+    inputSchema: {
+      type: 'object',
+      required: ['workspaceRoot', 'goal'],
+      properties: {
+        workspaceRoot: { type: 'string' },
+        goal: { type: 'string' },
+        desiredOutputs: { type: 'string' },
+      },
+    },
+    _meta: { ui: { visibility: ['app'] } },
   },
   {
     name: 'formation_settings_get',
@@ -1108,7 +1941,7 @@ function startStdioServer() {
             result: {
               protocolVersion: params?.protocolVersion || '2024-11-05',
               capabilities: { tools: {}, resources: {} },
-              serverInfo: { name: 'gemini-workflow-formation', version: '1.1.0' },
+              serverInfo: { name: 'gemini-workflow-formation', version: '1.2.0' },
             },
           });
         }
@@ -1185,6 +2018,10 @@ function startStdioServer() {
         else if (name === 'formation_settings_save') out = await svc.saveUserSettings(args);
         else if (name === 'formation_settings_test') out = await svc.testChannel(args);
         else if (name === 'formation_settings_models') out = await svc.listChannelModels(args);
+        else if (name === 'formation_dashboard_get') out = await svc.getDashboardView(args);
+        else if (name === 'formation_dashboard_artifact') out = await svc.readDashboardArtifact(args);
+        else if (name === 'formation_dashboard_pick_dir') out = await svc.pickWorkspaceDir();
+        else if (name === 'formation_dashboard_draft_plan') out = await svc.draftPlanFromGoal(args);
         else throw fail('EUNKNOWNTOOL', `unknown tool "${name}"`);
 
         if (!isNotification) {

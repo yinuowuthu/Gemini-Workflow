@@ -10,16 +10,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
-GUARD = Path(__file__).resolve().parent / "formation_guard.py"
+GUARD_PY = Path(__file__).resolve().parent / "formation_guard.py"
+GUARD_MJS = Path(__file__).resolve().parent / "formation_guard.mjs"
 
 
 def sha256_bytes(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
-def run_guard(payload: dict) -> dict:
+def run_guard(payload: dict, use_mjs: bool = True) -> dict:
+    cmd = ["node", str(GUARD_MJS)] if use_mjs else [sys.executable, str(GUARD_PY)]
     proc = subprocess.run(
-        [sys.executable, str(GUARD)],
+        cmd,
         input=json.dumps(payload, ensure_ascii=False),
         text=True,
         capture_output=True,
@@ -175,6 +177,23 @@ class TestFormationGuard(unittest.TestCase):
                 "toolCall": {"name": "write_file", "args": {"Path": str(root / "reports" / "final.md")}},
             })
             self.assertEqual(r_tampered["decision"], "deny")
+
+    def test_python_fallback_guard_parity(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            setup_run(root, stage="REVIEW_PASSED", with_valid_gate=True)
+            payload_ok = {
+                "cwd": str(root),
+                "workspacePaths": [str(root)],
+                "toolCall": {"name": "write_file", "args": {"Path": str(root / "reports" / "final.md")}},
+            }
+            payload_deny = {
+                "cwd": str(root),
+                "workspacePaths": [str(root)],
+                "toolCall": {"name": "edit_file", "args": {"Path": str(root / "src" / "app.py")}},
+            }
+            self.assertEqual(run_guard(payload_ok, use_mjs=False)["decision"], "allow")
+            self.assertEqual(run_guard(payload_deny, use_mjs=False)["decision"], "deny")
 
 
 if __name__ == "__main__":

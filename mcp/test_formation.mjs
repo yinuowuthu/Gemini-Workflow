@@ -14,10 +14,17 @@ async function mkWorkspace() {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agw-test-ws-'));
   await fs.mkdir(path.join(dir, 'src'), { recursive: true });
   await fs.mkdir(path.join(dir, '_work'), { recursive: true });
+  await fs.mkdir(path.join(dir, '_plugin_data'), { recursive: true });
   await fs.writeFile(path.join(dir, '_work', 'spec.md'), '口径：精度保留 2 位小数。\n', 'utf8');
   await fs.writeFile(path.join(dir, 'src', 'orig.py'), 'def old(): return 0\n', 'utf8');
   return dir;
 }
+
+const testEnv = (ws, extra = {}) => ({
+  PLUGIN_DATA: path.join(ws, '_plugin_data'),
+  PARATERA_API_KEY: 'test-key',
+  ...extra,
+});
 
 const SAMPLE_PLAN = {
   version: 1,
@@ -74,7 +81,7 @@ test('full 4-stage pipeline: planLock -> DeepSeek run -> Codex GPT Sol review PA
     };
 
     const svc = createFormationService({
-      env: { PARATERA_API_KEY: 'test-paratera-key' },
+      env: testEnv(ws, { PARATERA_API_KEY: 'test-paratera-key' }),
       fetchImpl,
       codexImpl,
     });
@@ -82,6 +89,7 @@ test('full 4-stage pipeline: planLock -> DeepSeek run -> Codex GPT Sol review PA
     // Stage 1: Opus plan lock
     const locked = await svc.planLock({
       workspaceRoot: ws,
+      userGoal: '实现字符串空白归一化并保留 2 位小数口径',
       plan: SAMPLE_PLAN,
       allowedReportOutputs: ['reports/final.md'],
       allowedApplyTargets: ['src/orig.py'],
@@ -121,6 +129,8 @@ test('full 4-stage pipeline: planLock -> DeepSeek run -> Codex GPT Sol review PA
     assert.equal(rev.verdict, 'PASS');
     assert.equal(codexCalls.length, 1);
     assert.equal(codexCalls[0].model, 'gpt-6.2-sol');
+    assert.match(codexCalls[0].prompt, /USER_GOAL/);
+    assert.match(codexCalls[0].prompt, /实现字符串空白归一化/);
 
     // Stage 4: Apply to non-whitelisted target must fail hard
     await assert.rejects(
@@ -185,7 +195,7 @@ test('hard permission checks: reject plan overrides, BLOCK review keeps gate loc
     });
 
     const svc = createFormationService({
-      env: { PARATERA_API_KEY: 'test-key' },
+      env: testEnv(ws),
       fetchImpl,
       codexImpl: codexBlock,
     });
@@ -262,7 +272,10 @@ test('MCP stdio JSON-RPC handshake and tools/list over real child process', asyn
   const ws = await mkWorkspace();
   const serverPath = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), 'server.mjs');
   try {
-    const child = spawn(process.execPath, [serverPath], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [serverPath], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, PLUGIN_DATA: path.join(ws, '_plugin_data') },
+    });
     const responses = [];
     let buf = '';
     child.stdout.on('data', (d) => {
@@ -313,6 +326,10 @@ test('MCP stdio JSON-RPC handshake and tools/list over real child process', asyn
         'formation_cancel',
         'formation_close',
         'formation_settings',
+        'formation_dashboard_get',
+        'formation_dashboard_artifact',
+        'formation_dashboard_pick_dir',
+        'formation_dashboard_draft_plan',
         'formation_settings_get',
         'formation_settings_save',
         'formation_settings_test',
@@ -451,5 +468,749 @@ test('custom channels and per-role models persist masked and drive Stage 2 + API
   } finally {
     await fs.rm(ws, { recursive: true, force: true });
     await fs.rm(pluginData, { recursive: true, force: true });
+  }
+});
+
+test('DEFAULT_LIMITS output budget covers maxCalls without deadlock and review flags truncation', async () => {
+  const { DEFAULT_LIMITS } = await import('./server.mjs');
+  assert.ok(
+    DEFAULT_LIMITS.maxTotalReservedOutputTokens >= DEFAULT_LIMITS.maxCalls * DEFAULT_LIMITS.maxOutputTokensPerCall,
+    'maxTotalReservedOutputTokens must cover maxCalls * maxOutputTokensPerCall'
+  );
+
+  const ws = await mkWorkspace();
+  try {
+    const bigContent = 'A'.repeat(65000);
+    const { fetchImpl } = makeMockFetch({
+      summary: 'big artifact',
+      files: [
+        { path: 'a.txt', content: bigContent },
+        { path: 'b.txt', content: bigContent },
+        { path: 'c.txt', content: 'C'.repeat(5000) },
+      ],
+    });
+    let codexCalled = 0;
+    const codexImpl = async () => {
+      codexCalled += 1;
+      return {
+        text: JSON.stringify({
+          verdict: 'PASS',
+          summary: 'should not be called when packet exceeds MAX_REVIEW_BYTES',
+          blocking_issues: [],
+          non_blocking: [],
+          evidence: [],
+        }),
+      };
+    };
+
+    const svc = createFormationService({
+      env: testEnv(ws),
+      fetchImpl,
+      codexImpl,
+    });
+    const locked = await svc.planLock({
+      workspaceRoot: ws,
+      plan: {
+        version: 1,
+        name: 'review-truncation-test',
+        tasks: [
+          {
+            id: 'impl',
+            role: 'write',
+            instruction: 'generate two large files',
+            outputs: [
+              { path: 'a.txt', format: 'text' },
+              { path: 'b.txt', format: 'text' },
+            ],
+          },
+          {
+            id: 'impl2',
+            role: 'write',
+            instruction: 'generate extra file',
+            outputs: [{ path: 'c.txt', format: 'text' }],
+          },
+        ],
+      },
+    });
+    // Use per-task mock fetch
+    const perTaskSvc = createFormationService({
+      env: testEnv(ws),
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        const isTask2 = body.messages[1].content.includes('TASK: impl2');
+        const payload = isTask2
+          ? { summary: 'c', files: [{ path: 'c.txt', content: 'C'.repeat(5000) }] }
+          : { summary: 'ab', files: [{ path: 'a.txt', content: bigContent }, { path: 'b.txt', content: bigContent }] };
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(payload) } }] }),
+        };
+      },
+      codexImpl,
+    });
+    const ran = await perTaskSvc.executeRun({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(ran.ok, true);
+    const rev = await perTaskSvc.reviewRun({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(rev.verdict, 'BLOCK');
+    assert.ok(Array.isArray(rev.truncated) && rev.truncated.length > 0);
+    assert.equal(codexCalled, 0, 'oversized review packet must fast-fail with zero model tokens');
+    assert.ok(fetchImpl);
+  } finally {
+    await fs.rm(ws, { recursive: true, force: true });
+  }
+});
+
+test('loose JSON extraction avoids wasted repair and review injects LOCAL_PRECHECK + AbortSignal', async () => {
+  const ws = await mkWorkspace();
+  try {
+    let callCount = 0;
+    const fetchImpl = async () => {
+      callCount += 1;
+      const wrapped =
+        '好的，以下是生成结果：\n' +
+        JSON.stringify({
+          summary: 'ok',
+          files: [{ path: 'draft.md', content: '结果——尚待验证，如下图所示。\n' }],
+        }) +
+        '\n请查收。';
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ choices: [{ message: { content: wrapped } }] }),
+      };
+    };
+
+    let seenSignal = null;
+    let seenPrompt = '';
+    const codexImpl = async (opts) => {
+      seenSignal = opts.signal;
+      seenPrompt = opts.prompt;
+      return {
+        text: JSON.stringify({
+          verdict: 'BLOCK',
+          summary: '命中预检硬红线',
+          blocking_issues: [{ location: 'w1/draft.md:1', issue: '破折号与防御词', impact: '违规', fix: '删除' }],
+          non_blocking: [],
+          evidence: ['LOCAL_PRECHECK'],
+        }),
+      };
+    };
+
+    const svc = createFormationService({
+      env: testEnv(ws),
+      fetchImpl,
+      codexImpl,
+    });
+    const locked = await svc.planLock({
+      workspaceRoot: ws,
+      plan: {
+        version: 1,
+        name: 'loose-json-and-precheck',
+        tasks: [
+          {
+            id: 'w1',
+            role: 'research',
+            instruction: '写一段测试文字',
+            outputs: [{ path: 'draft.md', format: 'text' }],
+          },
+        ],
+      },
+    });
+    const ran = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(ran.ok, true);
+    assert.equal(callCount, 1);
+
+    const rev = await svc.reviewRun({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(rev.verdict, 'BLOCK');
+    assert.ok(seenSignal instanceof AbortSignal);
+    assert.match(seenPrompt, /LOCAL_PRECHECK/);
+    assert.match(seenPrompt, /破折号/);
+    assert.match(seenPrompt, /防御性表达/);
+    assert.match(seenPrompt, /无编号引用/);
+  } finally {
+    await fs.rm(ws, { recursive: true, force: true });
+  }
+});
+
+test('handoff fixes: previewToWork before review, targeted BLOCK repair reuses completed nodes, status reports role', async () => {
+  const ws = await mkWorkspace();
+  try {
+    const calledTasks = [];
+    const fetchImpl = async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const userPrompt = body.messages[1].content;
+      const m = userPrompt.match(/^TASK:\s*(\S+)/m);
+      const taskId = m ? m[1] : 'unknown';
+      calledTasks.push({ taskId, hasFeedback: userPrompt.includes('REVIEW_REPAIR_FEEDBACK') });
+      const payload =
+        taskId === 't1'
+          ? { summary: 'ok t1', files: [{ path: 'fig.json', content: '{"name":"arch","rows":[]}' }] }
+          : {
+              summary: 'ok t2',
+              files: [
+                {
+                  path: 'calc.py',
+                  content: userPrompt.includes('REVIEW_REPAIR_FEEDBACK')
+                    ? 'def calc(x): return max(0, x)\n'
+                    : 'def calc(x): return x\n',
+                },
+              ],
+            };
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }),
+      };
+    };
+
+    let reviewRound = 0;
+    const codexImpl = async () => {
+      reviewRound += 1;
+      return reviewRound === 1
+        ? {
+            text: JSON.stringify({
+              verdict: 'BLOCK',
+              summary: 't2 缺少负数边界处理',
+              blocking_issues: [{ location: 't2/calc.py:1', issue: '未钳位负数', impact: '越界', fix: '使用 max(0, x)' }],
+              non_blocking: [],
+              evidence: ['t2/calc.py 直接返回 x'],
+            }),
+          }
+        : {
+            text: JSON.stringify({
+              verdict: 'PASS',
+              summary: '修复后全部通过',
+              blocking_issues: [],
+              non_blocking: [],
+              evidence: ['t2/calc.py 已使用 max(0, x)'],
+            }),
+          };
+    };
+
+    const svc = createFormationService({
+      env: testEnv(ws),
+      fetchImpl,
+      codexImpl,
+    });
+    const locked = await svc.planLock({
+      workspaceRoot: ws,
+      plan: {
+        version: 1,
+        name: 'handoff-e2e',
+        tasks: [
+          { id: 't1', role: 'write', instruction: '生成图配置', outputs: [{ path: 'fig.json', format: 'json' }] },
+          { id: 't2', role: 'code', instruction: '生成 calc.py', outputs: [{ path: 'calc.py', format: 'python' }] },
+        ],
+      },
+      allowedApplyTargets: ['src/orig.py'],
+    });
+
+    const ran = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(ran.ok, true);
+    assert.equal(calledTasks.length, 2);
+
+    // formation_status reports actual task roles
+    const st = await svc.getStatus({ workspaceRoot: ws, runId: locked.runId });
+    const roleMap = Object.fromEntries(st.nodes.map((n) => [n.id, n.role]));
+    assert.deepEqual(roleMap, { t1: 'write', t2: 'code' });
+
+    // previewToWork works in EXECUTED stage (before review) and stays confined to _work/preview/<runId>/
+    await assert.rejects(
+      () =>
+        svc.applyOutputs({
+          workspaceRoot: ws,
+          runId: locked.runId,
+          previewToWork: true,
+          dryRun: false,
+          mappings: [{ taskId: 't1', outputPath: 'fig.json', targetPath: 'src/orig.py' }],
+        }),
+      (e) => e.code === 'EPERMISSION'
+    );
+    const preview = await svc.applyOutputs({
+      workspaceRoot: ws,
+      runId: locked.runId,
+      previewToWork: true,
+      dryRun: false,
+      mappings: [{ taskId: 't1', outputPath: 'fig.json' }],
+    });
+    assert.equal(preview.ok, true);
+    assert.equal(preview.applied[0].to, `_work/preview/${locked.runId}/t1/fig.json`);
+
+    // Stage 3 review BLOCKs t2
+    const rev1 = await svc.reviewRun({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(rev1.verdict, 'BLOCK');
+
+    // Targeted repair re-runs ONLY t2 (t1 reused with zero re-billing)
+    const repaired = await svc.executeRun({
+      workspaceRoot: ws,
+      runId: locked.runId,
+      isResume: true,
+      repairTasks: [{ id: 't2', feedback: '负数输入需要钳位为 0' }],
+    });
+    assert.equal(repaired.ok, true);
+    assert.equal(calledTasks.length, 3);
+    assert.equal(calledTasks[2].taskId, 't2');
+    assert.equal(calledTasks[2].hasFeedback, true);
+
+    // Second review PASSes
+    const rev2 = await svc.reviewRun({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(rev2.verdict, 'PASS');
+    assert.equal(rev2.stage, 'REVIEW_PASSED');
+
+    // Dashboard view & read-only artifact preview
+    const dash = await svc.getDashboardView({ workspaceRoot: ws });
+    assert.equal(dash.ok, true);
+    assert.equal(dash.run.runId, locked.runId);
+    assert.equal(dash.run.stage, 'REVIEW_PASSED');
+    assert.equal(dash.run.nodes.length, 2);
+    assert.equal(dash.run.review.verdict, 'PASS');
+
+    const art = await svc.readDashboardArtifact({
+      workspaceRoot: ws,
+      runId: locked.runId,
+      taskId: 't2',
+      outputPath: 'calc.py',
+    });
+    assert.equal(art.ok, true);
+    assert.match(art.content, /max\(0, x\)/);
+  } finally {
+    await fs.rm(ws, { recursive: true, force: true });
+  }
+});
+
+test('draftPlanFromGoal produces a validated DAG plan directly from natural-language goal', async () => {
+  const ws = await mkWorkspace();
+  try {
+    const mockCodex = async () => ({
+      text: JSON.stringify({
+        plan: {
+          version: 1,
+          name: 'demo-draft',
+          tasks: [
+            {
+              id: 'step-a',
+              role: 'code',
+              instruction: '实现核心函数',
+              inputs: [{ from: 'workspace', path: '_work/spec.md' }],
+              outputs: [{ path: 'demo.py', format: 'python', mustContain: ['def '] }],
+            },
+          ],
+        },
+        allowedReportOutputs: ['reports/out.md'],
+        allowedApplyTargets: ['src/orig.py'],
+      }),
+    });
+    const svc = createFormationService({ env: testEnv(ws), codexImpl: mockCodex });
+    const drafted = await svc.draftPlanFromGoal({
+      workspaceRoot: ws,
+      goal: '根据口径实现核心函数并准备报告',
+      desiredOutputs: 'src/orig.py, reports/out.md',
+    });
+    assert.equal(drafted.ok, true);
+    assert.equal(drafted.plan.tasks.length, 1);
+    assert.deepEqual(drafted.allowedReportOutputs, ['reports/out.md']);
+    assert.deepEqual(drafted.allowedApplyTargets, ['src/orig.py']);
+  } finally {
+    await fs.rm(ws, { recursive: true, force: true });
+  }
+});
+
+test('large-context & upstream limit hardening: ETRUNCATED skips wasted repair, ECONTEXT_LENGTH, Retry-After, UTF-8 review cap, stale lock recovery', async () => {
+  const ws = await mkWorkspace();
+  try {
+    // 1) finish_reason=length must fail fast with ETRUNCATED without wasting a repair call
+    let truncCalls = 0;
+    const truncFetch = async () => {
+      truncCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [{ message: { content: '{"summary":"partial","files":[{"path":"a.py","content":"x' }, finish_reason: 'length' }],
+          }),
+      };
+    };
+    const svc1 = createFormationService({ env: testEnv(ws), fetchImpl: truncFetch });
+    const lock1 = await svc1.planLock({
+      workspaceRoot: ws,
+      plan: {
+        version: 1,
+        name: 'truncation-fast-fail',
+        tasks: [{ id: 't1', role: 'code', instruction: 'gen', outputs: [{ path: 'a.py', format: 'python' }] }],
+      },
+    });
+    const res1 = await svc1.executeRun({ workspaceRoot: ws, runId: lock1.runId });
+    assert.equal(res1.ok, false);
+    assert.equal(truncCalls, 1, 'truncated output must NOT burn a second repair call');
+    assert.equal(res1.nodes[0].error.code, 'ETRUNCATED');
+    await svc1.closeRun({ workspaceRoot: ws, runId: lock1.runId });
+
+    // 2) HTTP 400 context_length_exceeded maps to ECONTEXT_LENGTH
+    const ctxFetch = async () => ({
+      ok: false,
+      status: 400,
+      headers: new Headers(),
+      text: async () => JSON.stringify({ error: { message: 'This model maximum context length is 65536 tokens.' } }),
+    });
+    const svc2 = createFormationService({ env: testEnv(ws), fetchImpl: ctxFetch });
+    const lock2 = await svc2.planLock({
+      workspaceRoot: ws,
+      plan: {
+        version: 1,
+        name: 'context-len-err',
+        tasks: [{ id: 't1', role: 'code', instruction: 'gen', outputs: [{ path: 'a.py', format: 'python' }] }],
+      },
+    });
+    const res2 = await svc2.executeRun({ workspaceRoot: ws, runId: lock2.runId });
+    assert.equal(res2.ok, false);
+    assert.equal(res2.nodes[0].error.code, 'ECONTEXT_LENGTH');
+    await svc2.closeRun({ workspaceRoot: ws, runId: lock2.runId });
+
+    // 3) 429 Retry-After recovers + large Chinese artifact keeps LOCAL_PRECHECK intact and UTF-8 bytes bounded + stale lock auto-recovers
+    let rateCalls = 0;
+    const bigChinese = '测试正文——尚待验证。\n' + '中文段落内容'.repeat(4000); // ~72 KB UTF-8 (> 64 KB MAX_REVIEW_BYTES, < 65536? wait: 4000*6*3=72000 > 65536, so split across 2 files)
+    const halfChinese = '测试正文——尚待验证。\n' + '中文段落内容'.repeat(2500); // ~45 KB UTF-8 each, 2 files = 90 KB > 64 KB
+    const okFetch = async () => {
+      rateCalls += 1;
+      if (rateCalls === 1) {
+        return {
+          ok: false,
+          status: 429,
+          headers: new Headers({ 'retry-after': '0.5' }),
+          text: async () => 'rate limited',
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    summary: 'two large Chinese drafts',
+                    files: [
+                      { path: 'c1.md', content: halfChinese },
+                      { path: 'c2.md', content: halfChinese },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+      };
+    };
+    let capturedReviewPrompt = '';
+    const mockCodex = async (opts) => {
+      capturedReviewPrompt = opts.prompt;
+      return {
+        text: JSON.stringify({
+          verdict: 'BLOCK',
+          summary: '命中预检且存在截断',
+          blocking_issues: [{ location: 'w1/c1.md:1', issue: '破折号', impact: '违规', fix: '删除' }],
+          non_blocking: [],
+          evidence: ['LOCAL_PRECHECK'],
+        }),
+      };
+    };
+    const svc3 = createFormationService({ env: testEnv(ws), fetchImpl: okFetch, codexImpl: mockCodex });
+    const lock3 = await svc3.planLock({
+      workspaceRoot: ws,
+      plan: {
+        version: 1,
+        name: 'utf8-review-and-stale-lock',
+        tasks: [
+          {
+            id: 'w1',
+            role: 'research',
+            instruction: '写两份中文长稿',
+            outputs: [
+              { path: 'c1.md', format: 'text' },
+              { path: 'c2.md', format: 'text' },
+            ],
+          },
+        ],
+      },
+    });
+    // Plant a stale lock with a dead PID to verify auto-recovery
+    await fs.writeFile(path.join(lock3.runDir, 'lock'), JSON.stringify({ pid: 99999999, startedAt: new Date().toISOString() }), 'utf8');
+
+    const res3 = await svc3.executeRun({ workspaceRoot: ws, runId: lock3.runId });
+    assert.equal(res3.ok, true);
+    assert.equal(rateCalls, 2, 'should retry once after 429 and succeed');
+
+    const rev3 = await svc3.reviewRun({ workspaceRoot: ws, runId: lock3.runId });
+    assert.equal(rev3.verdict, 'BLOCK');
+    assert.match(capturedReviewPrompt, /LOCAL_PRECHECK/, 'LOCAL_PRECHECK must stay at top and never be truncated away');
+    assert.ok(
+      Buffer.byteLength(capturedReviewPrompt, 'utf8') <= 140000,
+      `UTF-8 review prompt should stay tightly bounded, got ${Buffer.byteLength(capturedReviewPrompt, 'utf8')} bytes`
+    );
+    await svc3.closeRun({ workspaceRoot: ws, runId: lock3.runId });
+
+    // Unused variable guard
+    assert.ok(bigChinese.length > 0);
+  } finally {
+    await fs.rm(ws, { recursive: true, force: true });
+  }
+});
+
+test('gpt-6.2-sol audit fixes: apply source binding, truncated PASS override, API image rejection, baseUrl key clearing, permanent quota fast-fail', async () => {
+  const ws = await mkWorkspace();
+  try {
+    // 1) Truncated review packet (> 128 KB) fast-fails BLOCK with zero model calls + apply source binding & duplicate target check
+    const bigText = 'X'.repeat(65000);
+    let optimisticCalls = 0;
+    const optimisticCodex = async () => {
+      optimisticCalls += 1;
+      return {
+        text: JSON.stringify({
+          verdict: 'PASS',
+          summary: 'looks fine',
+          blocking_issues: [],
+          non_blocking: [],
+          evidence: ['checked'],
+        }),
+      };
+    };
+    const svc = createFormationService({
+      env: testEnv(ws),
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        const isT2 = body.messages[1].content.includes('TASK: t2');
+        const payload = isT2
+          ? { summary: 'f3', files: [{ path: 'f3.txt', content: 'Y'.repeat(5000) }] }
+          : { summary: 'f12', files: [{ path: 'f1.txt', content: bigText }, { path: 'f2.txt', content: bigText }] };
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(payload) } }] }),
+        };
+      },
+      codexImpl: optimisticCodex,
+    });
+    const locked = await svc.planLock({
+      workspaceRoot: ws,
+      plan: {
+        version: 1,
+        name: 'audit-regression',
+        tasks: [
+          {
+            id: 't1',
+            role: 'code',
+            instruction: 'gen',
+            outputs: [
+              { path: 'f1.txt', format: 'text' },
+              { path: 'f2.txt', format: 'text' },
+            ],
+          },
+          {
+            id: 't2',
+            role: 'code',
+            instruction: 'gen2',
+            outputs: [{ path: 'f3.txt', format: 'text' }],
+          },
+        ],
+      },
+      allowedApplyTargets: ['src/orig.py'],
+    });
+    const ran = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(ran.ok, true);
+
+    // apply previewToWork must reject unregistered files like raw-1.txt, invalid taskId, or duplicate targetPath
+    await assert.rejects(
+      () =>
+        svc.applyOutputs({
+          workspaceRoot: ws,
+          runId: locked.runId,
+          previewToWork: true,
+          dryRun: false,
+          mappings: [{ taskId: 't1', outputPath: 'raw-1.txt' }],
+        }),
+      (e) => e.code === 'EPERMISSION'
+    );
+    await assert.rejects(
+      () =>
+        svc.applyOutputs({
+          workspaceRoot: ws,
+          runId: locked.runId,
+          previewToWork: true,
+          dryRun: false,
+          mappings: [{ taskId: '../evil', outputPath: 'f1.txt' }],
+        }),
+      (e) => e.code === 'EINVALIDARGS'
+    );
+    await assert.rejects(
+      () =>
+        svc.applyOutputs({
+          workspaceRoot: ws,
+          runId: locked.runId,
+          previewToWork: true,
+          dryRun: false,
+          mappings: [
+            { taskId: 't1', outputPath: 'f1.txt', targetPath: `_work/preview/${locked.runId}/same.txt` },
+            { taskId: 't1', outputPath: 'f2.txt', targetPath: `_work/preview/${locked.runId}/same.txt` },
+          ],
+        }),
+      (e) => e.code === 'EINVALIDARGS'
+    );
+    // dryRun: null must stay safe dryRun=true
+    const nullDry = await svc.applyOutputs({
+      workspaceRoot: ws,
+      runId: locked.runId,
+      previewToWork: true,
+      dryRun: null,
+      mappings: [{ taskId: 't1', outputPath: 'f1.txt' }],
+    });
+    assert.equal(nullDry.dryRun, true);
+
+    const rev = await svc.reviewRun({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(rev.ok, false);
+    assert.equal(rev.verdict, 'BLOCK');
+    assert.equal(rev.stage, 'REVIEW_BLOCKED');
+    assert.equal(optimisticCalls, 0, 'oversized review packet must not call reviewer model');
+    assert.match(rev.blocking_issues[0].issue, /截断/);
+    await svc.closeRun({ workspaceRoot: ws, runId: locked.runId });
+
+    // 2) Changing baseUrl clears old saved API key; reset clears saved Paratera key
+    const pluginData = path.join(ws, '_plugin_data_cfg');
+    const svcCfg = createFormationService({ env: { PLUGIN_DATA: pluginData } });
+    await svcCfg.saveUserSettings({
+      channels: {
+        paratera: { type: 'openai-compatible', label: 'P', baseUrl: 'https://llmapi.paratera.com/v1', apiKey: 'sk-old-secret-1234' },
+        'openai-codex-cli': { type: 'openai-codex-cli', label: 'Codex', codexPath: '', reasoningEffort: 'medium' },
+      },
+      roles: {
+        code: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' },
+        write: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' },
+        research: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' },
+        figure: { channel: 'openai-codex-cli', model: 'gpt-6.2-sol' },
+        review: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' },
+      },
+    });
+    const moved = await svcCfg.saveUserSettings({
+      channels: {
+        paratera: { type: 'openai-compatible', label: 'P', baseUrl: 'https://other.example.com/v1' },
+        'openai-codex-cli': { type: 'openai-codex-cli', label: 'Codex', codexPath: '', reasoningEffort: 'medium' },
+      },
+    });
+    assert.equal(moved.channels.paratera.hasApiKey, false, 'changing baseUrl must not retain old API key');
+
+    // 3) OpenAI-compatible API review rejects images instead of silently ignoring them
+    await fs.writeFile(path.join(ws, '_work', 'fig.png'), Buffer.from([137, 80, 78, 71]));
+    const { fetchImpl: okApi } = makeMockFetch({
+      summary: 'ok',
+      files: [{ path: 'norm.py', content: 'def normalize(s): return s\n' }],
+    });
+    const svcImg = createFormationService({
+      env: { PLUGIN_DATA: pluginData, PARATERA_API_KEY: 'test-k' },
+      fetchImpl: okApi,
+    });
+    await svcImg.saveUserSettings({
+      channels: {
+        paratera: { type: 'openai-compatible', label: 'P', baseUrl: 'https://llmapi.paratera.com/v1', apiKey: 'sk-img-test-1234' },
+        'openai-codex-cli': { type: 'openai-codex-cli', label: 'Codex', codexPath: '', reasoningEffort: 'medium' },
+      },
+      roles: {
+        code: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' },
+        write: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' },
+        research: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' },
+        figure: { channel: 'openai-codex-cli', model: 'gpt-6.2-sol' },
+        review: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' },
+      },
+    });
+    const lockImg = await svcImg.planLock({ workspaceRoot: ws, plan: SAMPLE_PLAN });
+    await svcImg.executeRun({ workspaceRoot: ws, runId: lockImg.runId });
+    await assert.rejects(
+      () => svcImg.reviewRun({ workspaceRoot: ws, runId: lockImg.runId, images: ['_work/fig.png'] }),
+      (e) => e.code === 'EUNSUPPORTED'
+    );
+    await svcImg.closeRun({ workspaceRoot: ws, runId: lockImg.runId });
+
+    // 4) Permanent quota 429 (insufficient_quota) fails fast without wasted retries
+    let quotaCalls = 0;
+    const quotaFetch = async () => {
+      quotaCalls += 1;
+      return {
+        ok: false,
+        status: 429,
+        headers: new Headers(),
+        text: async () => JSON.stringify({ error: { code: 'insufficient_quota', message: 'You exceeded your current quota' } }),
+      };
+    };
+    const svcQuota = createFormationService({ env: testEnv(ws), fetchImpl: quotaFetch });
+    const lockQuota = await svcQuota.planLock({ workspaceRoot: ws, plan: SAMPLE_PLAN });
+    const resQuota = await svcQuota.executeRun({ workspaceRoot: ws, runId: lockQuota.runId });
+    assert.equal(resQuota.ok, false);
+    assert.equal(quotaCalls, 1, 'insufficient_quota must not retry');
+    assert.equal(resQuota.nodes[0].error.code, 'ERATE_LIMIT');
+    await svcQuota.closeRun({ workspaceRoot: ws, runId: lockQuota.runId });
+  } finally {
+    await fs.rm(ws, { recursive: true, force: true });
+  }
+});
+
+test('efficiency upgrades: concurrency=4, Stage 2 Python AST syntax & write Chinese red-line prechecks auto-repair before Stage 3', async () => {
+  const { DEFAULT_LIMITS } = await import('./server.mjs');
+  assert.equal(DEFAULT_LIMITS.concurrency, 4);
+
+  const ws = await mkWorkspace();
+  try {
+    let pyCalls = 0;
+    let writeCalls = 0;
+    const fetchImpl = async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const userPrompt = body.messages[1].content;
+      if (userPrompt.includes('TASK: py1')) {
+        pyCalls += 1;
+        const code = pyCalls === 1 ? 'def broken(x:\n    return x\n' : 'def fixed(x):\n    return x + 1\n';
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ summary: 'py', files: [{ path: 'a.py', content: code }] }) } }],
+            }),
+        };
+      }
+      writeCalls += 1;
+      const md = writeCalls === 1 ? '实验结果——尚待进一步验证，如下图所示。\n' : '实验误差为 1.2%，见图 1。\n';
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ summary: 'md', files: [{ path: 'sec.md', content: md }] }) } }],
+          }),
+      };
+    };
+
+    const svc = createFormationService({ env: testEnv(ws), fetchImpl });
+    const locked = await svc.planLock({
+      workspaceRoot: ws,
+      plan: {
+        version: 1,
+        name: 'stage2-precheck-test',
+        tasks: [
+          { id: 'py1', role: 'code', instruction: '写函数', outputs: [{ path: 'a.py', format: 'python' }] },
+          { id: 'w1', role: 'write', instruction: '写结论', outputs: [{ path: 'sec.md', format: 'text' }] },
+        ],
+      },
+    });
+    const ran = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(ran.ok, true);
+    assert.equal(pyCalls, 2, 'Python syntax error must trigger Stage 2 auto-repair');
+    assert.equal(writeCalls, 2, 'Chinese red-line violation must trigger Stage 2 auto-repair');
+    const fixedPy = await fs.readFile(path.join(locked.runDir, 'tasks', 'py1', 'a.py'), 'utf8');
+    const fixedMd = await fs.readFile(path.join(locked.runDir, 'tasks', 'w1', 'sec.md'), 'utf8');
+    assert.match(fixedPy, /def fixed/);
+    assert.match(fixedMd, /见图 1/);
+    await svc.closeRun({ workspaceRoot: ws, runId: locked.runId });
+  } finally {
+    await fs.rm(ws, { recursive: true, force: true });
   }
 });

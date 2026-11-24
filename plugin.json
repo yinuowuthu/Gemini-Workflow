@@ -1,7 +1,7 @@
 {
   "name": "gemini-workflow",
   "displayName": "Gemini Workflow",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "repository": "https://github.com/yinuowuthu/Gemini-Workflow",
   "homepage": "https://github.com/yinuowuthu/Gemini-Workflow",
   "description": "硬权限多模型科研协作编队（规划 -> 执行 -> 独立 Review -> 写报告），内置可视化渠道/API Key/分角色模型配置面板，打包中文学术写作标准、Word 规范化、Visio 出图与低上下文效率工具。",

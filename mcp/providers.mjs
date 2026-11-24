@@ -3,15 +3,15 @@
 //
 // Default routing policy (customizable by user via ${PLUGIN_DATA}/settings.json,
 // never overridable by LLM plans or prompts):
-// - code               -> paratera / DeepSeek-V4.1-Flash-1017
-// - write, research    -> paratera / Kimi-K3.1-Pro
-// - figure, review     -> openai-codex-cli / gpt-6.2-sol
+// - code, write, research -> paratera / DeepSeek-V4.1-Flash-1017
+// - figure, review        -> openai-codex-cli / gpt-6.2-sol
 
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import {
   buildRoleRoutes,
   loadSettings,
@@ -29,27 +29,32 @@ export const ROLE_ROUTES = Object.freeze({
 
 export const WORKER_SYSTEM = Object.freeze({
   code: [
-    '你是 formation 分工中的代码与数据实现节点。',
-    '只按收到的指令与明确输入产出文件，不编造未提供的数据或接口，不假装已经运行测试。',
+    '你是 formation 分工中的代码与数据实现节点，无 Shell 与联网工具。',
+    '核心规范：',
+    '1. 只按收到的指令与明确输入产出文件，不编造未提供的数据或接口，不假装已经运行测试；关键计算与数据处理脚本应自带断言或输出可校验的指标 JSON。',
+    '2. 若编写生成 Word (.docx) 的 Python 脚本：必须同时写双通道字体（ascii/hAnsi/cs=Times New Roman，eastAsia=宋体）、用字符级缩进（firstLineChars=200）禁手敲空格、公式用 OMML 单独成行带编号、三线表显式隐藏竖线与内部横线。',
+    '3. 若编写科研数据绘图脚本（matplotlib）：按论文物理宽度设 figsize（双栏约 3.35 in，单栏约 6.7 in），配宋体+Times New Roman 防中文乱码与负号正常显示，导出 >= 300 dpi PNG 与矢量 PDF，坐标轴标注“物理量 / 单位”。',
     '只输出 prompt 要求的单个 JSON 对象，不要附加解释。',
   ].join('\n'),
   write: [
     '你是 formation 分工中的一个写作节点，只按收到的指令完成本节点，看不到主会话历史。',
     '',
     '写作硬标准（speak-human）：',
-    '1. 先想清楚本段要回答的问题和推进方向；只写材料里有的事实、数字、条件与关系，开头不铺背景，结尾不拔高，不替材料下总评。',
+    '1. 先想清楚本段要回答的问题和推进方向；只写材料里有的事实、数字、条件与关系，开头不铺背景，结尾不拔高，不替材料下总评。遇到高密度备忘录或约束清单，按去向跨段归拢并转成面向读者的设计说明，不原序微调。',
     '2. 每个数字必须连着它的主体与条件一起写，禁止压缩导致主体与数字错位。',
-    '3. 严格避开 11 类 AI 味：杂糅句（不同主语或因果用逗号硬焊）、聊天腔与引导语、翻译腔（就……而言/在……层面/进行了/得以）、频繁否定立论（不是 X 而是 Y/并非扎堆）、防御性找补（材料未要求时硬加“需要注意的是/在一定程度上/尚待进一步验证”）、破折号、用引号强调、冒号分号密集、生造名词、替材料下总评、数字丢主体。',
-    '4. 保留标准专业术语，不为了顺口换成大白话；写完先删只作评价或读者能自己推出来的多余句子。',
+    '3. 严格避开 11 类 AI 味：杂糅句（不同主语或因果用逗号硬焊）、聊天腔与引导语、翻译腔（就……而言/在……层面/进行了/得以）、频繁否定立论（不是 X 而是 Y/并非扎堆）、防御性表达（0 出现硬红线，原稿自带也必须删干净，含“不能证明/不代表/不等于/不意味着/不能宣称/不承担/不称为/更准确地说/需要注意的是”及其换皮变体“尚待/仍需/暂定/仅作为/仅用于/只能说明/在一定程度上”）、破折号、用引号强调、冒号分号密集、生造名词、替材料下总评、数字丢主体。',
+    '4. 保留标准专业术语，不为了顺口换成大白话；写完先删只作评价、同义重申、词面注水或读者能自己推出来的多余句子，同一件事的相邻条件与动作不硬拆成碎短句。',
     '',
     '只输出 prompt 要求的那个 JSON 对象，不要附加解释。',
   ].join('\n'),
   research: [
     '你是 formation 分工中的资料分析节点，只根据给定输入做分析与归纳，无联网与本地工具，不编造出处和数字。',
+    '若需要外部文献或事实核查，请在输出中明确标出缺口，交由主会话在 Stage 1 补充。',
     '只输出 prompt 要求的单个 JSON 对象，不要附加解释。',
   ].join('\n'),
   figure: [
-    '你是 formation 分工中的图表与视觉审查节点（只读模式），只按收到的指令生成结构化文本或 SVG，不修改工作区文件。',
+    '你是 formation 分工中的图表与视觉节点（只读模式），不修改工作区文件。',
+    '系统框图/流程图/架构图优先按 visio-figure 规范输出合法 JSON 配置（{name, title, rows:[{name, accent, items:[...]}]}，术语原名不手插换行）；数据图按指令输出 matplotlib Python 脚本或矢量 SVG。',
     '只输出 prompt 要求的单个 JSON 对象，不要附加解释。',
   ].join('\n'),
   review: [
@@ -120,40 +125,86 @@ export async function callOpenAICompatible({
     );
   }
   const url = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
-  let res;
-  try {
-    res = await fetchImpl(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: 'system', content: system },
-          { role: 'user', content: prompt },
-        ],
-        max_tokens: maxTokens,
-        temperature: 0.2,
-      }),
-      signal,
-    });
-  } catch (e) {
-    if (signal?.aborted || e?.name === 'AbortError') {
-      throw providerErr('ETIMEOUT', `${channelId} request aborted or timed out: ${e.message}`);
-    }
-    throw providerErr('ETRANSPORT', `${channelId} network error: ${e.message}`);
-  }
+  const reqBody = JSON.stringify({
+    model,
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content: prompt },
+    ],
+    max_tokens: maxTokens,
+    temperature: 0.2,
+  });
 
-  const rawBody = await res.text();
-  if (!res.ok) {
+  const sleepAbortable = (ms) =>
+    new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(providerErr('ETIMEOUT', `${channelId} request aborted`));
+      const t = setTimeout(() => {
+        if (signal) signal.removeEventListener('abort', onAb);
+        resolve();
+      }, ms);
+      const onAb = () => {
+        clearTimeout(t);
+        reject(providerErr('ETIMEOUT', `${channelId} request aborted`));
+      };
+      if (signal) signal.addEventListener('abort', onAb, { once: true });
+    });
+
+  let res;
+  let rawBody = '';
+  const maxAttempts = 3; // up to 2 retries on transient 429/502/503/504
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      res = await fetchImpl(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: reqBody,
+        signal,
+      });
+    } catch (e) {
+      if (signal?.aborted || e?.name === 'AbortError') {
+        throw providerErr('ETIMEOUT', `${channelId} request aborted or timed out: ${e.message}`);
+      }
+      throw providerErr('ETRANSPORT', `${channelId} network error: ${e.message}`);
+    }
+
+    rawBody = await res.text();
+    if (res.ok) break;
+
+    const isPermanentQuota =
+      res.status === 429 && /insufficient_quota|quota[_ ]?exceeded|billing|out of credits/i.test(rawBody);
+    const transient =
+      (!isPermanentQuota && res.status === 429) || res.status === 502 || res.status === 503 || res.status === 504;
+    if (transient && attempt < maxAttempts) {
+      let waitMs = 2000 * attempt;
+      const retryAfter = res.headers && typeof res.headers.get === 'function' ? res.headers.get('retry-after') : null;
+      if (retryAfter) {
+        const sec = Number(retryAfter);
+        if (Number.isFinite(sec) && sec > 0) {
+          waitMs = Math.min(15000, Math.max(500, Math.round(sec * 1000)));
+        }
+      }
+      await sleepAbortable(waitMs);
+      continue;
+    }
+
     const snippet = rawBody.slice(0, 300);
     if (res.status === 401 || res.status === 403) {
       throw providerErr('EAUTH', `${channelId} auth failed (${res.status}): ${snippet}`);
     }
     if (res.status === 429) {
       throw providerErr('ERATE_LIMIT', `${channelId} rate limited (${res.status}): ${snippet}`);
+    }
+    if (
+      res.status === 400 &&
+      /context[_ ]?length|maximum context|too many tokens|max_tokens|token limit|input is too long/i.test(rawBody)
+    ) {
+      throw providerErr(
+        'ECONTEXT_LENGTH',
+        `${channelId} 上下文或 max_tokens 超出模型限制 (HTTP 400)，请缩减单节点输入或拆分任务节点：${snippet}`
+      );
     }
     if (res.status >= 500) {
       throw providerErr('ESERVER', `${channelId} server error (${res.status}): ${snippet}`);
@@ -169,15 +220,23 @@ export async function callOpenAICompatible({
   }
 
   const choice = data?.choices?.[0];
+  const finishReason = choice?.finish_reason ?? null;
   const text = choice?.message?.content;
   if (typeof text !== 'string' || !text.trim()) {
+    if (finishReason === 'length') {
+      throw providerErr(
+        'ETRUNCATED',
+        `${channelId} 输出达到 max_tokens (${maxTokens}) 上限且正文为空（可能推理过程耗尽输出额度），请拆分节点或精简输出要求。`
+      );
+    }
     throw providerErr(
       'EPROVIDER',
-      `${channelId} returned empty content (finish_reason=${choice?.finish_reason ?? 'unknown'})`
+      `${channelId} returned empty content (finish_reason=${finishReason ?? 'unknown'})`
     );
   }
   return {
     text,
+    finishReason,
     usage: data?.usage ?? undefined,
   };
 }
@@ -204,16 +263,25 @@ export async function listOpenAICompatibleModels({
     throw providerErr('EAUTH', `渠道 "${channelId}" 未配置 API Key，无法拉取可用模型列表。`);
   }
   const url = `${baseUrl.replace(/\/+$/, '')}/models`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
   let res;
+  let raw;
   try {
     res = await fetchImpl(url, {
       method: 'GET',
       headers: { Authorization: `Bearer ${apiKey}` },
+      signal: ctrl.signal,
     });
+    raw = await res.text();
   } catch (e) {
+    if (ctrl.signal.aborted || e?.name === 'AbortError') {
+      throw providerErr('ETIMEOUT', `拉取 ${channelId} 模型列表超时（15s），请检查网络或 Base URL。`);
+    }
     throw providerErr('ETRANSPORT', `拉取 ${channelId} 模型列表网络失败：${e.message}`);
+  } finally {
+    clearTimeout(timer);
   }
-  const raw = await res.text();
   if (!res.ok) {
     throw providerErr('EPROVIDER', `拉取 ${channelId} 模型列表失败 (HTTP ${res.status}): ${raw.slice(0, 200)}`);
   }
@@ -347,12 +415,12 @@ export async function callCodexCli({
   prompt,
   cwd,
   images = [],
-  reasoningEffort = 'medium',
+  reasoningEffort = 'high',
   signal,
   codexBin,
   outputSchema = null,
 }) {
-  const effort = ['low', 'medium', 'high'].includes(reasoningEffort) ? reasoningEffort : 'medium';
+  const effort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(reasoningEffort) ? reasoningEffort : 'high';
   const bin = resolveCodexBin(codexBin);
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agw-codex-'));
@@ -368,6 +436,8 @@ export async function callCodexCli({
       '--skip-git-repo-check',
       '--ignore-user-config',
       '--ignore-rules',
+      '--disable', 'apps',
+      '--disable', 'plugins',
       '--color', 'never',
       '-c', `model_reasoning_effort="${effort}"`,
       '-o', outFile,
@@ -418,31 +488,64 @@ export async function callCodexCli({
         else resolve(val);
       };
 
-      const onAbort = () => {
+      const killTree = () => {
+        if (process.platform === 'win32' && child.pid) {
+          try {
+            const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+              stdio: 'ignore',
+              windowsHide: true,
+            });
+            killer.on('error', () => {
+              /* ignore taskkill launch failures */
+            });
+          } catch {
+            /* fallback below */
+          }
+        }
         try {
           child.kill();
         } catch {
           /* ignore */
         }
+      };
+
+      const onAbort = () => {
+        killTree();
         finish(providerErr('ETIMEOUT', 'codex CLI aborted or timed out'));
       };
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
+      const MAX_STDIO_CHARS = 2 * 1024 * 1024;
+      const outDecoder = new StringDecoder('utf8');
+      const errDecoder = new StringDecoder('utf8');
+      const appendTail = (cur, text) => {
+        const next = cur + text;
+        return next.length > MAX_STDIO_CHARS ? next.slice(-MAX_STDIO_CHARS) : next;
+      };
       child.stdout.on('data', (chunk) => {
-        stdout += chunk.toString('utf8');
+        stdout = appendTail(stdout, outDecoder.write(chunk));
       });
       child.stderr.on('data', (chunk) => {
-        stderr += chunk.toString('utf8');
+        stderr = appendTail(stderr, errDecoder.write(chunk));
+      });
+      child.stdin.on('error', () => {
+        /* ignore EPIPE if codex exits before consuming full prompt */
       });
       child.on('error', (e) => {
         finish(providerErr('EAUTH', `failed to launch official Codex CLI (${bin}): ${e.message}`));
       });
       child.on('close', (code) => {
+        stdout = appendTail(stdout, outDecoder.end());
+        stderr = appendTail(stderr, errDecoder.end());
         finish(null, { code, stdout, stderr });
       });
 
-      child.stdin.write(fullPrompt, 'utf8');
-      child.stdin.end();
+      try {
+        child.stdin.write(fullPrompt, 'utf8');
+        child.stdin.end();
+      } catch {
+        /* handled by child close/error */
+      }
     });
 
     let lastMsg = '';
@@ -452,8 +555,8 @@ export async function callCodexCli({
       lastMsg = '';
     }
 
-    if (result.code !== 0 && !lastMsg) {
-      const detail = (result.stderr || result.stdout || '').trim().slice(-600);
+    if (result.code !== 0) {
+      const detail = (result.stderr || result.stdout || lastMsg || '').trim().slice(-600);
       if (/login|auth|unauthorized|401|403/i.test(detail)) {
         throw providerErr('EAUTH', `Codex CLI 未登录或订阅鉴权失败，请先在终端运行 codex login：${detail}`);
       }
@@ -527,7 +630,7 @@ export function createGenerate({
         system,
         prompt,
         cwd,
-        reasoningEffort: channelCfg.reasoningEffort || env.CODEX_REVIEW_EFFORT || 'medium',
+        reasoningEffort: channelCfg.reasoningEffort || env.CODEX_REVIEW_EFFORT || 'high',
         signal,
         codexBin: channelCfg.codexPath || env.CODEX_CLI_PATH,
       });

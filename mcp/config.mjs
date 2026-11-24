@@ -10,6 +10,7 @@ import path from 'node:path';
 
 export const ROLES = Object.freeze(['code', 'write', 'research', 'figure', 'review']);
 export const HOST_ROLES = Object.freeze(['plan', 'report']);
+export const REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
 
 export const DEFAULT_HOST_ROLES = Object.freeze({
   plan: Object.freeze({ channel: 'antigravity-native', model: 'Claude Opus 5.5 (Medium)' }),
@@ -61,7 +62,7 @@ export const DEFAULT_CHANNELS = Object.freeze({
     type: 'openai-codex-cli',
     label: 'OpenAI Codex CLI（本机 ChatGPT 登录）',
     codexPath: '',
-    reasoningEffort: 'medium',
+    reasoningEffort: 'high',
   }),
 });
 
@@ -106,9 +107,9 @@ export function createDefaultSettings(env = process.env) {
       'openai-codex-cli': {
         ...DEFAULT_CHANNELS['openai-codex-cli'],
         codexPath: env.CODEX_CLI_PATH || '',
-        reasoningEffort: ['low', 'medium', 'high'].includes(env.CODEX_REVIEW_EFFORT)
+        reasoningEffort: REASONING_EFFORTS.includes(env.CODEX_REVIEW_EFFORT)
           ? env.CODEX_REVIEW_EFFORT
-          : 'medium',
+          : 'high',
       },
     },
     roles: {
@@ -173,7 +174,14 @@ export async function resolveChannelApiKey(channelId, channelCfg, env = process.
   const saved = typeof channelCfg?.apiKey === 'string' ? channelCfg.apiKey.trim() : '';
   if (saved) return { key: saved, source: 'settings' };
   if (channelId === 'paratera') {
-    return resolveParateraFallbackKey(env);
+    const curUrl = String(channelCfg?.baseUrl || '').trim().replace(/\/+$/, '').toLowerCase();
+    const defaultUrl = String(env.PARATERA_BASE_URL || DEFAULT_CHANNELS.paratera.baseUrl)
+      .trim()
+      .replace(/\/+$/, '')
+      .toLowerCase();
+    if (!curUrl || curUrl === defaultUrl || curUrl.startsWith('https://llmapi.paratera.com/')) {
+      return resolveParateraFallbackKey(env);
+    }
   }
   return { key: '', source: 'none' };
 }
@@ -201,7 +209,10 @@ export function normalizeAndValidateSettings(raw, existing = null, env = process
       if (!/^https?:\/\/\S+$/i.test(baseUrl)) {
         throw cfgErr('EINVALIDCONFIG', `channel "${id}" baseUrl must be a valid http(s) URL`);
       }
-      let apiKey = prevCh?.type === 'openai-compatible' ? String(prevCh.apiKey || '') : '';
+      const normUrl = baseUrl.replace(/\/+$/, '');
+      const prevUrl = prevCh?.type === 'openai-compatible' ? String(prevCh.baseUrl || '').replace(/\/+$/, '') : '';
+      // Never silently forward an old API key to a different baseUrl
+      let apiKey = prevCh?.type === 'openai-compatible' && prevUrl === normUrl ? String(prevCh.apiKey || '') : '';
       if (ch.clearApiKey === true) {
         apiKey = '';
       } else if (typeof ch.apiKey === 'string' && ch.apiKey.trim()) {
@@ -210,11 +221,11 @@ export function normalizeAndValidateSettings(raw, existing = null, env = process
       outChannels[id] = {
         type: 'openai-compatible',
         label: String(ch.label || id).trim().slice(0, 64) || id,
-        baseUrl: baseUrl.replace(/\/+$/, ''),
+        baseUrl: normUrl,
         apiKey,
       };
     } else if (type === 'openai-codex-cli') {
-      const effort = ['low', 'medium', 'high'].includes(ch.reasoningEffort) ? ch.reasoningEffort : 'medium';
+      const effort = REASONING_EFFORTS.includes(ch.reasoningEffort) ? ch.reasoningEffort : 'high';
       outChannels[id] = {
         type: 'openai-codex-cli',
         label: String(ch.label || 'OpenAI Codex CLI').trim().slice(0, 64) || 'OpenAI Codex CLI',
@@ -334,7 +345,7 @@ export async function sanitizeSettingsForUi(settings, env = process.env) {
         type: ch.type,
         label: ch.label,
         codexPath: ch.codexPath || '',
-        reasoningEffort: ch.reasoningEffort || 'medium',
+        reasoningEffort: ch.reasoningEffort || 'high',
       };
     }
   }
