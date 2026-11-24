@@ -22,7 +22,7 @@ import {
   sanitizeSettingsForUi,
   saveSettings,
 } from './config.mjs';
-import { runPlan, validatePlan } from './core.mjs';
+import { preflightPlanInputs, runPlan, validatePlan } from './core.mjs';
 import {
   REVIEW_OUTPUT_SCHEMA,
   WORKER_SYSTEM,
@@ -413,53 +413,12 @@ export function createFormationService({
     const applyWhitelist = [...new Set(allowedApplyTargets.map((p, i) => normalizeRelPath(p, `allowedApplyTargets[${i}]`)))];
     const cleanSpec = specPath ? normalizeRelPath(specPath, 'specPath') : null;
 
-    // Preflight workspace input existence & byte-budget check before locking, so oversized plans fail fast at Stage 1B.
-    const preflightErrors = [];
-    let totalKnownInputBytes = 0;
-    const PROMPT_OVERHEAD_BYTES = 2048;
-    for (const task of validatedPlan.tasks) {
-      let taskBytes = Buffer.byteLength(task.instruction || '', 'utf8') + PROMPT_OVERHEAD_BYTES;
-      const fileSizes = [];
-      for (const inp of task.inputs || []) {
-        if (inp.from !== 'workspace') continue;
-        const absInp = path.join(rootReal, ...inp.path.split('/'));
-        let st;
-        try {
-          st = await fs.stat(absInp);
-        } catch {
-          preflightErrors.push(`task "${task.id}": workspace input "${inp.path}" does not exist`);
-          continue;
-        }
-        if (!st.isFile()) {
-          preflightErrors.push(`task "${task.id}": workspace input "${inp.path}" is not a regular file`);
-          continue;
-        }
-        fileSizes.push(`${inp.path}=${st.size}B`);
-        if (st.size > DEFAULT_LIMITS.maxInputBytesPerCall) {
-          preflightErrors.push(
-            `task "${task.id}": workspace input "${inp.path}" is ${st.size} bytes (exceeds maxInputBytesPerCall=${DEFAULT_LIMITS.maxInputBytesPerCall}); slice/trim it into _work/ before locking`
-          );
-        }
-        taskBytes += st.size;
-      }
-      totalKnownInputBytes += taskBytes;
-      if (taskBytes > DEFAULT_LIMITS.maxInputBytesPerCall) {
-        preflightErrors.push(
-          `task "${task.id}": estimated input is ${taskBytes} bytes (exceeds maxInputBytesPerCall=${DEFAULT_LIMITS.maxInputBytesPerCall} by ${taskBytes - DEFAULT_LIMITS.maxInputBytesPerCall} bytes; files: ${fileSizes.join(', ')})`
-        );
-      }
-    }
-    if (totalKnownInputBytes > DEFAULT_LIMITS.maxTotalInputBytes) {
-      preflightErrors.push(
-        `plan total estimated workspace inputs = ${totalKnownInputBytes} bytes (exceeds maxTotalInputBytes=${DEFAULT_LIMITS.maxTotalInputBytes})`
-      );
-    }
-    if (preflightErrors.length > 0) {
-      throw fail(
-        'EINPUTTOOBIG',
-        `Plan rejected at lock preflight (0 tokens spent):\n- ${preflightErrors.join('\n- ')}`
-      );
-    }
+    // Preflight workspace input path confinement (realpath inside root) & exact byte-budget check before locking.
+    await preflightPlanInputs(validatedPlan, {
+      root: rootReal,
+      limits: DEFAULT_LIMITS,
+      systemPrompts: WORKER_SYSTEM,
+    });
 
     const runId = requestedRunId || `run-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`;
     const paths = getRunPaths(rootReal, runId);
@@ -598,7 +557,7 @@ export function createFormationService({
         root: rootReal,
         runDir: paths.runDir,
         roles: activeRoles,
-        limits: DEFAULT_LIMITS,
+        limits: manifest.limits || DEFAULT_LIMITS,
         systemPrompts: WORKER_SYSTEM,
         repairNotes,
         generate,

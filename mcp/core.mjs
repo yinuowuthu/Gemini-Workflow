@@ -392,6 +392,104 @@ function normalizePlan(plan, limits) {
   return { version: 1, name: plan.name, tasks };
 }
 
+export function buildTaskPrompt(planName, task, parts, repairFeedback = '') {
+  const lines = [
+    `PLAN: ${planName}`,
+    `TASK: ${task.id}`,
+    `ROLE: ${task.role}`,
+    'INSTRUCTION:',
+    task.instruction,
+    '',
+    `INPUTS: ${parts.length}`,
+  ];
+  for (const p of parts) {
+    lines.push(`<<<${p.label}>>>`, p.text, '<<<END>>>');
+  }
+  if (repairFeedback) {
+    lines.push('');
+    lines.push('REVIEW_REPAIR_FEEDBACK (previous output was BLOCKED by independent review; fix all listed issues):');
+    lines.push(repairFeedback);
+  }
+  lines.push('');
+  lines.push(
+    'OUTPUTS_JSON: ' +
+      JSON.stringify(task.outputs.map((o) => ({ path: o.path, format: o.format, mustContain: o.mustContain }))),
+  );
+  lines.push('Reply with exactly one JSON object: {"summary":string,"files":[{"path":string,"content":string}]}.');
+  lines.push('files must contain exactly these paths, once each: ' + task.outputs.map((o) => o.path).join(', '));
+  return lines.join('\n');
+}
+
+export async function preflightPlanInputs(validatedPlan, { root, limits, systemPrompts } = {}) {
+  const lim = normalizeLimits(limits);
+  const sysPrompts = { ...ROLE_SYSTEM, ...(systemPrompts || {}) };
+  const rootReal = await fs.realpath(path.resolve(root));
+  let totalKnownInputBytes = 0;
+  for (const task of validatedPlan.tasks) {
+    const parts = [];
+    const fileSizes = [];
+    for (const inp of task.inputs || []) {
+      if (inp.from !== 'workspace') continue;
+      const target = path.resolve(rootReal, inp.path);
+      if (!inside(rootReal, target)) {
+        throw err('EINPUTPATH', `task "${task.id}": workspace input "${inp.path}" escapes root`);
+      }
+      let real;
+      try {
+        real = await fs.realpath(target);
+      } catch (e) {
+        if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') {
+          throw err('EINPUTMISSING', `task "${task.id}": workspace input not found: ${inp.path}`);
+        }
+        throw err('EINPUTREAD', `task "${task.id}": cannot access workspace input "${inp.path}": ${e.message}`);
+      }
+      if (!inside(rootReal, real)) {
+        throw err('EINPUTPATH', `task "${task.id}": workspace input "${inp.path}" resolves outside root`);
+      }
+      let st;
+      try {
+        st = await fs.stat(real);
+      } catch (e) {
+        throw err('EINPUTREAD', `task "${task.id}": cannot stat workspace input "${inp.path}": ${e.message}`);
+      }
+      if (!st.isFile()) {
+        throw err('EINPUTPATH', `task "${task.id}": workspace input is not a file: ${inp.path}`);
+      }
+      if (st.size > lim.maxInputBytesPerCall) {
+        throw err(
+          'EINPUTTOOBIG',
+          `task "${task.id}": workspace input "${inp.path}" is ${st.size} bytes (exceeds maxInputBytesPerCall=${lim.maxInputBytesPerCall}); slice/trim it into _work/ before locking`
+        );
+      }
+      let buf;
+      try {
+        buf = await fs.readFile(real);
+      } catch (e) {
+        throw err('EINPUTREAD', `task "${task.id}": cannot read workspace input "${inp.path}": ${e.message}`);
+      }
+      fileSizes.push(`${inp.path}=${st.size}B`);
+      parts.push({ label: `workspace:${inp.path}`, text: buf.toString('utf8') });
+    }
+    const system = sysPrompts[task.role] || ROLE_SYSTEM[task.role];
+    const prompt = buildTaskPrompt(validatedPlan.name, task, parts);
+    const callBytes = Buffer.byteLength(system + prompt, 'utf8');
+    if (callBytes > lim.maxInputBytesPerCall) {
+      throw err(
+        'EINPUTPERCALL',
+        `task "${task.id}": exact first-call input is ${callBytes} bytes (exceeds maxInputBytesPerCall=${lim.maxInputBytesPerCall} by ${callBytes - lim.maxInputBytesPerCall} bytes; files: ${fileSizes.join(', ') || 'none'})`
+      );
+    }
+    totalKnownInputBytes += callBytes;
+  }
+  if (totalKnownInputBytes > lim.maxTotalInputBytes) {
+    throw err(
+      'EINPUTTOTAL',
+      `plan total known first-call inputs = ${totalKnownInputBytes} bytes (exceeds maxTotalInputBytes=${lim.maxTotalInputBytes})`
+    );
+  }
+  return { totalKnownInputBytes };
+}
+
 export function validatePlan(plan, limits, roles) {
   const lim = normalizeLimits(limits);
   if (roles !== undefined) normalizeRoles(roles);
@@ -927,33 +1025,8 @@ export async function runPlan(plan, options) {
       return { parts, inputDigest: sha256(JSON.stringify(digestEntries)) };
     };
 
-    const buildPrompt = (task, parts) => {
-      const lines = [
-        `PLAN: ${thePlan.name}`,
-        `TASK: ${task.id}`,
-        `ROLE: ${task.role}`,
-        'INSTRUCTION:',
-        task.instruction,
-        '',
-        `INPUTS: ${parts.length}`,
-      ];
-      for (const p of parts) {
-        lines.push(`<<<${p.label}>>>`, p.text, '<<<END>>>');
-      }
-      if (normalizedRepairs && normalizedRepairs[task.id]) {
-        lines.push('');
-        lines.push('REVIEW_REPAIR_FEEDBACK (previous output was BLOCKED by independent review; fix all listed issues):');
-        lines.push(normalizedRepairs[task.id]);
-      }
-      lines.push('');
-      lines.push(
-        'OUTPUTS_JSON: ' +
-          JSON.stringify(task.outputs.map((o) => ({ path: o.path, format: o.format, mustContain: o.mustContain }))),
-      );
-      lines.push('Reply with exactly one JSON object: {"summary":string,"files":[{"path":string,"content":string}]}.');
-      lines.push('files must contain exactly these paths, once each: ' + task.outputs.map((o) => o.path).join(', '));
-      return lines.join('\n');
-    };
+    const buildPrompt = (task, parts) =>
+      buildTaskPrompt(thePlan.name, task, parts, normalizedRepairs && normalizedRepairs[task.id] ? normalizedRepairs[task.id] : '');
 
     const callModel = async (task, system, prompt, attempt) => {
       const remaining = deadline - Date.now();

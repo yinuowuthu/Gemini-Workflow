@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env node
+#!/usr/bin/env node
 // Antigravity PreToolUse hard permission guard for gemini-workflow (cross-platform Node.js, zero deps).
 //
 // Reads hook JSON payload from stdin without blocking on EOF and writes

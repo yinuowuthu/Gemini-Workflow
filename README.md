@@ -6,7 +6,7 @@
 
 - **四阶段硬权限编队**：
   1. **Stage 1 · 规划与拆解（跟随对话模型）**：在对话中先对齐目标、产出边界与验收口径，确认后调用 `formation_plan_lock` 锁定 DAG 计划、路径白名单与 SHA256 指纹。
-  2. **Stage 2 · 隔离执行（外部 API）**：`formation_run` 在隔离区并发执行（并发上限 4，无 Shell 与写盘工具），内置 Python AST 语法预检与中文写作红线零 token 预检，产物仅落 `.formation/runs/<runId>/tasks/`，并硬控输入体积（80 KB/次、320 KB 总计）与调用预算。
+  2. **Stage 2 · 隔离执行（外部 API）**：`formation_run` 在隔离区并发执行（并发上限 4，无 Shell 与写盘工具），内置 Python AST 语法预检与中文写作红线零 token 预检，产物仅落 `.formation/runs/<runId>/tasks/`，并硬控输入体积（160 KB/次、640 KB 总计）与调用预算。
   3. **Stage 3 · 独立审查（只读沙箱）**：`formation_review` 默认调用本机 OpenAI Codex CLI 只读沙箱（`-s read-only`，`gpt-6.2-sol`，支持 `low` / `medium` / `high` / `xhigh` / `max` 推理深度），也支持切换为任意 OpenAI 兼容 API；审查结论必须输出结构化 `PASS` / `BLOCK` 并写入哈希校验的 `review_gate.json`。
   4. **Stage 4 · 报告与交付（跟随对话模型）**：跨平台 Node.js `PreToolUse` 钩子（`hooks/formation_guard.mjs`）校验 `REVIEW_PASSED` 与产物 SHA256 后，仅放行白名单路径。
 - **可视化控制台 Formation Console（MCP App）**：

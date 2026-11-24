@@ -718,7 +718,7 @@ function renderDashboardHtml() {
   const b = run.budget || {};
   const lim = run.limits || {};
   const kbUsed = Number(((b.inputBytes || 0) / 1024).toFixed(1));
-  const kbMax = Math.round((lim.maxTotalInputBytes || 327680) / 1024);
+  const kbMax = Math.round((lim.maxTotalInputBytes || 655360) / 1024);
   const outUsed = b.outputTokensReserved || 0;
   const outMax = lim.maxTotalReservedOutputTokens || 98304;
   const fmtTok = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));

@@ -2,23 +2,24 @@
 // Antigravity PreInvocation hard invocation-cap guard for Claude main sessions.
 //
 // Enforces a strict <= 5 model invocations per execution loop on Claude models
-// AND on unresolved/opaque model names (e.g. "auto" or empty), while always
-// allowing explicitly identified non-Claude / low-cost models (Gemini, Flash, GPT, etc.).
+// AND on unresolved/opaque model names (e.g. "auto" or empty), while allowing
+// explicitly identified non-Claude / low-cost models (Gemini, GPT, DeepSeek, etc.).
 //
-// Fail-closed: malformed JSON, non-integer invocationNum, oversize input, or
-// stdin read timeout terminates cleanly with exit code 0 so the host enforces it.
+// Fail-closed: malformed JSON, trailing garbage, non-integer invocationNum,
+// oversize input, or stdin read timeout terminates cleanly with exit code 0.
 
 const MAX_INVOCATIONS = 5;
 const MAX_UNLIMITED_CAP = 15;
-const WARN_WRAP_UP_AT = 3; // 4th call (0-based): last call allowed to invoke tools
-const WARN_TEXT_ONLY_AT = 4; // 5th call (0-based): final call, text-only response
+const WARN_WRAP_UP_AT = 3; // 4th call (0-based): last call recommended to invoke tools
+const WARN_TEXT_ONLY_AT = 4; // 5th call (0-based): final call before hard terminate
 const READ_TIMEOUT_MS = 2000;
 const MAX_STDIN_BYTES = 512 * 1024;
 
-const SAFE_NON_CLAUDE_RE = /\b(gemini|flash|gpt|deepseek|o1|o3|o4|qwen|llama)\b/i;
+// Anchored prefix whitelist for explicitly verified non-Claude / low-cost models only.
+const SAFE_NON_CLAUDE_RE = /^(?:models\/)?(?:gemini|gpt|deepseek|o1|o3|o4|qwen|llama)(?:[-_. /:]|$)/i;
 const CLAUDE_MODEL_RE = /claude|opus|sonnet|haiku/i;
-// Strict opt-in token only: must be on its own line or exact leading token, never casual prose.
-const STRICT_BYPASS_RE = /(?:^|\r?\n)\s*\[\[UNLIMIT_TURNS\]\]\s*(?:$|\r?\n)/;
+// Strict opt-in token only: must be on the very first line of user input (never inside quoted/code blocks).
+const STRICT_BYPASS_RE = /^\s*\[\[UNLIMIT_TURNS\]\]\s*(?:\r?\n|$)/;
 
 function emit(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n', () => {
@@ -61,18 +62,6 @@ function readStdinJsonStrict() {
         return finish({ ok: false, err: 'stdin 载荷超过 512 KB 上限' });
       }
       chunks.push(chunk);
-      const text = Buffer.concat(chunks).toString('utf8').trim();
-      if (!text) return;
-      try {
-        const parsed = JSON.parse(text);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          finish({ ok: true, data: parsed });
-        } else {
-          finish({ ok: false, err: 'stdin 载荷不是 JSON 对象' });
-        }
-      } catch {
-        // wait for more bytes until complete JSON object arrives
-      }
     });
 
     process.stdin.on('end', () => {
@@ -115,14 +104,6 @@ function handle(readRes) {
   }
 
   const payload = readRes.data;
-  const modelName = typeof payload.modelName === 'string' ? payload.modelName.trim() : '';
-
-  // Explicitly identified non-Claude / low-cost models (Gemini, Flash, GPT, etc.) are never blocked.
-  if (modelName && SAFE_NON_CLAUDE_RE.test(modelName) && !CLAUDE_MODEL_RE.test(modelName)) {
-    return {};
-  }
-
-  const isExplicitClaude = CLAUDE_MODEL_RE.test(modelName);
   const invRes = parseInvocationNum(payload);
   if (!invRes.ok) {
     return terminateMsg(
@@ -131,6 +112,14 @@ function handle(readRes) {
   }
   const inv = invRes.value;
 
+  const modelName = typeof payload.modelName === 'string' ? payload.modelName.trim() : '';
+
+  // Explicitly identified non-Claude / low-cost models (anchored prefix) are never blocked.
+  if (modelName && SAFE_NON_CLAUDE_RE.test(modelName) && !CLAUDE_MODEL_RE.test(modelName)) {
+    return {};
+  }
+
+  const isExplicitClaude = CLAUDE_MODEL_RE.test(modelName);
   const lastUserInput = typeof payload.lastUserInput === 'string' ? payload.lastUserInput : '';
   const hasStrictBypass = STRICT_BYPASS_RE.test(lastUserInput);
   const limit = hasStrictBypass ? MAX_UNLIMITED_CAP : MAX_INVOCATIONS;
@@ -143,7 +132,7 @@ function handle(readRes) {
       ? `已达豁免硬天花板（${MAX_UNLIMITED_CAP} 次调用）`
       : `单次执行循环已达调用上限（≤ ${MAX_INVOCATIONS} 次调用）`;
     return terminateMsg(
-      `【额度保护硬熔断】${modelNote}${bypassHint}，已自动中止以防继续消耗额度。请先检查当前进度（如有待锁计划可切到面板或 Gemini 核对 formation_status），再回复继续下一步；如确需单次放宽上限，请在独立一行附带 [[UNLIMIT_TURNS]]。`
+      `【额度保护硬熔断】${modelNote}${bypassHint}，已自动中止以防继续消耗额度。请先检查当前进度（如有待锁计划可切到面板或 Gemini 核对 formation_status），再回复继续下一步；如确需单次放宽上限，请在消息第一行单独写入 [[UNLIMIT_TURNS]]。`
     );
   }
 
@@ -153,7 +142,7 @@ function handle(readRes) {
         {
           systemMessage: {
             systemMessage:
-              '【额度保护收尾提示】这是本轮允许发起工具调用的最后一次机会（下一轮将仅限纯文字回复，再下一轮物理熔断）。如需摸底请立即派发 scout 子代理（Model="flash"）并结束本轮；切勿继续跑碎命令。',
+              '【本次循环收尾提示】这是本次执行循环建议发起工具调用的最后一次机会（下一轮为最后一次调用，再下一轮物理熔断）。如需摸底请立即派发 scout 子代理并结束本轮；切勿继续跑碎命令。',
           },
         },
       ],
@@ -166,7 +155,7 @@ function handle(readRes) {
         {
           systemMessage: {
             systemMessage:
-              '【额度保护最后一次调用】这是本次执行循环的最后一次调用（第 5/5 次），下一次将被物理熔断。严禁再调用任何工具（包括 scout、run_command 或 formation_plan_lock，避免工具执行后无法读取结果留下半完成状态），请立即仅用纯文字向用户汇报现状、对齐方案或请求确认！',
+              '【本次循环最后一次调用提示】这是本次执行循环的最后一次调用（第 5/5 次），下一次将被物理熔断。请不要再调用任何工具（避免工具执行后无法读取结果留下半完成状态），立即仅用纯文字向用户汇报现状、对齐方案或请求确认！',
           },
         },
       ],
