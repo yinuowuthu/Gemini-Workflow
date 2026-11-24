@@ -18,11 +18,13 @@ import path from 'node:path';
 const ROLES = ['code', 'write', 'research', 'figure', 'review'];
 const FORMATS = ['text', 'json', 'python', 'svg'];
 
-const MAX_CALLS = 12;
+const MAX_CALLS = 16;
 const MAX_OUTPUT_TOKENS_PER_CALL = 65536;
+const MAX_OUTPUTS_PER_CODE_TASK = 2;
+const MAX_OUTPUTS_PER_OTHER_TASK = 3;
 
 export const DEFAULT_LIMITS = Object.freeze({
-  maxNodes: 8,
+  maxNodes: 12,
   concurrency: 4,
   maxCalls: MAX_CALLS,
   maxInputBytesPerCall: 163840,
@@ -316,7 +318,12 @@ function normalizePlan(plan, limits) {
     }
 
     if (!Array.isArray(raw.outputs) || raw.outputs.length === 0) throw invalidPlan(`${where}.outputs must be a non-empty array`);
-    if (raw.outputs.length > 16) throw invalidPlan(`${where}.outputs has too many entries`);
+    const maxOutputsForRole = raw.role === 'code' ? MAX_OUTPUTS_PER_CODE_TASK : MAX_OUTPUTS_PER_OTHER_TASK;
+    if (raw.outputs.length > maxOutputsForRole) {
+      throw invalidPlan(
+        `${where} (id="${raw.id}", role="${raw.role}") declares ${raw.outputs.length} outputs, exceeding the max of ${maxOutputsForRole} per ${raw.role} task to prevent LLM output truncation; split it into smaller dependent tasks (max ${limits.maxNodes} nodes total)`
+      );
+    }
     const outSeen = new Set();
     const outputs = raw.outputs.map((o, j) => {
       const ow = `${where}.outputs[${j}]`;
