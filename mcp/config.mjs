@@ -12,8 +12,8 @@ export const ROLES = Object.freeze(['code', 'write', 'research', 'figure', 'revi
 export const HOST_ROLES = Object.freeze(['plan', 'report']);
 
 export const DEFAULT_HOST_ROLES = Object.freeze({
-  plan: Object.freeze({ channel: 'antigravity-native', model: 'Claude Opus 5.5 (High)' }),
-  report: Object.freeze({ channel: 'antigravity-native', model: 'Gemini 4 Neon (High)' }),
+  plan: Object.freeze({ channel: 'antigravity-native', model: 'Claude Opus 5.5 (Medium)' }),
+  report: Object.freeze({ channel: 'antigravity-native', model: 'Gemini 4 Neon (Medium)' }),
 });
 
 export const ANTIGRAVITY_NATIVE_MODELS = Object.freeze([

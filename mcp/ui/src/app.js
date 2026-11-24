@@ -14,8 +14,8 @@ const CHANNEL_PRESETS = [
 ];
 
 const RECOMMENDED_MODELS = {
-  'antigravity-native': ['Claude Opus 5.5 (High)', 'Claude Sonnet 5.5 (High)', 'Gemini 4 Neon (High)', 'Gemini 4 Neon (Medium)'],
-  paratera: ['DeepSeek-V4.1-Flash-1017', 'DeepSeek-V4.1-Flash', 'DeepSeek-V4-Pro-0813'],
+  'antigravity-native': ['Claude Opus 5.5 (Medium)', 'Claude Opus 5.5 (High)', 'Claude Sonnet 5.5 (Medium)', 'Gemini 4 Neon (Medium)', 'Gemini 4 Neon (High)'],
+  paratera: ['DeepSeek-V4.1-Flash-1017', 'DeepSeek-V4.1-Flash'],
   'openai-codex-cli': ['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-5.6-sol'],
 };
 
@@ -56,7 +56,7 @@ const PIPELINE_STAGES = [
     title: '规划与拆解（Lead）',
     desc: '负责拆解任务与锁定 formation_plan_lock（默认 Antigravity 原生，也可切换其他渠道）',
     roles: [
-      { key: 'plan', name: '规划主控', defaultChannel: 'antigravity-native', defaultModel: 'Claude Opus 5.5 (High)' },
+      { key: 'plan', name: '规划主控', defaultChannel: 'antigravity-native', defaultModel: 'Claude Opus 5.5 (Medium)' },
     ],
   },
   {
@@ -86,7 +86,7 @@ const PIPELINE_STAGES = [
     title: '报告撰写与交付（Reporter）',
     desc: 'Review 通过后撰写正式报告与交付（默认 Antigravity 原生，也可切换其他渠道）',
     roles: [
-      { key: 'report', name: '报告撰写', defaultChannel: 'antigravity-native', defaultModel: 'Gemini 4 Neon (High)' },
+      { key: 'report', name: '报告撰写', defaultChannel: 'antigravity-native', defaultModel: 'Gemini 4 Neon (Medium)' },
     ],
   },
 ];
@@ -98,8 +98,8 @@ let state = {
   channels: {},
   roles: {},
   hostRoles: {
-    plan: { channel: 'antigravity-native', model: 'Claude Opus 5.5 (High)' },
-    report: { channel: 'antigravity-native', model: 'Gemini 4 Neon (High)' },
+    plan: { channel: 'antigravity-native', model: 'Claude Opus 5.5 (Medium)' },
+    report: { channel: 'antigravity-native', model: 'Gemini 4 Neon (Medium)' },
   },
   nativeModels: [...DEFAULT_NATIVE_MODELS],
   channelModels: {},      // channelId -> string[]
