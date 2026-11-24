@@ -10,8 +10,13 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
 ## 阶段流转与硬门禁
 
 ```text
-[Stage 1: Opus 规划]
-  主会话(Opus) 调用 formation_plan_lock
+[Stage 1A: 需求对齐（先讨论，防走歪）]
+  主会话先与用户简明确认：任务目标、拆分步骤、产出路径与关键口径/假设
+    -> 未经用户确认不直接锁计划或开跑（用户已明确授权直接执行时除外）
+          │
+          ▼
+[Stage 1B: 锁定规划]
+  用户确认后，主会话调用 formation_plan_lock
     -> 严格校验 JSON DAG 计划 + 输入/输出白名单 + 报告路径白名单
     -> 写入 .formation/runs/<runId>/plan.json 与 .formation/active_run.json (stage=PLANNED)
     -> PreToolUse 钩子立即激活：锁定业务源码与最终报告路径，禁止越权写入

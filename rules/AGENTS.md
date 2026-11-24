@@ -85,13 +85,28 @@
 
 ---
 
+# 自动分流与交互原则（傻瓜式入口）
+
+用户无需记任何技能名、工具名或手动切换流程，按任务类型自动匹配执行：
+
+- **多步骤科研/工程任务**（写代码跑数据、多文件实现、实验分析并出报告）→ 自动走下方四阶段编队。
+- **中文起草、改稿、去 AI 味** → 自动按 `speak-human` 执行。
+- **Word (`.docx`) 排版、模板填充、格式巡检** → 自动加载 `cn-academic-docx`。
+- **系统框图、流程图、架构图** → 自动加载 `visio-figure`。
+- **长文档检索与批量修改** → 自动加载 `multi-agent-division`。
+- **隐藏后台实现细节**：向用户汇报进度时用自然语言说明当前阶段与结果，不堆砌 `planHash`、`review_gate.json`、`active_run.json` 等内部文件名和机械术语（除非排查故障或用户主动询问）。
+
+---
+
 # 四阶段硬权限多模型编队
 
 多步骤科研与工程任务严格遵循四阶段分工，由 `gemini-workflow-formation` MCP 执行器与 `PreToolUse` 钩子从代码层锁死权限，不依赖模型自觉：
 
-1. **阶段 1 · Opus 规划**（Antigravity 原生 Claude Opus 主控）：只拆解任务、定口径和规格、调用 `formation_plan_lock` 锁定 `plan.json`（含输入白名单、输出白名单、验收口径与 SHA256 指纹）。不亲自写大段代码或正文。
-2. **阶段 2 · DeepSeek 干活**（`formation_run` -> 固定路由 Paratera `DeepSeek-V4.1-Flash-1017`）：按 DAG 并发（≤ 2）在隔离目录 `.formation/runs/<runId>/tasks/<id>/` 生成代码、数据脚本或初稿，严禁直接修改业务源文件；受输入字节、输出预留、调用次数和超时硬约束。
-3. **阶段 3 · GPT Sol 独立 Review**（`formation_review` -> 固定路由本机官方 OpenAI Codex CLI `gpt-6.2-sol`，OS 级 `-s read-only` 只读沙箱）：独立核对原始需求、计划与 DS 产物，必须给出带证据的结构化 `PASS` / `BLOCK` 结论；不通过则不解锁闸门，最多消耗原预算打回修复 1 次。
-4. **阶段 4 · Gemini 写报告**（Antigravity 原生 Gemini 或受限子代理 `gemini-reporter`）：仅在 `REVIEW_PASSED` 闸门写入且哈希校验通过后，读取隔离区已审产物和证据，按 `speak-human` 与 `cn-academic-docx` 出稿，交付前运行 `lint_docx.py` 质检。
+1. **阶段 1 · 先讨论对齐，再锁定规划**：
+   - **1A 需求对齐（必须先问再锁，防走歪）**：接到任务后，先用简明清单与用户确认目标、拆分步骤、产出文件路径及关键口径/假设；有歧义的地方直接发问。**未经用户确认，不直接锁计划或启动执行**（用户已给出完整规格并明确要求直接执行时除外）。
+   - **1B 锁定计划**：用户确认方案后，调用 `formation_plan_lock` 锁定 `plan.json` 与读写白名单，不亲自写大段代码或正文。
+2. **阶段 2 · 隔离执行**（`formation_run` -> 按用户配置的执行渠道与模型，默认 Paratera `DeepSeek-V4.1-Flash-1017`）：按 DAG 并发（≤ 2）在隔离目录 `.formation/runs/<runId>/tasks/<id>/` 生成代码、数据脚本或初稿，严禁直接修改业务源文件；受输入字节、输出预留、调用次数和超时硬约束。
+3. **阶段 3 · 独立 Review**（`formation_review` -> 默认本机官方 OpenAI Codex CLI `gpt-6.2-sol`，OS 级 `-s read-only` 只读沙箱，支持用户在面板切换）：独立核对原始需求、计划与产物（含中文稿件 11 项去 AI 味核查），必须给出带证据的结构化 `PASS` / `BLOCK` 结论；不通过则不解锁闸门，最多消耗原预算打回修复 1 次。
+4. **阶段 4 · 报告撰写与交付**：仅在 `REVIEW_PASSED` 闸门写入且哈希校验通过后，自动派发受限子代理 `gemini-reporter`（或由主会话）读取已审产物，按 `speak-human` 与 `cn-academic-docx` 出稿，无需用户手动切模型；如需落回业务代码则调用 `formation_apply`，最后 `formation_close` 解锁并运行质检。
 
 详细派单协议见 `formation-pipeline` 与 `multi-agent-division` 技能。

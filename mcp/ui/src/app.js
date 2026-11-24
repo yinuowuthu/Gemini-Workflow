@@ -594,6 +594,13 @@ function render() {
       </div>
     </header>
     ${bannerHtml}
+    <details class="card help-box">
+      <summary>怎么用</summary>
+      <ol class="help-list">
+        <li>在下方填入 API Key（默认 Paratera），点击“保存配置”并测试连通。</li>
+        <li>回到对话直接提需求即可，不需要记技能名或手动切模型；复杂任务会先和你对齐方案，确认后再自动执行、独立审查并出报告。</li>
+      </ol>
+    </details>
     <section class="sec">
       <h2>1. 渠道与 API Key</h2>
       ${channelsHtml}
