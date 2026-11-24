@@ -30,7 +30,7 @@
 
 ## 四阶段硬权限编队（详规见 `formation-pipeline`）
 
-1. **阶段 1 · 对齐并锁定规划**：先用简明清单与用户确认目标、步骤、产出路径与口径，**未经确认不锁计划**；确认后调 `formation_plan_lock` 锁白名单与 DAG，不亲自写大段代码或正文。
-2. **阶段 2 · 隔离执行**：调 `formation_run` 由外部执行模型在隔离区落盘（并发 ≤ 4，零工具，内置 Python 语法与中文硬红线零 token 预检），不直接改业务源文件。
-3. **阶段 3 · 独立 Review**：调 `formation_review`（内置中文硬红线零 token 预检与 240s 超时）由只读沙箱出具结构化 `PASS`/`BLOCK` 闸门；编队激活期间不通过命令行访问 `.formation/`；不通过不放行，最多原预算修复 1 次。
-4. **阶段 4 · 交付与质检**：仅在 `REVIEW_PASSED` 后，派 `gemini-reporter` 撰写报告文本/脚本；需要运行 `probe_template.py`、`lint_docx.py`、`build.ps1`、`measure.py` 或生成 `.docx` 时由主会话执行；代码落回走 `formation_apply`，最后 `formation_close` 解锁收尾。
+1. **阶段 1 · 对齐并锁定规划（锁完即停，省主控额度）**：先用简明清单与用户确认目标、步骤、产出路径与口径，**未经确认不锁计划**；确认后调 `formation_plan_lock` 锁白名单与 DAG，不亲自写大段代码或正文。**锁完计划后默认在此停手交棒**（除非用户明确要求在对话中全自动跑完），提示用户直接在 **Formation Console → 运行看板** 点按钮推进阶段 2 与阶段 3（面板直连 MCP，0 消耗对话模型额度）。
+2. **阶段 2 · 隔离执行**：由用户在面板点「启动 Stage 2 执行」（或显式授权时由主会话调 `formation_run`），外部执行模型在隔离区落盘（并发 ≤ 4，零工具，内置 Python 语法与中文硬红线零 token 预检），不直接改业务源文件。
+3. **阶段 3 · 独立 Review**：由用户在面板点「触发独立 Review」（或主会话调 `formation_review`，内置中文硬红线零 token 预检与 240s 超时）由只读沙箱出具结构化 `PASS`/`BLOCK` 闸门；编队激活期间不通过命令行访问 `.formation/`；不通过不放行，最多原预算修复 1 次。
+4. **阶段 4 · 交付与质检**：仅在 `REVIEW_PASSED` 后，切回或**新开一条 Gemini 对话**轻装接手，派 `gemini-reporter` 撰写报告文本/脚本；需要运行 `probe_template.py`、`lint_docx.py`、`build.ps1`、`measure.py` 或生成 `.docx` 时由主会话执行；代码落回走 `formation_apply`，最后 `formation_close` 解锁收尾。

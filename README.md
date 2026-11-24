@@ -56,10 +56,10 @@ Windows PowerShell：
 git clone https://github.com/yinuowuthu/Gemini-Workflow.git "$HOME\.gemini\config\plugins\gemini-workflow"
 ```
 
-### 3. 三步开始使用
+### 3. 三步开始使用（最省额度走法）
 1. **配置外部渠道**：在 Antigravity 左侧边栏或侧边窗 `+` 菜单打开 **Formation Console**，切到 **渠道与模型**，填入 Paratera 或自定义渠道的 API Key，点击 **保存配置** 并 **测试连通**。
-2. **对话发起任务**：在左侧对话左下角切换到你的规划模型（如 `Claude Opus 5.5`），直接描述任务需求与目标文件，对齐方案后由主控锁定计划。
-3. **看板监工与交付**：锁定计划后，在 **Formation Console → 运行看板** 选择对应工作区，实时跟踪四阶段进度、查看产物预览、一键触发独立 Review 或局部修复；审查通过后切回 `Gemini 4 Neon` 完成最终成稿。
+2. **Stage 1 规划锁完即停（只花 Claude）**：在左侧对话左下角切到规划模型（如 `Claude Opus 5.5`）提需求并对齐方案；主控调用 `formation_plan_lock` 锁完计划后**默认停手交棒**，不继续消耗规划模型额度。
+3. **Stage 2 / 3 面板一键跑（0 对话消耗）→ Stage 4 轻装成稿**：在 **Formation Console → 运行看板** 直接点按钮完成 Stage 2 执行、产物预览、Stage 3 独立 Review 与局部修复（面板直连本地 MCP，完全不经过对话模型）。审查通过（`REVIEW_PASSED`）后，点面板里的 **复制 Stage 4 接手指令**，原地切回或**新开一条干净的 `Gemini 4 Neon` 对话**粘贴发出去即可完成最终成稿与落盘，零历史上下文负担。
 
 ## 目录结构
 

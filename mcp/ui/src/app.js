@@ -175,6 +175,7 @@ let state = {
   dashRepairFeedback: {}, // taskId -> string
   dashArtifactPreview: null, // { taskId, outputPath, bytes, truncated, content }
   copiedPreview: false,
+  copiedStage4: false,
   dashLastUpdated: '',
 };
 
@@ -496,6 +497,22 @@ async function openArtifactPreview(taskId, outputPath) {
   }
 }
 
+async function copyStage4Prompt() {
+  if (!state.dashRun || !state.dashWorkspace) return;
+  const prompt = `工作区在 ${state.dashWorkspace}，Stage 3 独立审查已通过（runId: ${state.dashRun.runId}），请按 formation-pipeline 完成 Stage 4 报告撰写、产物合并并解锁。`;
+  try {
+    await navigator.clipboard.writeText(prompt);
+    state.copiedStage4 = true;
+    render();
+    setTimeout(() => {
+      state.copiedStage4 = false;
+      render();
+    }, 1800);
+  } catch {
+    setBanner('error', '当前环境不支持剪贴板写入，请手动告知对话工作区路径与 runId。');
+  }
+}
+
 async function copyPreviewContent() {
   const content = state.dashArtifactPreview?.content;
   if (content == null) return;
@@ -621,22 +638,22 @@ function renderDashboardHtml() {
         <div class="guide-step">
           <span class="guide-num">1</span>
           <div>
-            <strong>切到规划主控提需求</strong>
-            <p>在左侧对话左下角选择 <code class="tag">${esc(planModelLabel)}</code>，直接描述任务目标与文件。</p>
+            <strong>规划并锁定即停（只花 Claude）</strong>
+            <p>左侧对话切至 <code class="tag">${esc(planModelLabel)}</code> 对齐方案并锁定计划，锁完即停不耗规划额度。</p>
           </div>
         </div>
         <div class="guide-step">
           <span class="guide-num">2</span>
           <div>
-            <strong>对齐方案并锁定计划</strong>
-            <p>确认步骤与产出白名单后，主控锁定计划，此处自动展示四阶段进度、预算与 DAG 节点。</p>
+            <strong>面板跑执行与审查（0 对话消耗）</strong>
+            <p>在此看板直接点按钮启动 Stage 2、预览产物、触发独立 Review 或局部修复，不经过对话模型。</p>
           </div>
         </div>
         <div class="guide-step">
           <span class="guide-num">3</span>
           <div>
-            <strong>监工、审查与交付</strong>
-            <p>在看板一键执行、触发独立 Review 或预览产物；审查通过后切回 <code class="tag">${esc(reportModelLabel)}</code> 完成成稿。</p>
+            <strong>切回或新开 Gemini 轻装成稿</strong>
+            <p>审查通过后切回或新开 <code class="tag">${esc(reportModelLabel)}</code> 对话，一键复制接手指令完成 Stage 4 交付。</p>
           </div>
         </div>
       </div>
@@ -864,7 +881,10 @@ function renderDashboardHtml() {
 
   const stage4Hint =
     run.stage === 'REVIEW_PASSED'
-      ? `<div class="callout callout-ok" style="margin-bottom:12px">${icon('checkCircle')}<span>独立审查已通过，报告写入与代码落盘闸门已解锁。可切回 <strong class="mono">${esc(reportModelLabel)}</strong> 撰写正式报告，或合并产物后结束解锁。</span></div>`
+      ? `<div class="callout callout-ok" style="margin-bottom:12px;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+           <div class="head-left" style="flex:1;min-width:220px">${icon('checkCircle')}<span>独立审查已通过，闸门已解锁。可原地切回或<strong>新开一条</strong> <code class="tag">${esc(reportModelLabel)}</code> 对话轻装完成 Stage 4 成稿与落盘。</span></div>
+           <button type="button" class="btn btn-sm" id="btn-copy-stage4">${state.copiedStage4 ? `${icon('check')}<span>已复制接手指令</span>` : `${icon('copy')}<span>复制 Stage 4 接手指令</span>`}</button>
+         </div>`
       : '';
 
   return `
@@ -1505,6 +1525,7 @@ function render() {
     state.dashReviewEffort = e.target.value;
   });
   document.getElementById('btn-copy-preview')?.addEventListener('click', copyPreviewContent);
+  document.getElementById('btn-copy-stage4')?.addEventListener('click', copyStage4Prompt);
   document.getElementById('btn-close-preview')?.addEventListener('click', () => {
     state.dashArtifactPreview = null;
     render();

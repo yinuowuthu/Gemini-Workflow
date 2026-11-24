@@ -23,10 +23,12 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
        （大文档先用 docx_index.py 转薄索引或切片，严禁整份塞进 inputs）
     -> 写入 .formation/runs/<runId>/plan.json 与 .formation/active_run.json (stage=PLANNED)
     -> PreToolUse 钩子立即激活：锁定业务源码与最终报告路径，禁止越权写入
+    -> 【省额度交棒】：锁完计划后默认停手，不继续在对话里调 formation_run / formation_review（除非用户明确要求全自动跑完），
+       提示用户切到 Formation Console 运行看板点按钮推进 Stage 2 与 Stage 3（0 消耗 Claude/Gemini 对话额度）
           │
           ▼
-[Stage 2: 隔离执行]
-  调用 formation_run(runId)
+[Stage 2: 隔离执行（推荐在面板一键点击，0 消耗对话额度）]
+  在 Formation Console 点击「启动 Stage 2 执行」（或主会话调 formation_run）
     -> 默认路由 Paratera / DeepSeek-V4.1-Flash-1017（可在 Settings 面板自定义；零工具，只读白名单输入）
     -> 并发 <= 4，产物仅写 .formation/runs/<runId>/tasks/<id>/；内置 Python AST 语法与中文硬红线零 token 前置快检
     -> 硬限输入字节、输出预留（98304 匹配 12 次调用）、调用次数与超时；落盘 SHA256
@@ -48,7 +50,8 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
     -> 若 PASS 且产物哈希与 state.json 完全一致：写入 review_gate.json，stage=REVIEW_PASSED
           │
           ▼
-[Stage 4: 报告撰写 / 合并交付 / 脚本验收]
+[Stage 4: 报告撰写 / 合并交付 / 脚本验收（推荐切回或新开 Gemini 对话轻装接手）]
+  0) 接手方式：若 Stage 1 讨论较长，可直接新开一条干净的 Gemini 对话（粘贴面板「复制 Stage 4 接手指令」即可），0 历史上下文负担；也可原地切回 Gemini。
   1) 写报告：派发 `gemini-reporter` 子代理（tools 硬锁为 read_file/write_file/edit_file，无 run_command）或由主会话切模型写稿
      - 派发时必须在 Prompt 中显式提供 runId、隔离区产物完整相对路径（.formation/runs/<runId>/tasks/...）与 allowedReportOutputs 白名单；所有中间脚本/JSON 放 _work/
      - 注意：受宿主平台限制，invoke_subagent 不会自动读取 settings.json 中的 hostRoles.report；如需确保由 Gemini 撰稿，请切换主会话模型或显式指定子代理 Model
