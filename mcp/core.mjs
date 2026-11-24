@@ -19,7 +19,7 @@ const ROLES = ['code', 'write', 'research', 'figure', 'review'];
 const FORMATS = ['text', 'json', 'python', 'svg'];
 
 const MAX_CALLS = 12;
-const MAX_OUTPUT_TOKENS_PER_CALL = 32768;
+const MAX_OUTPUT_TOKENS_PER_CALL = 65536;
 
 export const DEFAULT_LIMITS = Object.freeze({
   maxNodes: 8,

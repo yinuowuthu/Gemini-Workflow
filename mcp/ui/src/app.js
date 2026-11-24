@@ -387,7 +387,7 @@ function syncPolling() {
     pollTimer = null;
   }
   if (!state.dashAutoRefresh || state.activeTab !== 'dashboard') return;
-  pollTimer = setInterval(pollDashboard, 3500);
+  pollTimer = setInterval(pollDashboard, 2500);
 }
 
 async function runIntervention(action) {
@@ -405,15 +405,15 @@ async function runIntervention(action) {
 
     if (action === 'run') {
       toolName = 'formation_run';
-      okMsg = 'Stage 2 执行已完成。';
-      isLongOp = true;
+      args.async = true;
+      okMsg = 'Stage 2 已在后台启动，看板将自动实时更新进度。';
     } else if (action === 'cancel') {
       toolName = 'formation_cancel';
       okMsg = '已发送取消信号。';
     } else if (action === 'resume') {
       toolName = 'formation_resume';
-      okMsg = '断点续跑已完成。';
-      isLongOp = true;
+      args.async = true;
+      okMsg = '断点续跑已在后台启动，看板将自动实时更新进度。';
     } else if (action === 'repair') {
       const repairTasks = (run.nodes || [])
         .filter((n) => state.dashRepairChecked[n.id])
@@ -425,13 +425,13 @@ async function runIntervention(action) {
       }
       toolName = 'formation_resume';
       args.repairTasks = repairTasks;
-      okMsg = `已完成局部修复重跑（仅重跑 ${repairTasks.map((t) => t.id).join(', ')}，未改动节点复用缓存）。`;
-      isLongOp = true;
+      args.async = true;
+      okMsg = `局部修复重跑已在后台启动（${repairTasks.map((t) => t.id).join(', ')}），看板将自动实时更新。`;
     } else if (action === 'review') {
       toolName = 'formation_review';
       args.reasoningEffort = state.dashReviewEffort || 'high';
-      okMsg = '独立 Review 已完成。';
-      isLongOp = true;
+      args.async = true;
+      okMsg = 'Stage 3 独立审查已在后台启动，完成后看板将自动刷新结论。';
     } else if (action === 'preview') {
       const mappings = [];
       for (const n of run.nodes || []) {
@@ -455,11 +455,18 @@ async function runIntervention(action) {
     }
 
     invoked = true;
-    const callOpts = isLongOp ? { timeout: 660_000 } : undefined;
-    const res = await app.callServerTool({ name: toolName, arguments: args }, callOpts);
+    const res = await app.callServerTool({ name: toolName, arguments: args }, { timeout: 30_000 });
     const data = parseToolResult(res);
     if (data.ok === false && data.verdict !== 'BLOCK') {
       setBanner('error', data.error?.message || `操作 ${toolName} 失败`);
+    } else if (action === 'cancel' && data.cancelled === false) {
+      setBanner('info', data.message || '当前没有正在执行的任务。');
+    } else if (data.async && data.stage) {
+      if (state.dashRun && state.dashRun.runId === run.runId) {
+        state.dashRun.stage = data.stage;
+        state.dashRun.isInflight = true;
+      }
+      setBanner('info', okMsg);
     } else if (action === 'review' && data.verdict === 'BLOCK') {
       setBanner('info', `独立审查结论为 BLOCK（${(data.blocking_issues || []).length} 项阻断问题），可在下方填写意见并局部修复重跑。`);
     } else {
@@ -468,11 +475,12 @@ async function runIntervention(action) {
   } catch (e) {
     setBanner('error', `操作失败：${e.message}`);
   } finally {
+    state.dashBusy = false;
     if (invoked) {
       await refreshDashboard(false);
+    } else {
+      render();
     }
-    state.dashBusy = false;
-    render();
   }
 }
 
@@ -567,14 +575,14 @@ async function copyPreviewContent() {
 function stageStepIndex(stage) {
   if (stage === 'PLANNED') return 1;
   if (stage === 'RUNNING' || stage === 'FAILED' || stage === 'CANCELLED') return 2;
-  if (stage === 'EXECUTED' || stage === 'REVIEW_BLOCKED') return 3;
+  if (stage === 'EXECUTED' || stage === 'REVIEWING' || stage === 'REVIEW_BLOCKED') return 3;
   if (stage === 'REVIEW_PASSED' || stage === 'CLOSED') return 4;
   return 0;
 }
 
 function stageBadgeClass(stage) {
   if (stage === 'REVIEW_PASSED' || stage === 'CLOSED' || stage === 'completed') return 'badge-ok';
-  if (stage === 'RUNNING' || stage === 'running' || stage === 'EXECUTED') return 'badge-info';
+  if (stage === 'RUNNING' || stage === 'REVIEWING' || stage === 'running' || stage === 'EXECUTED') return 'badge-info';
   if (stage === 'REVIEW_BLOCKED' || stage === 'FAILED' || stage === 'failed') return 'badge-danger';
   if (stage === 'CANCELLED') return 'badge-warn';
   return 'badge-muted';
@@ -592,6 +600,7 @@ function formatStageLabel(stage) {
     PLANNED: '已锁定',
     RUNNING: '执行中',
     EXECUTED: '待审查',
+    REVIEWING: '审查中',
     REVIEW_BLOCKED: '审查阻断',
     REVIEW_PASSED: '审查通过',
     FAILED: '执行失败',
@@ -787,7 +796,7 @@ function renderDashboardHtml() {
   if (run.stage === 'REVIEW_PASSED') {
     leftCtrls.push(`<button class="btn btn-sm" data-dash-act="preview" ${state.dashBusy ? 'disabled' : ''}>${icon('export')}<span>导出到 _work/preview</span></button>`);
   }
-  if (run.stage === 'RUNNING' || run.isInflight) {
+  if (run.stage === 'RUNNING' || run.stage === 'REVIEWING' || run.isInflight) {
     rightCtrls.push(`<button class="btn btn-sm btn-danger" data-dash-act="cancel" ${state.dashBusy ? 'disabled' : ''}>${icon('stop')}<span>紧急取消</span></button>`);
   }
   if (run.isActive && run.stage !== 'CLOSED') {
@@ -811,7 +820,7 @@ function renderDashboardHtml() {
               return `<button type="button" class="chip-btn ${isOpen ? 'chip-active' : ''}" data-preview-task="${esc(n.id)}" data-preview-path="${esc(o.path)}">${icon('file')}<span>${esc(o.path)}</span><span class="chip-meta">${(o.bytes / 1024).toFixed(1)} KB</span></button>`;
             })
             .join('')
-        : `<span class="tag">声明输出: ${(n.declaredOutputs || []).join(', ')}</span>`;
+        : `<span class="tag">声明输出: ${(n.declaredOutputs || []).map((p) => esc(p)).join(', ')}</span>`;
 
       const errHtml = n.error ? `<div class="callout callout-err">${icon('alert')}<span>[${esc(n.error.code)}] ${esc(n.error.message)}</span></div>` : '';
       const sumHtml = n.summary ? `<div class="role-duty" style="margin:6px 0 4px">${esc(n.summary)}</div>` : '';
@@ -1517,6 +1526,7 @@ function render() {
     state.dashWorkspace = val;
     state.dashWorkspaceInput = val;
     state.dashPinnedRunId = '';
+    state.dashRun = null;
     state.dashShowArchived = false;
     state.dashArtifactPreview = null;
     refreshDashboard(false);
@@ -1538,6 +1548,7 @@ function render() {
     state.dashWorkspace = e.target.value;
     state.dashWorkspaceInput = e.target.value;
     state.dashPinnedRunId = '';
+    state.dashRun = null;
     state.dashShowArchived = false;
     state.dashArtifactPreview = null;
     refreshDashboard(false);

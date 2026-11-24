@@ -22,7 +22,7 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
 [Stage 1B: 锁定规划]
   用户确认后，主会话调用 formation_plan_lock
     -> 严格校验 JSON DAG 计划 + 输入/输出白名单 + 报告路径白名单
-    -> 按预算拆粒度：节点 <= 8，单次输入 <= 160 KB，总输入 <= 640 KB，单产物 <= 64 KB
+    -> 按预算拆粒度：节点 <= 8，单次输入 <= 160 KB，总输入 <= 640 KB，单产物 <= 64 KB；代码节点建议 1~2 个文件/节点（避免单节点塞 3~4 个大文件导致思考+代码输出截断）
        （锁计划时自动预检工作区输入文件大小；大文档先用 docx_index.py 转薄索引或切片，严禁整份塞进 inputs）
     -> 写入 .formation/runs/<runId>/plan.json 与 .formation/active_run.json (stage=PLANNED)
     -> PreToolUse 钩子立即激活：锁定业务源码与最终报告路径，禁止越权写入
@@ -34,7 +34,7 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
   在 Formation Console 点击「启动 Stage 2 执行」（或主会话调 formation_run）
     -> 默认路由 Paratera / DeepSeek-V4.1-Flash-1017（可在 Settings 面板自定义；零工具，只读白名单输入）
     -> 并发 <= 4，产物仅写 .formation/runs/<runId>/tasks/<id>/；内置 Python AST 语法与中文硬红线零 token 前置快检
-    -> 硬限输入字节、输出预留（393216 匹配 32768 × 12 次调用）、调用次数与超时；落盘 SHA256
+    -> 硬限输入字节、输出预留（786432 匹配 65536 × 12 次调用）、调用次数与超时；落盘 SHA256
     -> 全部完成 -> stage=EXECUTED（若失败，可用 formation_resume 断点续跑）
           │
           ▼
@@ -46,7 +46,7 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
     -> 服务端自动对隔离区中文文稿跑零 token 硬红线预检（破折号/防御词/无编号引用）并附入审查包（禁止主会话用命令行直接访问 .formation/）
     -> 默认路由本机官方 OpenAI Codex CLI (`codex.cmd exec -s read-only -m gpt-6.2-sol`)，内置 240s 超时防挂死
     -> 额度分级：日常默认 reasoningEffort="high"（支持 low / medium / high / xhigh / max；终审/复杂复算可切 "max"，xhigh/max 超时自动放宽至 600s）
-    -> 操作系统级只读沙箱，读取原始需求、plan.json 与隔离区产物（单次上限 128 KB，超限零 token 快速返回 BLOCK 提示拆节点）
+    -> 操作系统级只读沙箱，读取原始需求、plan.json 与隔离区产物（单次上限 256 KB，超限零 token 快速返回 BLOCK 提示拆节点）
     -> 必须输出结构化 JSON：{ verdict: "PASS" | "BLOCK", blocking_issues, non_blocking, evidence, summary }
     -> 若 BLOCK：保持闸门关闭，调用 formation_resume({ workspaceRoot, runId, repairTasks: [{ id, feedback }] })
        仅重跑被打回节点及下游，其余已通过节点直接复用缓存不重扣费（每 run 最多 1 次 Review 后原地修复）

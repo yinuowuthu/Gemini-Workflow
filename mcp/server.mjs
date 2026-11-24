@@ -42,7 +42,7 @@ const SETTINGS_HTML_PATH = path.join(__dirname, 'ui', 'settings.html');
 
 const RUN_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const RESERVED_WIN_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)$/i;
-const MAX_REVIEW_BYTES = 131072;
+const MAX_REVIEW_BYTES = 262144;
 const REVIEW_TIMEOUT_MS = 240000;
 const REVIEW_TIMEOUT_HIGH_MS = 600000;
 
@@ -469,7 +469,7 @@ export function createFormationService({
     };
   }
 
-  async function executeRun({ workspaceRoot, runId, isResume = false, repairTasks = null }) {
+  async function executeRun({ workspaceRoot, runId, isResume = false, repairTasks = null, async: runAsync = false }) {
     const rootReal = await resolveWorkspaceRoot(workspaceRoot);
     await recordRecentWorkspace(rootReal);
     const paths = getRunPaths(rootReal, runId);
@@ -478,52 +478,57 @@ export function createFormationService({
       throw fail('ECONCURRENT', `run "${runId}" is already executing`);
     }
 
-    const { raw: planRaw, data: plan } = await readJsonSafe(paths.planFile, 'ERUNNOTFOUND');
-    const { data: manifest } = await readJsonSafe(paths.manifestFile, 'ERUNNOTFOUND');
-    if (sha256(planRaw) !== manifest.planHash) {
-      throw fail('ETAMPER', 'plan.json hash does not match locked manifest.planHash');
-    }
-    if (manifest.stage === 'CLOSED') {
-      throw fail('ECLOSED', `run "${runId}" is already closed`);
-    }
-
-    let repairNotes = null;
-    if (repairTasks !== null && repairTasks !== undefined) {
-      if (!isResume) {
-        throw fail('EINVALIDARGS', 'repairTasks is only allowed with formation_resume');
-      }
-      if (manifest.stage !== 'REVIEW_BLOCKED') {
-        throw fail('ESTAGE', `repairTasks requires stage REVIEW_BLOCKED, got "${manifest.stage}"`);
-      }
-      const prevReviewRepairs = Number(manifest.reviewRepairs || 0);
-      if (prevReviewRepairs >= 1) {
-        throw fail('EMAXREPAIRS', 'this run has already used its 1 allowed post-review repair');
-      }
-      if (!Array.isArray(repairTasks) || repairTasks.length === 0 || repairTasks.length > 8) {
-        throw fail('EINVALIDARGS', 'repairTasks must be a non-empty array (1-8 items)');
-      }
-      const validIds = new Set((plan.tasks || []).map((t) => t.id));
-      repairNotes = {};
-      for (const item of repairTasks) {
-        const id = String(item?.id || '').trim();
-        const fb = String(item?.feedback || '').trim();
-        if (!id || !validIds.has(id)) {
-          throw fail('EINVALIDARGS', `repairTasks references unknown task id "${id}"`);
-        }
-        if (!fb) {
-          throw fail('EINVALIDARGS', `repairTasks["${id}"].feedback must be non-empty`);
-        }
-        repairNotes[id] = fb.slice(0, 4000);
-      }
-      manifest.reviewRepairs = prevReviewRepairs + 1;
-    }
-
-    const prevStage = manifest.stage;
-    const prevReviewGateHash = manifest.reviewGateHash ?? null;
+    const operationId = `op-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`;
     const controller = new AbortController();
-    inflight.set(lockKey, controller);
+    inflight.set(lockKey, { controller, operationId, kind: 'run' });
+
+    let plan, manifest, repairNotes = null, prevStage, prevReviewGateHash;
     try {
+      const planRes = await readJsonSafe(paths.planFile, 'ERUNNOTFOUND');
+      plan = planRes.data;
+      const manifestRes = await readJsonSafe(paths.manifestFile, 'ERUNNOTFOUND');
+      manifest = manifestRes.data;
+      if (sha256(planRes.raw) !== manifest.planHash) {
+        throw fail('ETAMPER', 'plan.json hash does not match locked manifest.planHash');
+      }
+      if (manifest.stage === 'CLOSED') {
+        throw fail('ECLOSED', `run "${runId}" is already closed`);
+      }
+
+      if (repairTasks !== null && repairTasks !== undefined) {
+        if (!isResume) {
+          throw fail('EINVALIDARGS', 'repairTasks is only allowed with formation_resume');
+        }
+        if (manifest.stage !== 'REVIEW_BLOCKED') {
+          throw fail('ESTAGE', `repairTasks requires stage REVIEW_BLOCKED, got "${manifest.stage}"`);
+        }
+        const prevReviewRepairs = Number(manifest.reviewRepairs || 0);
+        if (prevReviewRepairs >= 1) {
+          throw fail('EMAXREPAIRS', 'this run has already used its 1 allowed post-review repair');
+        }
+        if (!Array.isArray(repairTasks) || repairTasks.length === 0 || repairTasks.length > 8) {
+          throw fail('EINVALIDARGS', 'repairTasks must be a non-empty array (1-8 items)');
+        }
+        const validIds = new Set((plan.tasks || []).map((t) => t.id));
+        repairNotes = {};
+        for (const item of repairTasks) {
+          const id = String(item?.id || '').trim();
+          const fb = String(item?.feedback || '').trim();
+          if (!id || !validIds.has(id)) {
+            throw fail('EINVALIDARGS', `repairTasks references unknown task id "${id}"`);
+          }
+          if (!fb) {
+            throw fail('EINVALIDARGS', `repairTasks["${id}"].feedback must be non-empty`);
+          }
+          repairNotes[id] = fb.slice(0, 4000);
+        }
+        manifest.reviewRepairs = prevReviewRepairs + 1;
+      }
+
+      prevStage = manifest.stage;
+      prevReviewGateHash = manifest.reviewGateHash ?? null;
       manifest.stage = 'RUNNING';
+      manifest.lastError = null;
       manifest.updatedAt = nowIso();
       await atomicWriteJson(paths.manifestFile, manifest);
       await atomicWriteJson(paths.activeFile, {
@@ -534,95 +539,234 @@ export function createFormationService({
         reviewGateHash: null,
         updatedAt: manifest.updatedAt,
       });
-
-      const activeSettings = await loadSettings(env);
-      const activeRoles = buildRoleRoutes(activeSettings);
-      const generate = createGenerate({ cwd: paths.runDir, env, settings: activeSettings, fetchImpl, codexImpl });
-      const result = await runPlan(plan, {
-        root: rootReal,
-        runDir: paths.runDir,
-        roles: activeRoles,
-        limits: manifest.limits || DEFAULT_LIMITS,
-        systemPrompts: WORKER_SYSTEM,
-        repairNotes,
-        generate,
-        signal: controller.signal,
-      });
-
-      if (result.ok) {
-        const { data: state } = await readJsonSafe(paths.stateFile);
-        const { artifactsHash } = await computeArtifactsDigest(paths.runDir, state);
-        manifest.stage = 'EXECUTED';
-        manifest.artifactsHash = artifactsHash;
-        manifest.reviewGateHash = null; // Must pass fresh review after any new execution
-      } else {
-        manifest.stage = result.status === 'cancelled' ? 'CANCELLED' : 'FAILED';
-        manifest.artifactsHash = null;
-        manifest.reviewGateHash = null;
-      }
-      manifest.updatedAt = nowIso();
-      await atomicWriteJson(paths.manifestFile, manifest);
-      await atomicWriteJson(paths.activeFile, {
-        version: 1,
-        runId,
-        stage: manifest.stage,
-        planHash: manifest.planHash,
-        reviewGateHash: manifest.reviewGateHash,
-        updatedAt: manifest.updatedAt,
-      });
-
-      return { ...result, stage: manifest.stage, resumed: isResume || result.resumed };
     } catch (e) {
-      // Never leave manifest/active_run stuck in RUNNING if runPlan throws early (e.g. ELOCKED/EFINGERPRINT)
-      manifest.stage = e?.code === 'ELOCKED' ? prevStage : 'FAILED';
-      manifest.reviewGateHash = e?.code === 'ELOCKED' ? prevReviewGateHash : null;
-      manifest.updatedAt = nowIso();
-      await atomicWriteJson(paths.manifestFile, manifest).catch(() => undefined);
-      await atomicWriteJson(paths.activeFile, {
-        version: 1,
-        runId,
-        stage: manifest.stage,
-        planHash: manifest.planHash,
-        reviewGateHash: manifest.reviewGateHash,
-        updatedAt: manifest.updatedAt,
-      }).catch(() => undefined);
+      if (inflight.get(lockKey)?.operationId === operationId) inflight.delete(lockKey);
       throw e;
-    } finally {
-      inflight.delete(lockKey);
     }
+
+    const isStillOwner = async () => {
+      if (inflight.get(lockKey)?.operationId !== operationId) return false;
+      try {
+        const { data: latest } = await readJsonSafe(paths.manifestFile);
+        return latest?.stage !== 'CLOSED';
+      } catch {
+        return false;
+      }
+    };
+
+    const runBody = async () => {
+      try {
+        const activeSettings = await loadSettings(env);
+        const activeRoles = buildRoleRoutes(activeSettings);
+        const generate = createGenerate({ cwd: paths.runDir, env, settings: activeSettings, fetchImpl, codexImpl });
+        const result = await runPlan(plan, {
+          root: rootReal,
+          runDir: paths.runDir,
+          roles: activeRoles,
+          limits: manifest.limits || DEFAULT_LIMITS,
+          systemPrompts: WORKER_SYSTEM,
+          repairNotes,
+          generate,
+          signal: controller.signal,
+        });
+
+        if (await isStillOwner()) {
+          if (result.ok) {
+            const { data: state } = await readJsonSafe(paths.stateFile);
+            const { artifactsHash } = await computeArtifactsDigest(paths.runDir, state);
+            manifest.stage = 'EXECUTED';
+            manifest.artifactsHash = artifactsHash;
+            manifest.reviewGateHash = null;
+            manifest.lastError = null;
+          } else {
+            manifest.stage = result.status === 'cancelled' ? 'CANCELLED' : 'FAILED';
+            manifest.artifactsHash = null;
+            manifest.reviewGateHash = null;
+            manifest.lastError = result.error?.message || null;
+          }
+          manifest.updatedAt = nowIso();
+          await atomicWriteJson(paths.manifestFile, manifest);
+          await atomicWriteJson(paths.activeFile, {
+            version: 1,
+            runId,
+            stage: manifest.stage,
+            planHash: manifest.planHash,
+            reviewGateHash: manifest.reviewGateHash,
+            updatedAt: manifest.updatedAt,
+          });
+        }
+
+        return { ...result, runId, stage: manifest.stage, resumed: isResume || result.resumed };
+      } catch (e) {
+        if (await isStillOwner()) {
+          manifest.stage = e?.code === 'ELOCKED' ? prevStage : 'FAILED';
+          manifest.reviewGateHash = e?.code === 'ELOCKED' ? prevReviewGateHash : null;
+          manifest.lastError = e?.message || String(e);
+          manifest.updatedAt = nowIso();
+          await atomicWriteJson(paths.manifestFile, manifest).catch(() => undefined);
+          await atomicWriteJson(paths.activeFile, {
+            version: 1,
+            runId,
+            stage: manifest.stage,
+            planHash: manifest.planHash,
+            reviewGateHash: manifest.reviewGateHash,
+            updatedAt: manifest.updatedAt,
+          }).catch(() => undefined);
+        }
+        throw e;
+      } finally {
+        if (inflight.get(lockKey)?.operationId === operationId) {
+          inflight.delete(lockKey);
+        }
+      }
+    };
+
+    if (runAsync) {
+      void runBody().catch(() => undefined);
+      return { ok: true, async: true, runId, operationId, stage: 'RUNNING', message: 'Stage 2 started in background' };
+    }
+    return await runBody();
   }
 
-  async function reviewRun({ workspaceRoot, runId, focus = '', images = [], reasoningEffort = '' }) {
+  async function reviewRun({ workspaceRoot, runId, focus = '', images = [], reasoningEffort = '', async: runAsync = false }) {
     const rootReal = await resolveWorkspaceRoot(workspaceRoot);
     const paths = getRunPaths(rootReal, runId);
-    const { raw: planRaw, data: plan } = await readJsonSafe(paths.planFile, 'ERUNNOTFOUND');
-    const { data: manifest } = await readJsonSafe(paths.manifestFile, 'ERUNNOTFOUND');
-    if (sha256(planRaw) !== manifest.planHash) {
-      throw fail('ETAMPER', 'plan.json hash mismatch');
+    const lockKey = `${rootReal}::${runId}`;
+    if (inflight.has(lockKey)) {
+      throw fail('ECONCURRENT', `run "${runId}" already has an active operation in progress`);
     }
-    if (manifest.stage !== 'EXECUTED' && manifest.stage !== 'REVIEW_BLOCKED') {
-      throw fail(
-        'ESTAGE',
-        `formation_review requires stage EXECUTED or REVIEW_BLOCKED, got "${manifest.stage}"`
-      );
+    const operationId = `rev-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`;
+    const reviewCtrl = new AbortController();
+    inflight.set(lockKey, { controller: reviewCtrl, operationId, kind: 'review' });
+
+    let plan, manifest, prevStage, entries, snapshotMap, artifactsHash, validatedImages;
+    try {
+      const planRes = await readJsonSafe(paths.planFile, 'ERUNNOTFOUND');
+      plan = planRes.data;
+      const manifestRes = await readJsonSafe(paths.manifestFile, 'ERUNNOTFOUND');
+      manifest = manifestRes.data;
+      if (sha256(planRes.raw) !== manifest.planHash) {
+        throw fail('ETAMPER', 'plan.json hash mismatch');
+      }
+      if (manifest.stage !== 'EXECUTED' && manifest.stage !== 'REVIEW_BLOCKED') {
+        throw fail(
+          'ESTAGE',
+          `formation_review requires stage EXECUTED or REVIEW_BLOCKED, got "${manifest.stage}"`
+        );
+      }
+
+      const { data: state } = await readJsonSafe(paths.stateFile);
+      const digest = await computeArtifactsDigest(paths.runDir, state, plan);
+      entries = digest.entries;
+      snapshotMap = digest.snapshotMap;
+      artifactsHash = digest.artifactsHash;
+      if (manifest.artifactsHash && manifest.artifactsHash !== artifactsHash) {
+        throw fail('ETAMPER', 'artifacts hash changed after execution');
+      }
+
+      // Validate optional review images are regular files inside workspaceRoot
+      validatedImages = [];
+      for (const img of images || []) {
+        const rel = normalizeRelPath(img, 'images[]');
+        const abs = await fs.realpath(path.join(rootReal, ...rel.split('/')));
+        if (!inside(rootReal, abs)) throw fail('EESCAPE', `image escapes workspace: ${img}`);
+        const st = await fs.stat(abs);
+        if (!st.isFile()) throw fail('EINVALIDPATH', `image is not a file: ${img}`);
+        validatedImages.push(abs);
+      }
+
+      prevStage = manifest.stage;
+      if (runAsync) {
+        manifest.stage = 'REVIEWING';
+        manifest.lastError = null;
+        manifest.updatedAt = nowIso();
+        await atomicWriteJson(paths.manifestFile, manifest);
+        await atomicWriteJson(paths.activeFile, {
+          version: 1,
+          runId,
+          stage: manifest.stage,
+          planHash: manifest.planHash,
+          reviewGateHash: null,
+          updatedAt: manifest.updatedAt,
+        });
+      }
+    } catch (e) {
+      if (inflight.get(lockKey)?.operationId === operationId) inflight.delete(lockKey);
+      throw e;
     }
 
-    const { data: state } = await readJsonSafe(paths.stateFile);
-    const { entries, snapshotMap, artifactsHash } = await computeArtifactsDigest(paths.runDir, state, plan);
-    if (manifest.artifactsHash && manifest.artifactsHash !== artifactsHash) {
-      throw fail('ETAMPER', 'artifacts hash changed after execution');
-    }
+    const isStillOwner = async () => {
+      if (inflight.get(lockKey)?.operationId !== operationId) return false;
+      try {
+        const { data: latest } = await readJsonSafe(paths.manifestFile);
+        return latest?.stage !== 'CLOSED';
+      } catch {
+        return false;
+      }
+    };
 
-    // Validate optional review images are regular files inside workspaceRoot
-    const validatedImages = [];
-    for (const img of images || []) {
-      const rel = normalizeRelPath(img, 'images[]');
-      const abs = await fs.realpath(path.join(rootReal, ...rel.split('/')));
-      if (!inside(rootReal, abs)) throw fail('EESCAPE', `image escapes workspace: ${img}`);
-      const st = await fs.stat(abs);
-      if (!st.isFile()) throw fail('EINVALIDPATH', `image is not a file: ${img}`);
-      validatedImages.push(abs);
+    const reviewBody = async () => {
+      try {
+        return await runReviewCore({
+          rootReal,
+          paths,
+          runId,
+          plan,
+          manifest,
+          entries,
+          snapshotMap,
+          artifactsHash,
+          validatedImages,
+          focus,
+          reasoningEffort,
+          reviewCtrl,
+          isStillOwner,
+        });
+      } catch (e) {
+        if (await isStillOwner()) {
+          manifest.stage = prevStage;
+          manifest.lastError = e?.message || String(e);
+          manifest.updatedAt = nowIso();
+          await atomicWriteJson(paths.manifestFile, manifest).catch(() => undefined);
+          await atomicWriteJson(paths.activeFile, {
+            version: 1,
+            runId,
+            stage: manifest.stage,
+            planHash: manifest.planHash,
+            reviewGateHash: null,
+            updatedAt: manifest.updatedAt,
+          }).catch(() => undefined);
+        }
+        throw e;
+      } finally {
+        if (inflight.get(lockKey)?.operationId === operationId) {
+          inflight.delete(lockKey);
+        }
+      }
+    };
+
+    if (runAsync) {
+      void reviewBody().catch(() => undefined);
+      return { ok: true, async: true, runId, operationId, stage: 'REVIEWING', message: 'Stage 3 review started in background' };
     }
+    return await reviewBody();
+  }
+
+  async function runReviewCore({
+    rootReal,
+    paths,
+    runId,
+    plan,
+    manifest,
+    entries,
+    snapshotMap,
+    artifactsHash,
+    validatedImages,
+    focus,
+    reasoningEffort,
+    reviewCtrl,
+    isStillOwner,
+  }) {
 
     // Build bounded read-only review packet (UTF-8 byte accurate; high-priority blocks first)
     const chunks = [];
@@ -785,7 +929,6 @@ export function createFormationService({
 
     let res;
     let sandboxMode = 'read-only';
-    const reviewCtrl = new AbortController();
     const reviewTimer = setTimeout(() => {
       reviewCtrl.abort(fail('ETIMEOUT', `formation_review exceeded ${reviewTimeoutMs}ms`));
     }, reviewTimeoutMs);
@@ -868,21 +1011,24 @@ export function createFormationService({
 
     const gateSerialized = JSON.stringify(gateRecord, null, 2) + '\n';
     const reviewGateHash = sha256(gateSerialized);
-    await atomicWriteJson(paths.reviewGateFile, gateRecord);
 
-    manifest.stage = gateRecord.status;
-    manifest.artifactsHash = artifactsHash;
-    manifest.reviewGateHash = gateRecord.verdict === 'PASS' ? reviewGateHash : null;
-    manifest.updatedAt = nowIso();
-    await atomicWriteJson(paths.manifestFile, manifest);
-    await atomicWriteJson(paths.activeFile, {
-      version: 1,
-      runId,
-      stage: manifest.stage,
-      planHash: manifest.planHash,
-      reviewGateHash: manifest.reviewGateHash,
-      updatedAt: manifest.updatedAt,
-    });
+    if (await isStillOwner()) {
+      await atomicWriteJson(paths.reviewGateFile, gateRecord);
+      manifest.stage = gateRecord.status;
+      manifest.artifactsHash = artifactsHash;
+      manifest.reviewGateHash = gateRecord.verdict === 'PASS' ? reviewGateHash : null;
+      manifest.lastError = null;
+      manifest.updatedAt = nowIso();
+      await atomicWriteJson(paths.manifestFile, manifest);
+      await atomicWriteJson(paths.activeFile, {
+        version: 1,
+        runId,
+        stage: manifest.stage,
+        planHash: manifest.planHash,
+        reviewGateHash: manifest.reviewGateHash,
+        updatedAt: manifest.updatedAt,
+      });
+    }
 
     return {
       ok: gateRecord.verdict === 'PASS',
@@ -1087,16 +1233,22 @@ export function createFormationService({
   async function cancelRun({ workspaceRoot, runId }) {
     const rootReal = await resolveWorkspaceRoot(workspaceRoot);
     const lockKey = `${rootReal}::${runId}`;
-    const ctrl = inflight.get(lockKey);
-    if (ctrl) {
-      ctrl.abort();
-      return { ok: true, runId, cancelled: true };
+    const entry = inflight.get(lockKey);
+    if (entry?.controller) {
+      entry.controller.abort();
+      return { ok: true, runId, cancelled: true, kind: entry.kind };
     }
     return { ok: true, runId, cancelled: false, message: 'run is not currently executing' };
   }
 
   async function closeRun({ workspaceRoot, runId, reason = 'completed' }) {
     const rootReal = await resolveWorkspaceRoot(workspaceRoot);
+    const lockKey = `${rootReal}::${runId}`;
+    const entry = inflight.get(lockKey);
+    if (entry?.controller) {
+      inflight.delete(lockKey);
+      entry.controller.abort();
+    }
     const paths = getRunPaths(rootReal, runId);
     const { data: manifest } = await readJsonSafe(paths.manifestFile, 'ERUNNOTFOUND');
     manifest.stage = 'CLOSED';
@@ -1710,6 +1862,7 @@ const TOOL_DEFINITIONS = [
       properties: {
         workspaceRoot: { type: 'string' },
         runId: { type: 'string' },
+        async: { type: 'boolean', default: false, description: 'If true, start execution in background and return immediately (recommended for UI panels to avoid 3-minute MCP tool timeouts).' },
       },
     },
   },
@@ -1723,6 +1876,7 @@ const TOOL_DEFINITIONS = [
       properties: {
         workspaceRoot: { type: 'string' },
         runId: { type: 'string' },
+        async: { type: 'boolean', default: false, description: 'If true, start resume/repair in background and return immediately.' },
         repairTasks: {
           type: 'array',
           description: 'Optional (REVIEW_BLOCKED only, max once per run): targeted nodes to re-run with review feedback.',
@@ -1755,6 +1909,7 @@ const TOOL_DEFINITIONS = [
           description: 'Optional relative image paths inside workspaceRoot for visual review.',
         },
         reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], default: 'high' },
+        async: { type: 'boolean', default: false, description: 'If true, start review in background and return immediately.' },
       },
     },
   },

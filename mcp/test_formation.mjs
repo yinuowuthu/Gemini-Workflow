@@ -526,8 +526,17 @@ test('DEFAULT_LIMITS output budget covers maxCalls without deadlock and review f
           {
             id: 'impl2',
             role: 'write',
-            instruction: 'generate extra file',
-            outputs: [{ path: 'c.txt', format: 'text' }],
+            instruction: 'generate extra files',
+            outputs: [
+              { path: 'c.txt', format: 'text' },
+              { path: 'd.txt', format: 'text' },
+            ],
+          },
+          {
+            id: 'impl3',
+            role: 'write',
+            instruction: 'generate overflow file',
+            outputs: [{ path: 'e.txt', format: 'text' }],
           },
         ],
       },
@@ -538,8 +547,11 @@ test('DEFAULT_LIMITS output budget covers maxCalls without deadlock and review f
       fetchImpl: async (_url, init) => {
         const body = JSON.parse(init.body);
         const isTask2 = body.messages[1].content.includes('TASK: impl2');
-        const payload = isTask2
-          ? { summary: 'c', files: [{ path: 'c.txt', content: 'C'.repeat(5000) }] }
+        const isTask3 = body.messages[1].content.includes('TASK: impl3');
+        const payload = isTask3
+          ? { summary: 'e', files: [{ path: 'e.txt', content: 'E'.repeat(15000) }] }
+          : isTask2
+          ? { summary: 'cd', files: [{ path: 'c.txt', content: bigContent }, { path: 'd.txt', content: bigContent }] }
           : { summary: 'ab', files: [{ path: 'a.txt', content: bigContent }, { path: 'b.txt', content: bigContent }] };
         return {
           ok: true,
@@ -982,8 +994,11 @@ test('gpt-6.2-sol audit fixes: apply source binding, truncated PASS override, AP
       fetchImpl: async (_url, init) => {
         const body = JSON.parse(init.body);
         const isT2 = body.messages[1].content.includes('TASK: t2');
-        const payload = isT2
-          ? { summary: 'f3', files: [{ path: 'f3.txt', content: 'Y'.repeat(5000) }] }
+        const isT3 = body.messages[1].content.includes('TASK: t3');
+        const payload = isT3
+          ? { summary: 'f5', files: [{ path: 'f5.txt', content: 'Y'.repeat(15000) }] }
+          : isT2
+          ? { summary: 'f34', files: [{ path: 'f3.txt', content: bigText }, { path: 'f4.txt', content: bigText }] }
           : { summary: 'f12', files: [{ path: 'f1.txt', content: bigText }, { path: 'f2.txt', content: bigText }] };
         return {
           ok: true,
@@ -1012,7 +1027,16 @@ test('gpt-6.2-sol audit fixes: apply source binding, truncated PASS override, AP
             id: 't2',
             role: 'code',
             instruction: 'gen2',
-            outputs: [{ path: 'f3.txt', format: 'text' }],
+            outputs: [
+              { path: 'f3.txt', format: 'text' },
+              { path: 'f4.txt', format: 'text' },
+            ],
+          },
+          {
+            id: 't3',
+            role: 'code',
+            instruction: 'gen3',
+            outputs: [{ path: 'f5.txt', format: 'text' }],
           },
         ],
       },
