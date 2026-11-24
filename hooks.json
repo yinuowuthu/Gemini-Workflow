@@ -1,0 +1,17 @@
+{
+  "formation-permission-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node hooks/formation_guard.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

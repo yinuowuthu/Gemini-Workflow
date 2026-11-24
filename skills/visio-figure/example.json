@@ -1,0 +1,9 @@
+{
+  "name": "example",
+  "title": "任务系统总体组成",
+  "rows": [
+    { "name": "应用层", "accent": false, "items": ["任务规划", "态势显示", "效果评估"] },
+    { "name": "服务层", "accent": true,  "items": ["数据融合", "模型解算", "指令分发"] },
+    { "name": "数据层", "accent": false, "items": ["观测数据", "模型参数", "日志记录"] }
+  ]
+}

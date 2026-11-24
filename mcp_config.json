@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "formation": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/mcp/server.mjs"
+      ],
+      "env": {
+        "PARATERA_BASE_URL": "https://llmapi.paratera.com/v1",
+        "CODEX_REVIEW_EFFORT": "medium"
+      }
+    }
+  }
+}

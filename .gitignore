@@ -1,0 +1,17 @@
+# Python caches
+__pycache__/
+*.py[cod]
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local secrets / runtime data (should live in PLUGIN_DATA, never in repo)
+.env
+*.env
+settings.json
+.credentials.yaml
+.formation/
+node_modules/

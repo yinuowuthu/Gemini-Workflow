@@ -1,0 +1,13 @@
+{
+  "name": "gemini-workflow",
+  "displayName": "Gemini Workflow",
+  "version": "1.1.0",
+  "repository": "https://github.com/yinuowuthu/Gemini-Workflow",
+  "homepage": "https://github.com/yinuowuthu/Gemini-Workflow",
+  "description": "硬权限多模型科研协作编队（规划 -> 执行 -> 独立 Review -> 写报告），内置可视化渠道/API Key/分角色模型配置面板，打包中文学术写作标准、Word 规范化、Visio 出图与低上下文效率工具。",
+  "suggestedPrompts": [
+    "启动四阶段硬权限编队：先锁定规划，再派 DeepSeek 执行、GPT Sol 只读审查，最后由 Gemini 写报告",
+    "把当前工作区的 Word 文档生成段落索引，按 speak-human 改写并跑 cn-academic-docx 质检",
+    "用 visio-figure 技能根据我的模块清单生成架构图并执行像素自检"
+  ]
+}
