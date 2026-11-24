@@ -814,7 +814,7 @@ export function createFormationService({
       model: targetModel,
       system: 'Reply with OK only.',
       prompt: 'Ping',
-      maxTokens: 16,
+      maxTokens: 256,
       apiKey: key,
       baseUrl: ch.baseUrl,
       fetchImpl,
