@@ -22,7 +22,7 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
 [Stage 1B: 锁定规划]
   用户确认后，主会话调用 formation_plan_lock
     -> 严格校验 JSON DAG 计划 + 输入/输出白名单 + 报告路径白名单
-    -> 按预算拆粒度：节点 <= 12，单次输入 <= 160 KB，总输入 <= 640 KB，单产物 <= 64 KB；服务端硬限单节点输出文件数（code <= 2，write/research <= 3），超限锁计划当下直接拒绝强制拆分
+    -> 按预算拆粒度：节点 <= 12，单次输入 <= 160 KB，总输入 <= 640 KB，单产物 <= 64 KB；支持局部 search/replace 补丁（edits）修改已有大文件，且 code 节点声明 > 2 文件时 Stage 2 自动按文件分步执行，无需人工硬拆
        （锁计划时自动预检工作区输入文件大小；大文档先用 docx_index.py 转薄索引或切片，严禁整份塞进 inputs）
     -> 写入 .formation/runs/<runId>/plan.json 与 .formation/active_run.json (stage=PLANNED)
     -> PreToolUse 钩子立即激活：锁定业务源码与最终报告路径，禁止越权写入

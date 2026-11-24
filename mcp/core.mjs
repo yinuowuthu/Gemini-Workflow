@@ -20,8 +20,7 @@ const FORMATS = ['text', 'json', 'python', 'svg'];
 
 const MAX_CALLS = 16;
 const MAX_OUTPUT_TOKENS_PER_CALL = 65536;
-const MAX_OUTPUTS_PER_CODE_TASK = 2;
-const MAX_OUTPUTS_PER_OTHER_TASK = 3;
+const AUTO_SPLIT_CODE_THRESHOLD = 2;
 
 export const DEFAULT_LIMITS = Object.freeze({
   maxNodes: 12,
@@ -318,12 +317,7 @@ function normalizePlan(plan, limits) {
     }
 
     if (!Array.isArray(raw.outputs) || raw.outputs.length === 0) throw invalidPlan(`${where}.outputs must be a non-empty array`);
-    const maxOutputsForRole = raw.role === 'code' ? MAX_OUTPUTS_PER_CODE_TASK : MAX_OUTPUTS_PER_OTHER_TASK;
-    if (raw.outputs.length > maxOutputsForRole) {
-      throw invalidPlan(
-        `${where} (id="${raw.id}", role="${raw.role}") declares ${raw.outputs.length} outputs, exceeding the max of ${maxOutputsForRole} per ${raw.role} task to prevent LLM output truncation; split it into smaller dependent tasks (max ${limits.maxNodes} nodes total)`
-      );
-    }
+    if (raw.outputs.length > 16) throw invalidPlan(`${where}.outputs has too many entries`);
     const outSeen = new Set();
     const outputs = raw.outputs.map((o, j) => {
       const ow = `${where}.outputs[${j}]`;
@@ -425,7 +419,12 @@ export function buildTaskPrompt(planName, task, parts, repairFeedback = '') {
     'OUTPUTS_JSON: ' +
       JSON.stringify(task.outputs.map((o) => ({ path: o.path, format: o.format, mustContain: o.mustContain }))),
   );
-  lines.push('Reply with exactly one JSON object: {"summary":string,"files":[{"path":string,"content":string}]}.');
+  lines.push(
+    'Reply with exactly one JSON object: {"summary":string,"files":[{"path":string,"content":string} | {"path":string,"edits":[{"old_text":string,"new_text":string}]}]}.'
+  );
+  lines.push(
+    'For modifying an existing workspace input file, you MAY use "edits" (exact unique old_text -> new_text replacements) to stay compact; for new files or full rewrites, use "content".'
+  );
   lines.push('files must contain exactly these paths, once each: ' + task.outputs.map((o) => o.path).join(', '));
   return lines.join('\n');
 }
@@ -623,7 +622,35 @@ function parseJsonObjectLoose(text) {
   throw new Error('not valid JSON');
 }
 
-async function validateResponse(text, task, limits) {
+function applySearchReplaceEdits(filePath, baseText, edits) {
+  if (typeof baseText !== 'string') {
+    throw accept(`reply file "${filePath}" uses "edits" but no existing workspace baseline file was provided in inputs; use "content" for new files`);
+  }
+  if (!Array.isArray(edits) || edits.length === 0) {
+    throw accept(`reply file "${filePath}" edits must be a non-empty array`);
+  }
+  let cur = baseText;
+  for (let i = 0; i < edits.length; i++) {
+    const ed = edits[i];
+    if (!isPlainObject(ed) || typeof ed.old_text !== 'string' || typeof ed.new_text !== 'string') {
+      throw accept(`reply file "${filePath}" edits[${i}] must have string old_text and new_text`);
+    }
+    if (ed.old_text.length === 0) {
+      throw accept(`reply file "${filePath}" edits[${i}].old_text must be non-empty`);
+    }
+    const first = cur.indexOf(ed.old_text);
+    if (first === -1) {
+      throw accept(`reply file "${filePath}" edits[${i}].old_text not found in baseline file`);
+    }
+    if (cur.indexOf(ed.old_text, first + 1) !== -1) {
+      throw accept(`reply file "${filePath}" edits[${i}].old_text matched multiple places; include more surrounding context`);
+    }
+    cur = cur.slice(0, first) + ed.new_text + cur.slice(first + ed.old_text.length);
+  }
+  return cur;
+}
+
+async function validateResponse(text, task, limits, baseTexts = null) {
   if (typeof text !== 'string' || text.trim() === '') throw accept('model returned no text');
   let obj;
   try {
@@ -643,36 +670,48 @@ async function validateResponse(text, task, limits) {
   let total = 0;
   for (const f of obj.files) {
     if (!isPlainObject(f)) throw accept('each reply file must be an object');
-    for (const k of Object.keys(f)) if (k !== 'path' && k !== 'content') throw accept(`reply file has unsupported field "${k}"`);
+    for (const k of Object.keys(f)) if (k !== 'path' && k !== 'content' && k !== 'edits') throw accept(`reply file has unsupported field "${k}"`);
     if (typeof f.path !== 'string') throw accept('reply file.path must be a string');
     const key = f.path.toLowerCase();
     const o = declared.get(key);
     if (!o) throw accept(`reply file path "${f.path}" is not a declared output of task "${task.id}"`);
     if (files.has(key)) throw accept(`reply file path "${f.path}" appears more than once`);
-    if (typeof f.content !== 'string') throw accept(`reply file "${o.path}" content must be a string`);
-    if (f.content.length === 0) throw accept(`reply file "${o.path}" is empty`);
-    const bytes = Buffer.byteLength(f.content, 'utf8');
+    const hasContent = f.content !== undefined;
+    const hasEdits = f.edits !== undefined;
+    if (hasContent === hasEdits) {
+      throw accept(`reply file "${o.path}" must specify exactly one of "content" or "edits"`);
+    }
+    let finalContent;
+    if (hasEdits) {
+      const baseText = baseTexts ? baseTexts.get(key) : undefined;
+      finalContent = applySearchReplaceEdits(o.path, baseText, f.edits);
+    } else {
+      if (typeof f.content !== 'string') throw accept(`reply file "${o.path}" content must be a string`);
+      finalContent = f.content;
+    }
+    if (finalContent.length === 0) throw accept(`reply file "${o.path}" is empty`);
+    const bytes = Buffer.byteLength(finalContent, 'utf8');
     if (bytes > limits.maxArtifactBytes) throw accept(`reply file "${o.path}" is ${bytes} bytes, maxArtifactBytes is ${limits.maxArtifactBytes}`);
     total += bytes;
     if (total > limits.maxTaskArtifactBytes) throw accept(`task artifacts total ${total} bytes, maxTaskArtifactBytes is ${limits.maxTaskArtifactBytes}`);
     if (o.format === 'json') {
       try {
-        JSON.parse(f.content);
+        JSON.parse(finalContent);
       } catch {
         throw accept(`output "${o.path}" declares format json but content is not valid JSON`);
       }
     } else if (o.format === 'svg') {
-      checkSvg(f.content);
+      checkSvg(finalContent);
     } else if (o.format === 'python') {
-      await checkPythonSyntax(o.path, f.content);
+      await checkPythonSyntax(o.path, finalContent);
     }
     if (task.role === 'write') {
-      checkWriteChineseRedlines(o.path, f.content);
+      checkWriteChineseRedlines(o.path, finalContent);
     }
     for (const needle of o.mustContain) {
-      if (!f.content.includes(needle)) throw accept(`output "${o.path}" is missing required text ${JSON.stringify(needle)}`);
+      if (!finalContent.includes(needle)) throw accept(`output "${o.path}" is missing required text ${JSON.stringify(needle)}`);
     }
-    files.set(key, { content: f.content, bytes, path: o.path });
+    files.set(key, { content: finalContent, bytes, path: o.path });
   }
   if (files.size !== task.outputs.length) throw accept('reply is missing declared outputs');
   return { summary: truncate(obj.summary.trim(), 400), files };
@@ -1130,77 +1169,116 @@ export async function runPlan(plan, options) {
       try {
         const { parts, inputDigest } = await buildInputs(task);
         node.inputDigest = inputDigest;
-        let prompt = buildPrompt(task, parts);
-        for (;;) {
-          if (stopped || signal?.aborted) {
-            throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled before call');
+        const baseTexts = new Map();
+        for (const p of parts) {
+          if (p.label.startsWith('workspace:')) {
+            baseTexts.set(p.label.slice('workspace:'.length).toLowerCase(), p.text);
           }
-          const system = systems && systems[task.role] ? systems[task.role] : ROLE_SYSTEM[task.role];
-          const bytes = Buffer.byteLength(system, 'utf8') + Buffer.byteLength(prompt, 'utf8');
-          reserveCall(bytes); // throws before any counter changes
-          node.attempts += 1;
-          const attempt = node.attempts;
-          await saveState(); // calls/bytes/reservation/attempt persisted before generate
-          if (stopped || signal?.aborted) {
-            throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled before model invocation');
-          }
-          emit({ type: 'call-start', taskId: task.id, attempt, bytes });
-          const raw = await callModel(task, system, prompt, attempt);
-          const text = raw && typeof raw.text === 'string' ? raw.text : '';
-          const taskDir = await ensureDirChain(path.join(tasksRoot, task.id), tasksRoot, 'ERUNDIR');
-          await fs.writeFile(path.join(taskDir, `raw-${attempt}.txt`), text);
-          if (!Array.isArray(node.calls)) node.calls = [];
-          const finishReason = raw && typeof raw.finishReason === 'string' ? raw.finishReason : null;
-          node.calls.push({
-            attempt,
-            role: task.role,
-            provider: normalizedRoles[task.role].provider,
-            model: normalizedRoles[task.role].model,
-            at: nowIso(),
-            inputBytes: bytes,
-            maxTokens: limits.maxOutputTokensPerCall,
-            finishReason,
-            usage: persistableUsage(raw && raw.usage),
-          });
-          if (finishReason === 'length') {
-            throw err(
-              'ETRUNCATED',
-              `model output truncated at maxOutputTokensPerCall (${limits.maxOutputTokensPerCall}); split this task into smaller nodes instead of retrying`
-            );
-          }
-          let parsed = null;
-          let rejection = null;
-          try {
-            parsed = await validateResponse(text, task, limits);
-          } catch (e) {
-            rejection = e;
-          }
-          if (rejection) {
-            node.error = { code: 'EACCEPT', message: rejection.message };
-            if (node.repairs < limits.maxRepairs) {
-              node.repairs += 1;
-              prompt =
-                prompt +
-                '\n\nREPAIR NOTE (the previous reply was rejected; fix it):\n' +
-                rejection.message +
-                '\nReturn the corrected JSON object only.';
-              await saveState();
-              emit({ type: 'task-repair', taskId: task.id, reason: rejection.message });
-              continue;
+        }
+
+        const runSubStep = async (subTask, subParts, stepTag) => {
+          let prompt = buildPrompt(subTask, subParts);
+          for (;;) {
+            if (stopped || signal?.aborted) {
+              throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled before call');
             }
-            throw rejection;
+            const system = systems && systems[subTask.role] ? systems[subTask.role] : ROLE_SYSTEM[subTask.role];
+            const bytes = Buffer.byteLength(system, 'utf8') + Buffer.byteLength(prompt, 'utf8');
+            reserveCall(bytes); // throws before any counter changes
+            node.attempts += 1;
+            const attempt = node.attempts;
+            await saveState(); // calls/bytes/reservation/attempt persisted before generate
+            if (stopped || signal?.aborted) {
+              throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled before model invocation');
+            }
+            emit({ type: 'call-start', taskId: task.id, attempt, bytes, step: stepTag });
+            const raw = await callModel(subTask, system, prompt, attempt);
+            const text = raw && typeof raw.text === 'string' ? raw.text : '';
+            const taskDir = await ensureDirChain(path.join(tasksRoot, task.id), tasksRoot, 'ERUNDIR');
+            await fs.writeFile(path.join(taskDir, `raw-${attempt}.txt`), text);
+            if (!Array.isArray(node.calls)) node.calls = [];
+            const finishReason = raw && typeof raw.finishReason === 'string' ? raw.finishReason : null;
+            node.calls.push({
+              attempt,
+              role: subTask.role,
+              provider: normalizedRoles[subTask.role].provider,
+              model: normalizedRoles[subTask.role].model,
+              at: nowIso(),
+              inputBytes: bytes,
+              maxTokens: limits.maxOutputTokensPerCall,
+              finishReason,
+              usage: persistableUsage(raw && raw.usage),
+            });
+            if (finishReason === 'length') {
+              throw err(
+                'ETRUNCATED',
+                `model output truncated at maxOutputTokensPerCall (${limits.maxOutputTokensPerCall}); split this task into smaller nodes instead of retrying`
+              );
+            }
+            let parsed = null;
+            let rejection = null;
+            try {
+              parsed = await validateResponse(text, subTask, limits, baseTexts);
+            } catch (e) {
+              rejection = e;
+            }
+            if (rejection) {
+              node.error = { code: 'EACCEPT', message: rejection.message };
+              if (node.repairs < limits.maxRepairs) {
+                node.repairs += 1;
+                prompt =
+                  prompt +
+                  '\n\nREPAIR NOTE (the previous reply was rejected; fix it):\n' +
+                  rejection.message +
+                  '\nReturn the corrected JSON object only.';
+                await saveState();
+                emit({ type: 'task-repair', taskId: task.id, reason: rejection.message });
+                continue;
+              }
+              throw rejection;
+            }
+            return parsed;
           }
+        };
+
+        // Auto per-file fan-out inside Stage 2 when a code task declares > 2 files,
+        // so planners & users never have to manually split multi-file code tasks.
+        if (task.role === 'code' && task.outputs.length > AUTO_SPLIT_CODE_THRESHOLD) {
+          const allFiles = new Map();
+          const summaries = [];
+          const rollingParts = [...parts];
+          for (let fi = 0; fi < task.outputs.length; fi++) {
+            const outSpec = task.outputs[fi];
+            const subTask = {
+              ...task,
+              instruction:
+                `${task.instruction}\n\n[AUTO PER-FILE STEP ${fi + 1}/${task.outputs.length}] ` +
+                `Generate ONLY the file "${outSpec.path}" in this step. ` +
+                `Any previously generated files from this task are included in INPUTS as generated:<path> for exact interface consistency.`,
+              outputs: [outSpec],
+            };
+            const parsed = await runSubStep(subTask, rollingParts, `${fi + 1}/${task.outputs.length}`);
+            const fEntry = parsed.files.get(outSpec.path.toLowerCase());
+            allFiles.set(outSpec.path.toLowerCase(), fEntry);
+            if (parsed.summary) summaries.push(`${path.basename(outSpec.path)}: ${parsed.summary}`);
+            rollingParts.push({ label: `generated:${outSpec.path}`, text: fEntry.content });
+          }
+          const outputs = await writeArtifacts(task, allFiles);
+          node.outputs = outputs;
+          node.summary = truncate(summaries.join(' | '), 400);
+        } else {
+          const parsed = await runSubStep(task, parts, '1/1');
           const outputs = await writeArtifacts(task, parsed.files);
           node.outputs = outputs;
           node.summary = parsed.summary;
-          node.status = 'completed';
-          node.endedAt = nowIso();
-          delete node.error;
-          await saveState(); // artifacts are on disk and hashed before downstream is scheduled
-          persistedCompleted.add(task.id);
-          emit({ type: 'task-done', taskId: task.id, outputs: outputs.map((o) => o.path) });
-          return;
         }
+        node.status = 'completed';
+        node.endedAt = nowIso();
+        delete node.error;
+        await saveState(); // artifacts are on disk and hashed before downstream is scheduled
+        persistedCompleted.add(task.id);
+        emit({ type: 'task-done', taskId: task.id, outputs: node.outputs.map((o) => o.path) });
+        return;
       } catch (e) {
         const code = typeof e.code === 'string' && e.code ? e.code : 'EUNKNOWN';
         node.status = code === 'ECANCEL' ? 'cancelled' : 'failed';

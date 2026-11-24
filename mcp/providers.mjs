@@ -117,6 +117,7 @@ export async function callOpenAICompatible({
   apiKey,
   baseUrl = 'https://llmapi.paratera.com/v1',
   fetchImpl = globalThis.fetch,
+  _downgraded = false,
 }) {
   if (!apiKey || apiKey === '${PARATERA_API_KEY}') {
     throw providerErr(
@@ -196,6 +197,27 @@ export async function callOpenAICompatible({
     }
     if (res.status === 429) {
       throw providerErr('ERATE_LIMIT', `${channelId} rate limited (${res.status}): ${snippet}`);
+    }
+    if (
+      !_downgraded &&
+      res.status === 400 &&
+      /max_tokens|max_completion_tokens/i.test(rawBody) &&
+      !/input is too long|prompt is too long/i.test(rawBody) &&
+      maxTokens > 8192
+    ) {
+      const nextCap = maxTokens > 32768 ? 32768 : maxTokens > 16384 ? 16384 : 8192;
+      return await callOpenAICompatible({
+        channelId,
+        model,
+        system,
+        prompt,
+        maxTokens: nextCap,
+        signal,
+        apiKey,
+        baseUrl,
+        fetchImpl,
+        _downgraded: true,
+      });
     }
     if (
       res.status === 400 &&

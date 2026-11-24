@@ -648,7 +648,7 @@ export function createFormationService({
       if (sha256(planRes.raw) !== manifest.planHash) {
         throw fail('ETAMPER', 'plan.json hash mismatch');
       }
-      if (manifest.stage !== 'EXECUTED' && manifest.stage !== 'REVIEW_BLOCKED') {
+      if (manifest.stage !== 'EXECUTED' && manifest.stage !== 'REVIEW_BLOCKED' && manifest.stage !== 'REVIEWING') {
         throw fail(
           'ESTAGE',
           `formation_review requires stage EXECUTED or REVIEW_BLOCKED, got "${manifest.stage}"`
@@ -890,20 +890,22 @@ export function createFormationService({
         evidence: precheckHits.slice(0, 10),
         truncated: truncatedItems,
       };
-      await atomicWriteJson(paths.reviewGateFile, gateRecord);
-      manifest.stage = gateRecord.status;
-      manifest.artifactsHash = artifactsHash;
-      manifest.reviewGateHash = null;
-      manifest.updatedAt = nowIso();
-      await atomicWriteJson(paths.manifestFile, manifest);
-      await atomicWriteJson(paths.activeFile, {
-        version: 1,
-        runId,
-        stage: manifest.stage,
-        planHash: manifest.planHash,
-        reviewGateHash: null,
-        updatedAt: manifest.updatedAt,
-      });
+      if (await isStillOwner()) {
+        await atomicWriteJson(paths.reviewGateFile, gateRecord);
+        manifest.stage = gateRecord.status;
+        manifest.artifactsHash = artifactsHash;
+        manifest.reviewGateHash = null;
+        manifest.updatedAt = nowIso();
+        await atomicWriteJson(paths.manifestFile, manifest);
+        await atomicWriteJson(paths.activeFile, {
+          version: 1,
+          runId,
+          stage: manifest.stage,
+          planHash: manifest.planHash,
+          reviewGateHash: null,
+          updatedAt: manifest.updatedAt,
+        });
+      }
       return {
         ok: false,
         runId,
@@ -1533,6 +1535,13 @@ export function createFormationService({
     });
 
     const lockKey = `${rootReal}::${selectedRunId}`;
+    const isInflight = inflight.has(lockKey);
+    const effectiveStage =
+      manifest.stage === 'REVIEWING' && !isInflight
+        ? 'EXECUTED'
+        : manifest.stage === 'RUNNING' && !isInflight
+          ? 'FAILED'
+          : manifest.stage;
     return {
       ok: true,
       workspaceRoot: rootReal,
@@ -1542,9 +1551,9 @@ export function createFormationService({
       run: {
         runId: selectedRunId,
         name: manifest.name,
-        stage: manifest.stage,
+        stage: effectiveStage,
         isActive: active?.runId === selectedRunId,
-        isInflight: inflight.has(lockKey),
+        isInflight,
         createdAt: manifest.createdAt,
         updatedAt: manifest.updatedAt,
         specPath: manifest.specPath || null,
