@@ -1508,7 +1508,7 @@ export function createFormationService({
     };
   }
 
-  async function draftPlanFromGoal({ workspaceRoot, goal, desiredOutputs = '' }) {
+  async function draftPlanFromGoal({ workspaceRoot, goal, desiredOutputs = '', channelId = '', model = '' }) {
     const rootReal = await resolveWorkspaceRoot(workspaceRoot);
     await recordRecentWorkspace(rootReal);
     const goalText = String(goal || '').trim();
@@ -1542,19 +1542,50 @@ export function createFormationService({
     }
 
     const activeSettings = await loadSettings(env);
-    // Pick strongest available external channel for drafting (prefer review/gpt-6.2-sol -> write -> code)
-    const candidateRoles = ['review', 'write', 'code'];
     let picked = null;
-    for (const rk of candidateRoles) {
-      const r = activeSettings.roles?.[rk];
-      const ch = r ? activeSettings.channels?.[r.channel] : null;
-      if (ch && (ch.type === 'openai-compatible' || ch.type === 'openai-codex-cli')) {
-        picked = { channelId: r.channel, channel: ch, model: r.model };
-        break;
+
+    // 1. Honor explicit channelId/model passed from UI dropdown
+    const reqChId = String(channelId || '').trim();
+    const reqModel = String(model || '').trim();
+    if (reqChId) {
+      const ch = activeSettings.channels?.[reqChId];
+      if (!ch || (ch.type !== 'openai-compatible' && ch.type !== 'openai-codex-cli')) {
+        throw fail('EPROVIDER', `渠道 "${reqChId}" 不支持后台独立起草（仅支持外部 API 或 Codex CLI 渠道）。`);
+      }
+      const fallbackModel =
+        Object.values(activeSettings.roles || {}).find((r) => r.channel === reqChId)?.model ||
+        (activeSettings.hostRoles?.plan?.channel === reqChId ? activeSettings.hostRoles.plan.model : '') ||
+        '';
+      const chosenModel = reqModel || fallbackModel;
+      if (!chosenModel) {
+        throw fail('EINVALIDARGS', `请为渠道 "${reqChId}" 指定起草模型。`);
+      }
+      picked = { channelId: reqChId, channel: ch, model: chosenModel };
+    }
+
+    // 2. Otherwise honor Stage 1 hostRoles.plan if it points to a callable external channel
+    if (!picked) {
+      const planCfg = activeSettings.hostRoles?.plan;
+      const planCh = planCfg ? activeSettings.channels?.[planCfg.channel] : null;
+      if (planCh && (planCh.type === 'openai-compatible' || planCh.type === 'openai-codex-cli') && planCfg.model) {
+        picked = { channelId: planCfg.channel, channel: planCh, model: planCfg.model };
+      }
+    }
+
+    // 3. Fallback: pick strongest available external channel (review -> write -> code)
+    if (!picked) {
+      const candidateRoles = ['review', 'write', 'code'];
+      for (const rk of candidateRoles) {
+        const r = activeSettings.roles?.[rk];
+        const ch = r ? activeSettings.channels?.[r.channel] : null;
+        if (ch && (ch.type === 'openai-compatible' || ch.type === 'openai-codex-cli')) {
+          picked = { channelId: r.channel, channel: ch, model: r.model };
+          break;
+        }
       }
     }
     if (!picked) {
-      throw fail('EPROVIDER', '未找到可用的 API 或 Codex 渠道，请先在「渠道与模型设置」配置 API Key。');
+      throw fail('EPROVIDER', '未找到可用的 API 或 Codex 渠道，请先在「渠道与模型」配置 API Key。');
     }
 
     const system = [
@@ -1861,6 +1892,8 @@ const TOOL_DEFINITIONS = [
         workspaceRoot: { type: 'string' },
         goal: { type: 'string' },
         desiredOutputs: { type: 'string' },
+        channelId: { type: 'string' },
+        model: { type: 'string' },
       },
     },
     _meta: { ui: { visibility: ['app'] } },

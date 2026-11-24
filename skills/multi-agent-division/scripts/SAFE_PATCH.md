@@ -24,8 +24,8 @@
 先试运行，看清楚再落盘：
 
 ```
-python safe_patch.py plan.json --root D:\PhD\商飞\report
-python safe_patch.py plan.json --root D:\PhD\商飞\report --apply
+python safe_patch.py plan.json --root <workspace>/report
+python safe_patch.py plan.json --root <workspace>/report --apply
 ```
 
 不加 `--apply` 时只校验、只算哈希，不创建任何文件或目录。加了才写。退出码 0 表示成功，1 表示计划内容被拒，2 表示命令行或计划结构有问题，3 表示写阶段失败。
@@ -66,7 +66,7 @@ stdout 只输出一行短 JSON，含状态、涉及路径、写前写后哈希�
 ## 测试
 
 ```
-cd D:\PhD\商飞\_efficiency
+cd <plugin_root>/skills/multi-agent-division/scripts
 python -m unittest -v test_safe_patch.py
 ```
 

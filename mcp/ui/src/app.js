@@ -8,7 +8,7 @@ const CUSTOM_SENTINEL = '__custom__';
 
 const CHANNEL_PRESETS = [
   { id: 'deepseek', label: 'DeepSeek 官方', baseUrl: 'https://api.deepseek.com/v1' },
-  { id: 'openrouter', label: 'OpenRouter (Claude/Gemini/GPT)', baseUrl: 'https://openrouter.ai/api/v1' },
+  { id: 'openrouter', label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1' },
   { id: 'gemini-api', label: 'Google Gemini (OpenAI 兼容)', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' },
   { id: 'siliconflow', label: '硅基流动 SiliconFlow', baseUrl: 'https://api.siliconflow.cn/v1' },
 ];
@@ -54,6 +54,8 @@ const PIPELINE_STAGES = [
     badge: 'Stage 1',
     kind: 'host',
     title: '规划与拆解',
+    desc: '由当前对话模型直接承担，无需在此配置',
+    hostTip: '建议在对话框左下角切换至 Claude Opus 5.5 (Medium) 提出需求、对齐方案并锁定计划。',
     roles: [
       { key: 'plan', name: '规划主控', duty: '拆解任务步骤，明确输入输出边界与验收口径', defaultChannel: 'antigravity-native', defaultModel: 'Claude Opus 5.5 (Medium)' },
     ],
@@ -61,7 +63,8 @@ const PIPELINE_STAGES = [
   {
     badge: 'Stage 2',
     kind: 'mcp',
-    title: '执行节点',
+    title: '隔离执行',
+    desc: '外部执行模型在隔离区并发落盘，不直接修改业务源文件',
     roles: [
       { key: 'code', name: '代码与数据', duty: '编写代码、数据处理脚本与计算实现', defaultChannel: 'paratera', defaultModel: 'DeepSeek-V4.1-Flash-1017' },
       { key: 'write', name: '写作节点', duty: '起草章节初稿、技术说明与段落改写', defaultChannel: 'paratera', defaultModel: 'DeepSeek-V4.1-Flash-1017' },
@@ -72,6 +75,7 @@ const PIPELINE_STAGES = [
     badge: 'Stage 3',
     kind: 'mcp',
     title: '独立审查',
+    desc: '只读沙箱独立核验并签署放行闸门',
     roles: [
       { key: 'review', name: '独立审查', duty: '核对产物正确性、数据口径与边界问题，决定是否放行', defaultChannel: 'openai-codex-cli', defaultModel: 'gpt-6.2-sol' },
       { key: 'figure', name: '图表与视觉', duty: '生成图表结构或核查成品图的排版与标注', defaultChannel: 'openai-codex-cli', defaultModel: 'gpt-6.2-sol' },
@@ -81,13 +85,52 @@ const PIPELINE_STAGES = [
     badge: 'Stage 4',
     kind: 'host',
     title: '报告交付',
+    desc: '由当前对话模型直接承担，无需在此配置',
+    hostTip: '独立审查通过后，建议切回 Gemini 4 Neon (Medium) 汇总已审产物并完成中文成稿。',
     roles: [
       { key: 'report', name: '报告撰写', duty: '汇总已审产物，按中文学术规范整理最终成稿', defaultChannel: 'antigravity-native', defaultModel: 'Gemini 4 Neon (Medium)' },
     ],
   },
 ];
 
-const app = new App({ name: 'Formation Console', version: '1.3.0' }, {});
+const ICONS = {
+  layers: '<svg class="ico" viewBox="0 0 24 24"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>',
+  activity: '<svg class="ico" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>',
+  sliders: '<svg class="ico" viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>',
+  refresh: '<svg class="ico" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>',
+  folder: '<svg class="ico" viewBox="0 0 24 24"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>',
+  play: '<svg class="ico" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></svg>',
+  stop: '<svg class="ico" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>',
+  rotate: '<svg class="ico" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
+  shield: '<svg class="ico" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>',
+  export: '<svg class="ico" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>',
+  unlock: '<svg class="ico" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>',
+  lock: '<svg class="ico" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
+  sparkles: '<svg class="ico" viewBox="0 0 24 24"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3L12 3Z"/></svg>',
+  message: '<svg class="ico" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+  file: '<svg class="ico" viewBox="0 0 24 24"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>',
+  copy: '<svg class="ico" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+  check: '<svg class="ico" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>',
+  x: '<svg class="ico" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+  eye: '<svg class="ico" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
+  eyeOff: '<svg class="ico" viewBox="0 0 24 24"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>',
+  plus: '<svg class="ico" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>',
+  trash: '<svg class="ico" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
+  wrench: '<svg class="ico" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>',
+  alert: '<svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
+  info: '<svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>',
+  checkCircle: '<svg class="ico" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>',
+  save: '<svg class="ico" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>',
+  plug: '<svg class="ico" viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>',
+};
+
+function icon(name, extraClass = '') {
+  const svg = ICONS[name] || '';
+  if (!extraClass) return svg;
+  return svg.replace('class="ico"', `class="ico ${extraClass}"`);
+}
+
+const app = new App({ name: 'Formation Console', version: '1.4.0' }, {});
 
 let state = {
   activeTab: 'dashboard', // 'dashboard' | 'settings'
@@ -105,9 +148,16 @@ let state = {
   customInputMode: {},    // roleKey -> boolean
   draftKeys: {},
   clearKeys: {},
+  keyVisible: {},         // channelId -> boolean
   testResults: {},
+  settingsDirty: false,
   busy: false,
   banner: null,
+  // UI persistent disclosure states
+  uiOpen: {
+    help: false,
+    addChannel: false,
+  },
   // Dashboard state
   dashLoading: false,
   dashBusy: false,
@@ -118,24 +168,18 @@ let state = {
   dashRecentRuns: [],
   dashSelectedRunId: '',
   dashRun: null,
+  dashShowArchived: false,
+  dashFingerprint: '',
   dashReviewEffort: 'high',
   dashRepairChecked: {},  // taskId -> boolean
   dashRepairFeedback: {}, // taskId -> string
   dashArtifactPreview: null, // { taskId, outputPath, bytes, truncated, content }
+  copiedPreview: false,
   dashLastUpdated: '',
-  // Direct task launcher inside Console (works without opening a chat window)
-  hostCanMessage: false,
-  launchOpen: false,
-  launchGoal: '',
-  launchOutputs: '',
-  launchBusy: false,
-  launchDraft: null, // { draftedBy, plan, allowedReportOutputs, allowedApplyTargets }
-  launchDraftJson: '',
-  launchDraftReports: '',
-  launchDraftApply: '',
 };
 
 let pollTimer = null;
+let copyTimer = null;
 
 function esc(str) {
   return String(str ?? '')
@@ -148,6 +192,32 @@ function esc(str) {
 function setBanner(type, text) {
   state.banner = text ? { type, text } : null;
   render();
+}
+
+function markSettingsDirty() {
+  if (!state.settingsDirty) {
+    state.settingsDirty = true;
+    // Update subtle dirty indicators without wiping focus
+    const saveBtn = document.getElementById('btn-save');
+    if (saveBtn && !saveBtn.dataset.dirty) {
+      saveBtn.dataset.dirty = '1';
+      saveBtn.classList.add('btn-dirty');
+    }
+    const settingsTab = document.querySelector('[data-tab="settings"]');
+    if (settingsTab && !settingsTab.querySelector('.tab-dot-warn')) {
+      const dot = document.createElement('span');
+      dot.className = 'tab-dot tab-dot-warn';
+      dot.title = '有未保存的更改';
+      settingsTab.appendChild(dot);
+    }
+  }
+}
+
+function isUserEditing() {
+  const el = document.activeElement;
+  if (!el) return false;
+  const tag = el.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
 
 function applyServerData(data) {
@@ -164,6 +234,7 @@ function applyServerData(data) {
   }
   state.draftKeys = {};
   state.clearKeys = {};
+  state.settingsDirty = false;
   render();
 }
 
@@ -216,7 +287,6 @@ async function prefetchAllConfiguredChannels() {
   const targets = Object.entries(state.channels)
     .filter(([, ch]) => ch.type === 'antigravity-native' || ch.type === 'openai-codex-cli' || ch.hasApiKey)
     .map(([id]) => id);
-  // Keep concurrency <= 2 to stay within host in-flight limits
   for (let i = 0; i < targets.length; i += 2) {
     await Promise.all(targets.slice(i, i + 2).map((id) => fetchModelsForChannel(id, true)));
   }
@@ -235,34 +305,52 @@ async function refreshDashboard(silent = false) {
     const data = parseToolResult(res);
     if (data.ok === false) {
       if (!silent) setBanner('error', data.error?.message || '读取编队状态失败');
-    } else {
-      state.dashWorkspace = data.workspaceRoot || '';
-      if (!state.dashWorkspaceInput || !silent) {
-        state.dashWorkspaceInput = state.dashWorkspace;
-      }
-      state.dashRecentWorkspaces = Array.isArray(data.recentWorkspaces) ? data.recentWorkspaces : [];
-      state.dashRecentRuns = Array.isArray(data.recentRuns) ? data.recentRuns : [];
-      state.dashRun = data.run || null;
-      state.dashSelectedRunId = data.run?.runId || '';
-      state.dashLastUpdated = new Date().toLocaleTimeString();
+      return;
+    }
 
-      // Auto-prefill repair feedback from review.blocking_issues when REVIEW_BLOCKED
-      if (state.dashRun?.stage === 'REVIEW_BLOCKED' && Array.isArray(state.dashRun.review?.blocking_issues)) {
-        for (const issue of state.dashRun.review.blocking_issues) {
-          const loc = String(issue.location || '');
-          const matchedNode = (state.dashRun.nodes || []).find((n) => loc.startsWith(`${n.id}/`) || loc === n.id);
-          if (matchedNode && !state.dashRepairFeedback[matchedNode.id]) {
-            state.dashRepairChecked[matchedNode.id] = true;
-            state.dashRepairFeedback[matchedNode.id] = `[${loc}] ${issue.issue || ''} -> ${issue.fix || ''}`.trim();
-          }
+    const nextFingerprint = JSON.stringify({
+      w: data.workspaceRoot || '',
+      rw: data.recentWorkspaces || [],
+      rr: data.recentRuns || [],
+      r: data.run || null,
+    });
+    const changed = nextFingerprint !== state.dashFingerprint;
+
+    state.dashFingerprint = nextFingerprint;
+    state.dashWorkspace = data.workspaceRoot || '';
+    if (!state.dashWorkspaceInput || !silent) {
+      state.dashWorkspaceInput = state.dashWorkspace;
+    }
+    state.dashRecentWorkspaces = Array.isArray(data.recentWorkspaces) ? data.recentWorkspaces : [];
+    state.dashRecentRuns = Array.isArray(data.recentRuns) ? data.recentRuns : [];
+    state.dashRun = data.run || null;
+    state.dashSelectedRunId = data.run?.runId || '';
+    state.dashLastUpdated = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+    if (state.dashRun?.stage === 'REVIEW_BLOCKED' && Array.isArray(state.dashRun.review?.blocking_issues)) {
+      for (const issue of state.dashRun.review.blocking_issues) {
+        const loc = String(issue.location || '');
+        const matchedNode = (state.dashRun.nodes || []).find((n) => loc.startsWith(`${n.id}/`) || loc === n.id);
+        if (matchedNode && !state.dashRepairFeedback[matchedNode.id]) {
+          state.dashRepairChecked[matchedNode.id] = true;
+          state.dashRepairFeedback[matchedNode.id] = `[${loc}] ${issue.issue || ''} -> ${issue.fix || ''}`.trim();
         }
       }
+    }
+
+    if (!silent || changed) {
+      render();
+    } else {
+      const tsEl = document.getElementById('dash-updated-at');
+      if (tsEl) tsEl.textContent = `更新于 ${state.dashLastUpdated}`;
     }
   } catch (e) {
     if (!silent) setBanner('error', `读取编队状态失败：${e.message}`);
   } finally {
-    if (!silent) state.dashLoading = false;
-    render();
+    if (!silent) {
+      state.dashLoading = false;
+      render();
+    }
   }
 }
 
@@ -275,6 +363,7 @@ function syncPolling() {
   pollTimer = setInterval(() => {
     if (state.dashBusy || state.dashLoading) return;
     if (!state.dashWorkspace) return;
+    if (isUserEditing()) return;
     refreshDashboard(true);
   }, 3500);
 }
@@ -298,7 +387,7 @@ async function runIntervention(action) {
       okMsg = '已发送取消信号。';
     } else if (action === 'resume') {
       toolName = 'formation_resume';
-      okMsg = '已断点续跑完成。';
+      okMsg = '断点续跑已完成。';
     } else if (action === 'repair') {
       const repairTasks = (run.nodes || [])
         .filter((n) => state.dashRepairChecked[n.id])
@@ -330,7 +419,7 @@ async function runIntervention(action) {
       args.previewToWork = true;
       args.dryRun = false;
       args.mappings = mappings;
-      okMsg = `已安全导出 ${mappings.length} 个产物到 _work/preview/${run.runId}/，可在本地渲染审图。`;
+      okMsg = `已安全导出 ${mappings.length} 个产物到 _work/preview/${run.runId}/。`;
     } else if (action === 'close') {
       toolName = 'formation_close';
       args.reason = 'closed from Formation Console';
@@ -346,7 +435,7 @@ async function runIntervention(action) {
     } else {
       setBanner('success', okMsg);
     }
-    await refreshDashboard(true);
+    await refreshDashboard(false);
   } catch (e) {
     setBanner('error', `操作失败：${e.message}`);
   } finally {
@@ -368,6 +457,7 @@ async function pickFolder() {
       state.dashWorkspace = data.workspaceRoot;
       state.dashWorkspaceInput = data.workspaceRoot;
       state.dashSelectedRunId = '';
+      state.dashShowArchived = false;
       state.dashArtifactPreview = null;
       if (Array.isArray(data.recentWorkspaces)) state.dashRecentWorkspaces = data.recentWorkspaces;
       await refreshDashboard(false);
@@ -377,137 +467,6 @@ async function pickFolder() {
   } finally {
     state.dashBusy = false;
     render();
-  }
-}
-
-async function draftNewPlan() {
-  const ws = (state.dashWorkspaceInput || state.dashWorkspace || '').trim();
-  if (!ws) {
-    setBanner('error', '请先点击「选择文件夹」或输入一个工作区目录。');
-    return;
-  }
-  if (!state.launchGoal.trim()) {
-    setBanner('error', '请先输入任务需求描述。');
-    return;
-  }
-  state.launchBusy = true;
-  state.banner = null;
-  render();
-  try {
-    const res = await app.callServerTool({
-      name: 'formation_dashboard_draft_plan',
-      arguments: {
-        workspaceRoot: ws,
-        goal: state.launchGoal.trim(),
-        desiredOutputs: state.launchOutputs.trim(),
-      },
-    });
-    const data = parseToolResult(res);
-    if (data.ok === false) {
-      setBanner('error', data.error?.message || '生成计划草案失败');
-    } else {
-      state.dashWorkspace = data.workspaceRoot || ws;
-      state.dashWorkspaceInput = state.dashWorkspace;
-      state.launchDraft = data;
-      state.launchDraftJson = JSON.stringify(data.plan, null, 2);
-      state.launchDraftReports = (data.allowedReportOutputs || []).join(', ');
-      state.launchDraftApply = (data.allowedApplyTargets || []).join(', ');
-      setBanner('success', `已由 ${data.draftedBy} 生成计划草案（共 ${data.plan.tasks.length} 个节点）。请核对或微调后点击「确认并锁定计划」。`);
-    }
-  } catch (e) {
-    setBanner('error', `生成计划草案失败：${e.message}`);
-  } finally {
-    state.launchBusy = false;
-    render();
-  }
-}
-
-async function lockDraftedPlan(autoRun = false) {
-  const ws = (state.dashWorkspaceInput || state.dashWorkspace || '').trim();
-  if (!ws) {
-    setBanner('error', '请先选择工作区目录。');
-    return;
-  }
-  let parsedPlan;
-  try {
-    parsedPlan = JSON.parse(state.launchDraftJson);
-  } catch (e) {
-    setBanner('error', `计划 JSON 格式有误：${e.message}`);
-    return;
-  }
-  const splitPaths = (s) =>
-    String(s || '')
-      .split(/[,，\n]/)
-      .map((x) => x.trim())
-      .filter(Boolean);
-
-  state.launchBusy = true;
-  state.banner = null;
-  render();
-  try {
-    const lockRes = await app.callServerTool({
-      name: 'formation_plan_lock',
-      arguments: {
-        workspaceRoot: ws,
-        userGoal: state.launchGoal.trim(),
-        plan: parsedPlan,
-        allowedReportOutputs: splitPaths(state.launchDraftReports),
-        allowedApplyTargets: splitPaths(state.launchDraftApply),
-      },
-    });
-    const lockData = parseToolResult(lockRes);
-    if (lockData.ok === false) {
-      setBanner('error', lockData.error?.message || '锁定计划失败');
-      return;
-    }
-    state.launchDraft = null;
-    state.launchOpen = false;
-    state.dashSelectedRunId = lockData.runId;
-    if (autoRun) {
-      setBanner('info', `计划已锁定（${lockData.runId}），正在启动 Stage 2 执行...`);
-      await refreshDashboard(true);
-      const runRes = await app.callServerTool({
-        name: 'formation_run',
-        arguments: { workspaceRoot: ws, runId: lockData.runId },
-      });
-      const runData = parseToolResult(runRes);
-      if (runData.ok === false) {
-        setBanner('error', runData.error?.message || 'Stage 2 执行未全部完成，请在看板查看节点详情');
-      } else {
-        setBanner('success', `Stage 2 执行已完成（${lockData.runId}），可直接点击「触发独立 Review」。`);
-      }
-    } else {
-      setBanner('success', `计划已锁定（${lockData.runId}），点击「启动 Stage 2 执行」即可开始跑节点。`);
-    }
-    await refreshDashboard(false);
-  } catch (e) {
-    setBanner('error', `锁定/启动失败：${e.message}`);
-  } finally {
-    state.launchBusy = false;
-    render();
-  }
-}
-
-async function sendGoalToChat() {
-  if (!state.hostCanMessage) return;
-  if (!state.launchGoal.trim()) {
-    setBanner('error', '请先输入任务需求描述。');
-    return;
-  }
-  const ws = (state.dashWorkspaceInput || state.dashWorkspace || '').trim();
-  const text = [
-    '请按四阶段编队（formation-pipeline）帮我推进以下任务（先和我对齐方案，确认后再锁定计划）：',
-    ws ? `工作区：${ws}` : '',
-    `需求：\n${state.launchGoal.trim()}`,
-    state.launchOutputs.trim() ? `期望产出：${state.launchOutputs.trim()}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n\n');
-  try {
-    await app.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
-    setBanner('success', '已发送给当前对话的主控模型规划，锁定后看板会自动同步进度。');
-  } catch (e) {
-    setBanner('error', `发送到对话失败：${e.message}`);
   }
 }
 
@@ -529,9 +488,28 @@ async function openArtifactPreview(taskId, outputPath) {
       return;
     }
     state.dashArtifactPreview = data;
+    state.copiedPreview = false;
     render();
+    document.getElementById('artifact-preview-card')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   } catch (e) {
     setBanner('error', `读取产物预览失败：${e.message}`);
+  }
+}
+
+async function copyPreviewContent() {
+  const content = state.dashArtifactPreview?.content;
+  if (content == null) return;
+  try {
+    await navigator.clipboard.writeText(content);
+    state.copiedPreview = true;
+    render();
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      state.copiedPreview = false;
+      render();
+    }, 1600);
+  } catch {
+    setBanner('error', '当前环境不支持剪贴板写入，请手动选中复制。');
   }
 }
 
@@ -547,7 +525,47 @@ function stageBadgeClass(stage) {
   if (stage === 'REVIEW_PASSED' || stage === 'CLOSED' || stage === 'completed') return 'badge-ok';
   if (stage === 'RUNNING' || stage === 'running' || stage === 'EXECUTED') return 'badge-info';
   if (stage === 'REVIEW_BLOCKED' || stage === 'FAILED' || stage === 'failed') return 'badge-danger';
+  if (stage === 'CANCELLED') return 'badge-warn';
   return 'badge-muted';
+}
+
+function nodeAccentClass(status) {
+  if (status === 'completed') return 'node-ok';
+  if (status === 'running') return 'node-run';
+  if (status === 'failed') return 'node-err';
+  return 'node-pending';
+}
+
+function formatStageLabel(stage) {
+  const map = {
+    PLANNED: '已锁定',
+    RUNNING: '执行中',
+    EXECUTED: '待审查',
+    REVIEW_BLOCKED: '审查阻断',
+    REVIEW_PASSED: '审查通过',
+    FAILED: '执行失败',
+    CANCELLED: '已取消',
+    CLOSED: '已归档',
+    completed: '已完成',
+    running: '运行中',
+    failed: '失败',
+    pending: '待执行',
+  };
+  return map[stage] ? `${map[stage]} · ${stage}` : stage;
+}
+
+function renderMetricBar(label, valueText, used, max) {
+  const pct = max > 0 ? Math.min(100, Math.round((used / max) * 100)) : 0;
+  const tone = pct >= 90 ? 'bar-danger' : pct >= 75 ? 'bar-warn' : 'bar-ok';
+  return `
+    <div class="metric-item">
+      <div class="metric-top">
+        <span class="metric-label">${esc(label)}</span>
+        <span class="metric-val">${esc(valueText)}</span>
+      </div>
+      <div class="metric-track"><div class="metric-fill ${tone}" style="width:${pct}%"></div></div>
+    </div>
+  `;
 }
 
 function renderDashboardHtml() {
@@ -563,188 +581,194 @@ function renderDashboardHtml() {
     .join('');
 
   const selectorCard = `
-    <div class="card">
-      <div class="grid-2">
-        <label class="field">
-          <span>当前工作区目录</span>
-          <div class="inline-custom">
-            <input id="dash-ws-input" type="text" value="${esc(state.dashWorkspaceInput)}" placeholder="点击「选择文件夹」或粘贴路径" />
-            <button type="button" class="btn btn-sm" id="btn-dash-pick" ${state.dashBusy ? 'disabled' : ''}>📂 选择文件夹</button>
+    <div class="card card-compact ws-card">
+      <div class="ws-grid">
+        <div class="field">
+          <span class="field-label">工作区目录</span>
+          <div class="input-group">
+            <input id="dash-ws-input" type="text" value="${esc(state.dashWorkspaceInput)}" placeholder="选择文件夹或粘贴工作区路径，回车加载" />
+            <button type="button" class="btn btn-sm" id="btn-dash-pick" title="选择本地文件夹" ${state.dashBusy ? 'disabled' : ''}>${icon('folder')}<span>浏览</span></button>
             <button type="button" class="btn btn-sm" id="btn-dash-load" ${state.dashLoading ? 'disabled' : ''}>加载</button>
           </div>
-        </label>
-        <label class="field">
-          <span>快速切换工作区 / 运行记录</span>
-          <div class="inline-custom">
-            <select id="dash-ws-select" style="flex:1">
-              <option value="">${wsOptions ? '选择最近工作区...' : '暂无已保存工作区（请点左侧选择文件夹）'}</option>
+        </div>
+        <div class="field">
+          <span class="field-label">快速切换</span>
+          <div class="input-group">
+            <select id="dash-ws-select" style="flex:1.15">
+              <option value="">${wsOptions ? '最近工作区...' : '暂无已保存工作区'}</option>
               ${wsOptions}
             </select>
             ${runOptions ? `<select id="dash-run-select" style="flex:1">${runOptions}</select>` : ''}
           </div>
-        </label>
+        </div>
       </div>
     </div>
   `;
 
-  const canStartNew = !run || !run.isActive || run.stage === 'CLOSED';
-  const showLauncher = state.launchOpen || canStartNew;
-  const draftPreviewHtml = state.launchDraft
-    ? `
-      <div class="repair-box" style="margin-top:10px">
-        <div class="card-head" style="margin-bottom:6px">
-          <strong>计划草案审核（由 ${esc(state.launchDraft.draftedBy)} 生成 · 共 ${(state.launchDraft.plan?.tasks || []).length} 个节点）</strong>
-          <button type="button" class="btn btn-sm" id="btn-draft-clear">丢弃草案</button>
-        </div>
-        <div class="role-cards" style="margin-bottom:8px">
-          ${(state.launchDraft.plan?.tasks || [])
-            .map(
-              (t) => `
-                <div class="role-card" style="padding:8px">
-                  <div class="head-left">
-                    <strong>${esc(t.id)}</strong>
-                    <code class="tag">${esc(t.role)}</code>
-                    <span class="subtitle" style="margin:0">输出：${esc((t.outputs || []).map((o) => o.path).join(', '))}</span>
-                  </div>
-                  <div class="role-duty" style="margin:4px 0 0">${esc(t.instruction)}</div>
-                </div>
-              `
-            )
-            .join('')}
-        </div>
-        <div class="grid-2" style="margin-bottom:8px">
-          <label class="field">
-            <span>允许报告输出白名单（逗号分隔，可选）</span>
-            <input id="draft-reports-input" type="text" value="${esc(state.launchDraftReports)}" placeholder="例如 reports/final.md" />
-          </label>
-          <label class="field">
-            <span>允许代码落盘白名单（逗号分隔，可选）</span>
-            <input id="draft-apply-input" type="text" value="${esc(state.launchDraftApply)}" placeholder="例如 src/main.py" />
-          </label>
-        </div>
-        <details style="margin-bottom:8px">
-          <summary style="cursor:pointer;font-size:12px;color:var(--color-text-secondary,#57606a)">编辑原始计划 JSON（可选）</summary>
-          <textarea id="draft-json-input" rows="8" style="width:100%;margin-top:6px;font-family:ui-monospace,Consolas,monospace;font-size:11.5px">${esc(state.launchDraftJson)}</textarea>
-        </details>
-        <div class="actions">
-          <button type="button" class="btn btn-sm" id="btn-lock-only" ${state.launchBusy ? 'disabled' : ''}>🔒 仅锁定计划 (Stage 1B)</button>
-          <button type="button" class="btn btn-sm btn-primary" id="btn-lock-and-run" ${state.launchBusy ? 'disabled' : ''}>🚀 确认锁定并启动 Stage 2</button>
-        </div>
-      </div>
-    `
-    : '';
+  const planModelLabel = state.hostRoles?.plan?.model || 'Claude Opus 5.5 (Medium)';
+  const reportModelLabel = state.hostRoles?.report?.model || 'Gemini 4 Neon (Medium)';
 
-  const launcherCard = `
-    <div class="card">
-      <div class="card-head" style="margin-bottom:${showLauncher ? '8px' : '0'}">
-        <div class="head-left">
-          <strong>＋ 直接在此发起编队任务</strong>
-          <span class="badge badge-info">无需单独开对话</span>
+  const guideCard = `
+    <div class="card guide-card">
+      <div class="guide-head">
+        <span class="section-icon">${icon('layers')}</span>
+        <div>
+          <div class="guide-title">${state.dashWorkspace ? '当前工作区暂无活跃编队' : '如何开始使用 Formation Console'}</div>
+          <div class="guide-sub">在左侧对话中发起任务，锁定计划后本看板会自动同步进度与产物</div>
         </div>
-        ${!canStartNew ? `<span class="badge badge-warn">当前有活跃编队，需先结束并解锁才能发起新任务</span>` : ''}
       </div>
-      ${
-        showLauncher
-          ? `
-        <label class="field">
-          <span>任务需求描述</span>
-          <textarea id="launch-goal-input" rows="3" style="width:100%;padding:6px 8px;border-radius:6px;border:1px solid var(--color-border-primary,#d0d7de);background:var(--color-background-primary,#fff);color:var(--color-text-primary,#1f2328);font-family:inherit;font-size:12px" placeholder="直接写要做什么，例如：读取 data.csv 做统计分析并生成绘图脚本和实验报告初稿...">${esc(state.launchGoal)}</textarea>
-        </label>
-        <label class="field" style="margin-top:8px">
-          <span>期望产出路径（可选）</span>
-          <input id="launch-outputs-input" type="text" value="${esc(state.launchOutputs)}" placeholder="例如 src/analyze.py, reports/summary.md" />
-        </label>
-        <div class="actions" style="margin-top:10px">
-          ${state.hostCanMessage ? `<button type="button" class="btn btn-sm btn-primary" id="btn-send-chat" ${state.launchBusy ? 'disabled' : ''}>💬 发给 Opus 主控对话规划（推荐）</button>` : ''}
-          <button type="button" class="btn btn-sm ${state.hostCanMessage ? '' : 'btn-primary'}" id="btn-draft-plan" ${state.launchBusy || !canStartNew ? 'disabled' : ''}>${state.launchBusy ? '起草中...' : '✨ 面板独立起草计划（优先 gpt-6.2-sol）'}</button>
+      <div class="guide-steps">
+        <div class="guide-step">
+          <span class="guide-num">1</span>
+          <div>
+            <strong>切到规划主控提需求</strong>
+            <p>在左侧对话左下角选择 <code class="tag">${esc(planModelLabel)}</code>，直接描述任务目标与文件。</p>
+          </div>
         </div>
-        ${draftPreviewHtml}
-      `
-          : ''
-      }
+        <div class="guide-step">
+          <span class="guide-num">2</span>
+          <div>
+            <strong>对齐方案并锁定计划</strong>
+            <p>确认步骤与产出白名单后，主控锁定计划，此处自动展示四阶段进度、预算与 DAG 节点。</p>
+          </div>
+        </div>
+        <div class="guide-step">
+          <span class="guide-num">3</span>
+          <div>
+            <strong>监工、审查与交付</strong>
+            <p>在看板一键执行、触发独立 Review 或预览产物；审查通过后切回 <code class="tag">${esc(reportModelLabel)}</code> 完成成稿。</p>
+          </div>
+        </div>
+      </div>
     </div>
   `;
 
   if (!run) {
     return `
       ${selectorCard}
-      ${launcherCard}
+      ${guideCard}
+    `;
+  }
+
+  const isArchivedRun = !run.isActive || run.stage === 'CLOSED';
+  if (isArchivedRun && !state.dashShowArchived) {
+    const totalRuns = state.dashRecentRuns.length || 1;
+    return `
+      ${selectorCard}
+      ${guideCard}
+      <div class="card card-compact archive-bar">
+        <div class="head-left">
+          <span class="badge badge-muted">已归档</span>
+          <strong>${esc(run.name)}</strong>
+          <code class="tag">${esc(run.runId)}</code>
+          <span class="meta-text">共 ${totalRuns} 条历史记录</span>
+        </div>
+        <button type="button" class="btn btn-sm" id="btn-expand-archived">展开查看详情</button>
+      </div>
     `;
   }
 
   const stepIdx = stageStepIndex(run.stage);
   const steps = [
-    { idx: 1, title: 'Stage 1 规划锁定' },
-    { idx: 2, title: 'Stage 2 隔离执行' },
-    { idx: 3, title: 'Stage 3 独立审查' },
-    { idx: 4, title: 'Stage 4 报告与落盘' },
+    { idx: 1, label: 'Stage 1', title: '规划锁定' },
+    { idx: 2, label: 'Stage 2', title: '隔离执行' },
+    { idx: 3, label: 'Stage 3', title: '独立审查' },
+    { idx: 4, label: 'Stage 4', title: '报告落盘' },
   ];
   const stepperHtml = steps
     .map((s) => {
+      const isDone = stepIdx > s.idx || (run.stage === 'CLOSED' && s.idx === 4);
+      const isCurrent = !isDone && stepIdx === s.idx;
+      const isErr = isCurrent && (run.stage === 'REVIEW_BLOCKED' || run.stage === 'FAILED');
       let cls = 'step-item';
-      if (stepIdx > s.idx || (run.stage === 'CLOSED' && s.idx === 4)) cls += ' step-done';
-      else if (stepIdx === s.idx) {
-        cls += run.stage === 'REVIEW_BLOCKED' || run.stage === 'FAILED' ? ' step-err' : ' step-active';
-      }
-      return `<div class="${cls}"><span class="step-num">${s.idx}</span><span>${esc(s.title)}</span></div>`;
+      if (isDone) cls += ' step-done';
+      else if (isErr) cls += ' step-err';
+      else if (isCurrent) cls += ' step-active';
+
+      const marker = isDone ? icon('check') : isErr ? icon('x') : `<span>${s.idx}</span>`;
+      return `
+        <div class="${cls}">
+          <span class="step-num">${marker}</span>
+          <div class="step-text">
+            <span class="step-kicker">${esc(s.label)}</span>
+            <span class="step-title">${esc(s.title)}</span>
+          </div>
+        </div>
+      `;
     })
     .join('');
 
   const b = run.budget || {};
   const lim = run.limits || {};
-  const kbUsed = ((b.inputBytes || 0) / 1024).toFixed(1);
-  const kbMax = ((lim.maxTotalInputBytes || 196608) / 1024).toFixed(0);
+  const kbUsed = Number(((b.inputBytes || 0) / 1024).toFixed(1));
+  const kbMax = Math.round((lim.maxTotalInputBytes || 327680) / 1024);
+  const outUsed = b.outputTokensReserved || 0;
+  const outMax = lim.maxTotalReservedOutputTokens || 98304;
+  const fmtTok = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
-  // Intervention controls based on stage
-  const ctrlButtons = [];
+  const canRepair = run.stage === 'REVIEW_BLOCKED' && (run.reviewRepairs || 0) < 1;
+  const selectedRepairCount = (run.nodes || []).filter(
+    (n) => state.dashRepairChecked[n.id] && String(state.dashRepairFeedback[n.id] || '').trim()
+  ).length;
+
+  const leftCtrls = [];
+  const rightCtrls = [];
+
   if (run.stage === 'PLANNED') {
-    ctrlButtons.push(`<button class="btn btn-sm btn-primary" data-dash-act="run" ${state.dashBusy ? 'disabled' : ''}>▶ 启动 Stage 2 执行</button>`);
-  }
-  if (run.stage === 'RUNNING' || run.isInflight) {
-    ctrlButtons.push(`<button class="btn btn-sm btn-danger" data-dash-act="cancel" ${state.dashBusy ? 'disabled' : ''}>■ 紧急取消运行</button>`);
+    leftCtrls.push(`<button class="btn btn-sm btn-primary" data-dash-act="run" ${state.dashBusy ? 'disabled' : ''}>${icon('play')}<span>启动 Stage 2 执行</span></button>`);
   }
   if (run.stage === 'FAILED' || run.stage === 'CANCELLED') {
-    ctrlButtons.push(`<button class="btn btn-sm btn-primary" data-dash-act="resume" ${state.dashBusy ? 'disabled' : ''}>↻ 断点续跑</button>`);
+    leftCtrls.push(`<button class="btn btn-sm btn-primary" data-dash-act="resume" ${state.dashBusy ? 'disabled' : ''}>${icon('rotate')}<span>断点续跑</span></button>`);
   }
   if (run.stage === 'EXECUTED' || run.stage === 'REVIEW_BLOCKED') {
-    ctrlButtons.push(`<button class="btn btn-sm" data-dash-act="preview" ${state.dashBusy ? 'disabled' : ''}>📤 导出到 _work/preview</button>`);
-    ctrlButtons.push(`
-      <select id="dash-effort-select" class="btn btn-sm" style="padding:3px 6px">
+    leftCtrls.push(`
+      <select id="dash-effort-select" class="select-sm" title="独立审查推理深度">
         ${['low', 'medium', 'high', 'xhigh', 'max'].map((e) => `<option value="${e}" ${state.dashReviewEffort === e ? 'selected' : ''}>审查深度: ${e}</option>`).join('')}
       </select>
     `);
-    ctrlButtons.push(`<button class="btn btn-sm btn-primary" data-dash-act="review" ${state.dashBusy ? 'disabled' : ''}>🔍 触发独立 Review</button>`);
+    leftCtrls.push(`<button class="btn btn-sm btn-primary" data-dash-act="review" ${state.dashBusy ? 'disabled' : ''}>${icon('shield')}<span>触发独立 Review</span></button>`);
+    if (canRepair) {
+      leftCtrls.push(`<button class="btn btn-sm btn-accent" data-dash-act="repair" ${state.dashBusy ? 'disabled' : ''}>${icon('wrench')}<span>局部修复重跑${selectedRepairCount > 0 ? ` (${selectedRepairCount})` : ''}</span></button>`);
+    }
+    leftCtrls.push(`<button class="btn btn-sm" data-dash-act="preview" ${state.dashBusy ? 'disabled' : ''}>${icon('export')}<span>导出到 _work/preview</span></button>`);
   }
   if (run.stage === 'REVIEW_PASSED') {
-    ctrlButtons.push(`<button class="btn btn-sm" data-dash-act="preview" ${state.dashBusy ? 'disabled' : ''}>📤 导出到 _work/preview</button>`);
+    leftCtrls.push(`<button class="btn btn-sm" data-dash-act="preview" ${state.dashBusy ? 'disabled' : ''}>${icon('export')}<span>导出到 _work/preview</span></button>`);
+  }
+  if (run.stage === 'RUNNING' || run.isInflight) {
+    rightCtrls.push(`<button class="btn btn-sm btn-danger" data-dash-act="cancel" ${state.dashBusy ? 'disabled' : ''}>${icon('stop')}<span>紧急取消</span></button>`);
   }
   if (run.isActive && run.stage !== 'CLOSED') {
-    ctrlButtons.push(`<button class="btn btn-sm btn-danger" data-dash-act="close" ${state.dashBusy ? 'disabled' : ''}>🔓 结束并解锁</button>`);
+    rightCtrls.push(`<button class="btn btn-sm btn-danger-subtle" data-dash-act="close" ${state.dashBusy ? 'disabled' : ''}>${icon('unlock')}<span>结束并解锁</span></button>`);
   }
 
-  const canRepair = run.stage === 'REVIEW_BLOCKED' && (run.reviewRepairs || 0) < 1;
+  const allNodes = run.nodes || [];
+  const completedCount = allNodes.filter((n) => n.status === 'completed').length;
 
-  const nodesHtml = (run.nodes || [])
+  const nodesHtml = allNodes
     .map((n) => {
       const routeStr = n.route ? `${n.route.provider} / ${n.route.model}` : '未配置';
       const depStr = (n.dependsOn || []).length ? `依赖: ${n.dependsOn.join(', ')}` : '无前置依赖';
       const filesHtml = (n.outputs || []).length
         ? n.outputs
-            .map(
-              (o) =>
-                `<button type="button" class="btn btn-sm" data-preview-task="${esc(n.id)}" data-preview-path="${esc(o.path)}">📄 ${esc(o.path)} (${(o.bytes / 1024).toFixed(1)} KB)</button>`
-            )
-            .join(' ')
+            .map((o) => {
+              const isOpen =
+                state.dashArtifactPreview &&
+                state.dashArtifactPreview.taskId === n.id &&
+                state.dashArtifactPreview.outputPath === o.path;
+              return `<button type="button" class="chip-btn ${isOpen ? 'chip-active' : ''}" data-preview-task="${esc(n.id)}" data-preview-path="${esc(o.path)}">${icon('file')}<span>${esc(o.path)}</span><span class="chip-meta">${(o.bytes / 1024).toFixed(1)} KB</span></button>`;
+            })
+            .join('')
         : `<span class="tag">声明输出: ${(n.declaredOutputs || []).join(', ')}</span>`;
 
-      const errHtml = n.error ? `<div class="test-msg err">[${esc(n.error.code)}] ${esc(n.error.message)}</div>` : '';
+      const errHtml = n.error ? `<div class="callout callout-err">${icon('alert')}<span>[${esc(n.error.code)}] ${esc(n.error.message)}</span></div>` : '';
       const sumHtml = n.summary ? `<div class="role-duty" style="margin:6px 0 4px">${esc(n.summary)}</div>` : '';
       const repairBox = canRepair
         ? `
           <div class="repair-box">
             <label class="check-row" style="margin-top:0">
               <input type="checkbox" data-repair-check="${esc(n.id)}" ${state.dashRepairChecked[n.id] ? 'checked' : ''} />
-              <span>勾选以局部重跑节点 <code>${esc(n.id)}</code>（未勾选节点直接复用缓存不扣费）</span>
+              <span>勾选局部重跑 <code>${esc(n.id)}</code>（未勾选节点直接复用缓存）</span>
             </label>
             <textarea rows="2" data-repair-text="${esc(n.id)}" placeholder="填写针对该节点的修改意见（已自动从 Review 阻断项预填）">${esc(state.dashRepairFeedback[n.id] || '')}</textarea>
           </div>
@@ -752,18 +776,18 @@ function renderDashboardHtml() {
         : '';
 
       return `
-        <div class="role-card">
+        <div class="node-card ${nodeAccentClass(n.status)}">
           <div class="role-card-head">
             <div class="head-left">
-              <strong class="role-name">${esc(n.id)}</strong>
+              <strong class="role-name mono">${esc(n.id)}</strong>
               <code class="tag">${esc(n.role)}</code>
-              <span class="badge ${stageBadgeClass(n.status)}">${esc(n.status)}</span>
-              <span class="tag">${esc(routeStr)}</span>
+              <span class="badge ${stageBadgeClass(n.status)}">${n.status === 'running' ? '<span class="pulse-dot"></span>' : ''}${esc(n.status)}</span>
+              <span class="tag tag-subtle">${esc(routeStr)}</span>
             </div>
-            <span class="subtitle" style="margin:0">${esc(depStr)} · 尝试 ${n.attempts} 次</span>
+            <span class="meta-text">${esc(depStr)} · ${n.attempts} 次</span>
           </div>
           ${sumHtml}
-          <div class="actions" style="margin-top:6px">${filesHtml}</div>
+          <div class="chip-row">${filesHtml}</div>
           ${errHtml}
           ${repairBox}
         </div>
@@ -775,28 +799,38 @@ function renderDashboardHtml() {
   if (run.review) {
     const rev = run.review;
     const blockingHtml = (rev.blocking_issues || []).length
-      ? rev.blocking_issues
+      ? `<div class="issue-list">${rev.blocking_issues
           .map(
-            (x) =>
-              `<div class="test-msg err"><strong>${esc(x.location)}</strong>：${esc(x.issue)}<br/>影响：${esc(x.impact)} · 建议：${esc(x.fix)}</div>`
+            (x) => `
+              <div class="issue-item">
+                <div class="issue-head">
+                  <code class="tag">${esc(x.location)}</code>
+                  <span class="issue-title">${esc(x.issue)}</span>
+                </div>
+                <div class="issue-meta"><strong>影响：</strong>${esc(x.impact)}</div>
+                <div class="issue-meta"><strong>建议：</strong>${esc(x.fix)}</div>
+              </div>
+            `
           )
-          .join('')
-      : '<div class="test-msg ok">无阻断问题。</div>';
+          .join('')}</div>`
+      : `<div class="callout callout-ok">${icon('checkCircle')}<span>无阻断问题，所有核验项已通过。</span></div>`;
     const truncHtml = (rev.truncated || []).length
-      ? `<div class="test-msg err">⚠️ 审查截断告警：${esc(rev.truncated.join('；'))}</div>`
+      ? `<div class="callout callout-err">${icon('alert')}<span>审查截断告警：${esc(rev.truncated.join('；'))}</span></div>`
       : '';
     reviewHtml = `
       <section class="sec">
-        <h2>独立审查结果 (Stage 3)</h2>
+        <div class="sec-head">
+          <h2>独立审查结果 (Stage 3)</h2>
+        </div>
         <div class="card">
           <div class="card-head">
             <div class="head-left">
               <span class="badge ${rev.verdict === 'PASS' ? 'badge-ok' : 'badge-danger'}">${esc(rev.verdict)}</span>
               <code class="tag">${esc(rev.reviewer || '')}</code>
             </div>
-            <span class="subtitle" style="margin:0">${esc(rev.reviewedAt || '')}</span>
+            <span class="meta-text">${esc(rev.reviewedAt || '')}</span>
           </div>
-          <div style="margin-bottom:6px">${esc(rev.summary || '')}</div>
+          <div class="review-summary">${esc(rev.summary || '')}</div>
           ${truncHtml}
           ${blockingHtml}
         </div>
@@ -807,15 +841,20 @@ function renderDashboardHtml() {
   let previewHtml = '';
   if (state.dashArtifactPreview) {
     const p = state.dashArtifactPreview;
+    const lineCount = String(p.content || '').split(/\r?\n/).length;
     previewHtml = `
-      <section class="sec">
-        <div class="card">
+      <section class="sec" id="artifact-preview-card">
+        <div class="card preview-card">
           <div class="card-head">
             <div class="head-left">
-              <strong>产物预览：${esc(p.taskId)}/${esc(p.outputPath)}</strong>
-              <span class="tag">${(p.bytes / 1024).toFixed(1)} KB${p.truncated ? '（已截断前 24 KB）' : ''}</span>
+              ${icon('file')}
+              <strong class="mono">${esc(p.taskId)}/${esc(p.outputPath)}</strong>
+              <span class="tag">${(p.bytes / 1024).toFixed(1)} KB · ${lineCount} 行${p.truncated ? '（已截断前 24 KB）' : ''}</span>
             </div>
-            <button type="button" class="btn btn-sm" id="btn-close-preview">关闭预览</button>
+            <div class="actions">
+              <button type="button" class="btn btn-sm" id="btn-copy-preview">${state.copiedPreview ? `${icon('check')}<span>已复制</span>` : `${icon('copy')}<span>复制</span>`}</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-close-preview">${icon('x')}<span>关闭</span></button>
+            </div>
           </div>
           <pre class="code-preview">${esc(p.content)}</pre>
         </div>
@@ -825,37 +864,46 @@ function renderDashboardHtml() {
 
   const stage4Hint =
     run.stage === 'REVIEW_PASSED'
-      ? `<div class="banner banner-success">✅ 独立审查已通过，写报告与代码落盘闸门已解锁。请回到对话让 Stage 4 撰写正式报告（如需由 Gemini 撰稿请切换主会话模型），或调用 formation_apply 落盘后解锁。</div>`
+      ? `<div class="callout callout-ok" style="margin-bottom:12px">${icon('checkCircle')}<span>独立审查已通过，报告写入与代码落盘闸门已解锁。可切回 <strong class="mono">${esc(reportModelLabel)}</strong> 撰写正式报告，或合并产物后结束解锁。</span></div>`
       : '';
 
   return `
     ${selectorCard}
-    ${canStartNew ? launcherCard : ''}
-    <div class="card">
+    <div class="card run-hero">
       <div class="card-head">
         <div class="head-left">
-          <strong>${esc(run.name)}</strong>
+          <strong class="run-title">${esc(run.name)}</strong>
           <code class="tag">${esc(run.runId)}</code>
-          <span class="badge ${stageBadgeClass(run.stage)}">${esc(run.stage)}</span>
+          <span class="badge ${stageBadgeClass(run.stage)}">${run.stage === 'RUNNING' ? '<span class="pulse-dot"></span>' : ''}${esc(formatStageLabel(run.stage))}</span>
         </div>
-        <span class="subtitle" style="margin:0">${state.dashLastUpdated ? `更新于 ${esc(state.dashLastUpdated)}` : ''}</span>
+        <div class="actions">
+          <span class="meta-text" id="dash-updated-at">${state.dashLastUpdated ? `更新于 ${esc(state.dashLastUpdated)}` : ''}</span>
+          ${isArchivedRun ? `<button type="button" class="btn btn-sm btn-ghost" id="btn-collapse-archived">收起历史记录</button>` : ''}
+        </div>
       </div>
       <div class="stepper">${stepperHtml}</div>
-      <div class="budget-row">
-        <span>调用：<strong>${b.calls || 0} / ${lim.maxCalls || 12}</strong></span>
-        <span>输入：<strong>${kbUsed} / ${kbMax} KB</strong></span>
-        <span>输出预留：<strong>${b.outputTokensReserved || 0} / ${lim.maxTotalReservedOutputTokens || 98304}</strong></span>
-        <span>Review 修复次数：<strong>${run.reviewRepairs || 0} / 1</strong></span>
+      <div class="metrics-grid">
+        ${renderMetricBar('节点调用', `${b.calls || 0} / ${lim.maxCalls || 12}`, b.calls || 0, lim.maxCalls || 12)}
+        ${renderMetricBar('累计输入', `${kbUsed} / ${kbMax} KB`, kbUsed, kbMax)}
+        ${renderMetricBar('输出预留', `${fmtTok(outUsed)} / ${fmtTok(outMax)}`, outUsed, outMax)}
+        ${renderMetricBar('审查修复', `${run.reviewRepairs || 0} / 1`, run.reviewRepairs || 0, 1)}
       </div>
-      <div class="actions" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--color-border-primary,#d0d7de)">
-        ${ctrlButtons.join('')}
-        ${canRepair ? `<button class="btn btn-sm btn-primary" data-dash-act="repair" ${state.dashBusy ? 'disabled' : ''}>🛠 提交局部修复重跑</button>` : ''}
-      </div>
+      ${
+        leftCtrls.length || rightCtrls.length
+          ? `<div class="action-bar">
+              <div class="actions">${leftCtrls.join('')}</div>
+              <div class="actions">${rightCtrls.join('')}</div>
+            </div>`
+          : ''
+      }
     </div>
     ${stage4Hint}
     <section class="sec">
-      <h2>DAG 节点与产物</h2>
-      <div class="role-cards">${nodesHtml}</div>
+      <div class="sec-head">
+        <h2>DAG 节点与产物</h2>
+        <span class="meta-text">${completedCount} / ${allNodes.length} 已完成</span>
+      </div>
+      <div class="node-list">${nodesHtml}</div>
     </section>
     ${previewHtml}
     ${reviewHtml}
@@ -924,7 +972,7 @@ async function saveAll(reset = false) {
       setBanner('error', data.error?.message || '保存失败');
     } else {
       applyServerData(data);
-      setBanner('success', reset ? '已恢复默认渠道与模型配置。' : '配置已保存到本地（密钥仅存于 PLUGIN_DATA，不进模型上下文）。');
+      setBanner('success', reset ? '已恢复默认渠道与模型配置。' : '配置已保存到本地（密钥仅存于插件数据目录，不进入模型上下文）。');
     }
   } catch (e) {
     setBanner('error', `保存失败：${e.message}`);
@@ -1013,11 +1061,12 @@ function addCustomChannel() {
     apiKeyPreview: apiKey ? '待保存' : '',
   };
   if (apiKey) state.draftKeys[id] = apiKey;
+  state.settingsDirty = true;
   if (idEl) idEl.value = '';
   if (labelEl) labelEl.value = '';
   if (urlEl) urlEl.value = '';
   if (keyEl) keyEl.value = '';
-  setBanner('info', `已添加渠道 "${id}"，请点击右上角“保存配置”并拉取模型列表。`);
+  setBanner('info', `已添加渠道 "${id}"，请点击右上角「保存配置」并拉取模型列表。`);
 }
 
 function removeCustomChannel(id) {
@@ -1034,7 +1083,8 @@ function removeCustomChannel(id) {
   delete state.clearKeys[id];
   delete state.testResults[id];
   delete state.channelModels[id];
-  setBanner('info', `已移除渠道 "${id}"，请点击“保存配置”生效。`);
+  state.settingsDirty = true;
+  setBanner('info', `已移除渠道 "${id}"，请点击「保存配置」生效。`);
 }
 
 function buildModelOptionsHtml(channelId, currentModel) {
@@ -1060,21 +1110,16 @@ function buildModelOptionsHtml(channelId, currentModel) {
       .map((m) => `<option value="${esc(m)}" ${currentModel === m ? 'selected' : ''}>${esc(m)}</option>`)
       .join('')}</optgroup>`;
   }
-  html += `<option value="${CUSTOM_SENTINEL}">✏️ 手动输入自定义模型...</option>`;
+  html += `<option value="${CUSTOM_SENTINEL}">手动输入自定义模型...</option>`;
   return html;
 }
 
-function render() {
-  const root = document.getElementById('app');
-  if (!root) return;
+function renderSettingsHtml() {
+  const callableChannelIds = Object.keys(state.channels).filter(
+    (id) => state.channels[id]?.type !== 'antigravity-native'
+  );
 
-  const channelIds = Object.keys(state.channels);
-
-  const bannerHtml = state.banner
-    ? `<div class="banner banner-${esc(state.banner.type)}">${esc(state.banner.text)}</div>`
-    : '';
-
-  const channelsHtml = channelIds
+  const channelsHtml = callableChannelIds
     .map((id) => {
       const ch = state.channels[id];
       const testRes = state.testResults[id];
@@ -1082,19 +1127,20 @@ function render() {
       const fetchedCount = (state.channelModels[id] || []).length;
       const isLoadingModels = Boolean(state.modelLoading[id]);
       const modelErr = state.modelErrors[id];
+      const showKey = Boolean(state.keyVisible[id]);
 
       const modelsBadge = isLoadingModels
-        ? `<span class="badge badge-muted">正在拉取模型...</span>`
+        ? `<span class="badge badge-muted">拉取模型中...</span>`
         : fetchedCount > 0
-          ? `<span class="badge badge-info">已拉取 ${fetchedCount} 个模型</span>`
+          ? `<span class="badge badge-info">${fetchedCount} 个模型</span>`
           : '';
 
       const testHtml = testRes
         ? testRes.loading
-          ? `<div class="test-msg muted">正在测试连通性...</div>`
-          : `<div class="test-msg ${testRes.ok ? 'ok' : 'err'}">${esc(testRes.text)}</div>`
+          ? `<div class="callout callout-muted">正在测试连通性...</div>`
+          : `<div class="callout ${testRes.ok ? 'callout-ok' : 'callout-err'}">${icon(testRes.ok ? 'checkCircle' : 'alert')}<span>${esc(testRes.text)}</span></div>`
         : '';
-      const errHtml = modelErr ? `<div class="test-msg err">${esc(modelErr)}</div>` : '';
+      const errHtml = modelErr ? `<div class="callout callout-err">${icon('alert')}<span>${esc(modelErr)}</span></div>` : '';
 
       if (ch.type === 'openai-compatible') {
         const keyBadge = ch.hasApiKey
@@ -1110,19 +1156,22 @@ function render() {
                 ${modelsBadge}
               </div>
               <div class="actions">
-                <button class="btn btn-sm" data-action="fetch-models" data-ch="${esc(id)}" ${state.busy || isLoadingModels ? 'disabled' : ''}>拉取可用模型</button>
-                <button class="btn btn-sm" data-action="test" data-ch="${esc(id)}" ${state.busy ? 'disabled' : ''}>测试连通</button>
-                ${!isBuiltin ? `<button class="btn btn-sm btn-danger" data-action="remove" data-ch="${esc(id)}">删除</button>` : ''}
+                <button class="btn btn-sm" data-action="fetch-models" data-ch="${esc(id)}" ${state.busy || isLoadingModels ? 'disabled' : ''}>${icon('refresh', isLoadingModels ? 'spin' : '')}<span>拉取模型</span></button>
+                <button class="btn btn-sm" data-action="test" data-ch="${esc(id)}" ${state.busy ? 'disabled' : ''}>${icon('plug')}<span>测试连通</span></button>
+                ${!isBuiltin ? `<button class="btn btn-sm btn-danger-subtle" data-action="remove" data-ch="${esc(id)}">${icon('trash')}<span>删除</span></button>` : ''}
               </div>
             </div>
             <div class="grid-2">
               <label class="field">
-                <span>Base URL</span>
+                <span class="field-label">Base URL</span>
                 <input type="text" data-bind="ch-url" data-ch="${esc(id)}" value="${esc(ch.baseUrl || '')}" placeholder="https://llmapi.paratera.com/v1" />
               </label>
               <label class="field">
-                <span>API Key</span>
-                <input type="password" data-bind="ch-key" data-ch="${esc(id)}" value="${esc(state.draftKeys[id] || '')}" placeholder="${ch.hasApiKey ? '已保存，输入新密钥可覆盖' : '填入你的 API Key'}" />
+                <span class="field-label">API Key</span>
+                <div class="input-group">
+                  <input type="${showKey ? 'text' : 'password'}" data-bind="ch-key" data-ch="${esc(id)}" value="${esc(state.draftKeys[id] || '')}" placeholder="${ch.hasApiKey ? '已保存，输入新密钥可覆盖' : '填入 API Key'}" />
+                  <button type="button" class="btn btn-sm btn-icon" data-action="toggle-key" data-ch="${esc(id)}" title="${showKey ? '隐藏密钥' : '显示密钥'}">${icon(showKey ? 'eyeOff' : 'eye')}</button>
+                </div>
               </label>
             </div>
             ${ch.hasApiKey && ch.apiKeySource === 'settings' ? `
@@ -1139,16 +1188,17 @@ function render() {
 
       if (ch.type === 'antigravity-native') {
         return `
-          <div class="card">
-            <div class="card-head" style="margin-bottom:0">
+          <div class="card card-compact">
+            <div class="card-head" style="margin-bottom:${errHtml || testHtml ? '8px' : '0'}">
               <div class="head-left">
                 <strong>${esc(ch.label || id)}</strong>
                 <code class="tag">${esc(id)}</code>
+                <span class="badge badge-host">宿主原生</span>
                 ${modelsBadge}
               </div>
               <div class="actions">
-                <button class="btn btn-sm" data-action="fetch-models" data-ch="${esc(id)}" ${state.busy || isLoadingModels ? 'disabled' : ''}>刷新模型</button>
-                <button class="btn btn-sm" data-action="test" data-ch="${esc(id)}" ${state.busy ? 'disabled' : ''}>检测状态</button>
+                <button class="btn btn-sm" data-action="fetch-models" data-ch="${esc(id)}" ${state.busy || isLoadingModels ? 'disabled' : ''}>${icon('refresh', isLoadingModels ? 'spin' : '')}<span>刷新模型</span></button>
+                <button class="btn btn-sm" data-action="test" data-ch="${esc(id)}" ${state.busy ? 'disabled' : ''}>${icon('plug')}<span>检测状态</span></button>
               </div>
             </div>
             ${errHtml}
@@ -1167,19 +1217,19 @@ function render() {
               ${modelsBadge}
             </div>
             <div class="actions">
-              <button class="btn btn-sm" data-action="fetch-models" data-ch="${esc(id)}" ${state.busy || isLoadingModels ? 'disabled' : ''}>刷新模型</button>
-              <button class="btn btn-sm" data-action="test" data-ch="${esc(id)}" ${state.busy ? 'disabled' : ''}>检测登录</button>
+              <button class="btn btn-sm" data-action="fetch-models" data-ch="${esc(id)}" ${state.busy || isLoadingModels ? 'disabled' : ''}>${icon('refresh', isLoadingModels ? 'spin' : '')}<span>刷新模型</span></button>
+              <button class="btn btn-sm" data-action="test" data-ch="${esc(id)}" ${state.busy ? 'disabled' : ''}>${icon('plug')}<span>检测登录</span></button>
             </div>
           </div>
           <div class="grid-2">
             <label class="field">
-              <span>推理强度 (reasoningEffort)</span>
+              <span class="field-label">默认推理深度 (reasoningEffort)</span>
               <select data-bind="ch-effort" data-ch="${esc(id)}">
                 ${['low', 'medium', 'high', 'xhigh', 'max'].map((e) => `<option value="${e}" ${ch.reasoningEffort === e ? 'selected' : ''}>${e}</option>`).join('')}
               </select>
             </label>
             <label class="field">
-              <span>Codex 路径（可选，默认自动检测）</span>
+              <span class="field-label">Codex 路径（可选，留空自动检测）</span>
               <input type="text" data-bind="ch-codex" data-ch="${esc(id)}" value="${esc(ch.codexPath || '')}" placeholder="留空自动查找 codex / codex.cmd" />
             </label>
           </div>
@@ -1191,17 +1241,38 @@ function render() {
     .join('');
 
   const presetsHtml = CHANNEL_PRESETS.map(
-    (p) => `<button type="button" class="btn btn-sm" data-preset="${esc(p.id)}">${esc(p.label)}</button>`
+    (p) => `<button type="button" class="chip-btn" data-preset="${esc(p.id)}">${esc(p.label)}</button>`
   ).join('');
 
   const stagesHtml = PIPELINE_STAGES.map((stage) => {
+    if (stage.kind === 'host') {
+      const r = stage.roles[0];
+      return `
+        <div class="stage-group">
+          <div class="stage-head">
+            <span class="stage-pill stage-pill-host">${esc(stage.badge)}</span>
+            <span class="stage-title">${esc(stage.title)}</span>
+            <span class="stage-desc">${esc(stage.desc)}</span>
+          </div>
+          <div class="role-card role-card-host">
+            <div class="role-card-head" style="margin-bottom:4px">
+              <div class="head-left">
+                <span class="role-name">${esc(r.name)}</span>
+                <code class="tag">${esc(r.key)}</code>
+              </div>
+              <span class="badge badge-muted">跟随当前对话模型</span>
+            </div>
+            <div class="role-duty" style="margin-bottom:0">${esc(stage.hostTip || r.duty)}</div>
+          </div>
+        </div>
+      `;
+    }
+
     const cardsHtml = stage.roles
       .map((r) => {
-        const isHost = stage.kind === 'host';
-        const store = isHost ? state.hostRoles : state.roles;
-        const cur = store[r.key] || { channel: r.defaultChannel, model: r.defaultModel };
+        const cur = state.roles[r.key] || { channel: r.defaultChannel, model: r.defaultModel };
         const isCustom = cur.channel !== r.defaultChannel || cur.model !== r.defaultModel;
-        const chOptions = channelIds
+        const chOptions = callableChannelIds
           .map(
             (cid) =>
               `<option value="${esc(cid)}" ${cur.channel === cid ? 'selected' : ''}>${esc(state.channels[cid]?.label || cid)}</option>`
@@ -1209,14 +1280,14 @@ function render() {
           .join('');
         const isManual = Boolean(state.customInputMode[r.key]);
         const modelSelectHtml = isManual
-          ? `<div class="inline-custom">
-               <input type="text" data-bind="role-model-input" data-scope="${isHost ? 'host' : 'mcp'}" data-role="${esc(r.key)}" value="${esc(cur.model || '')}" placeholder="输入任意模型 ID" />
+          ? `<div class="input-group">
+               <input type="text" data-bind="role-model-input" data-scope="mcp" data-role="${esc(r.key)}" value="${esc(cur.model || '')}" placeholder="输入任意模型 ID" />
                <button type="button" class="btn btn-sm" data-action="back-to-select" data-role="${esc(r.key)}">列表</button>
              </div>`
-          : `<select data-bind="role-model-select" data-scope="${isHost ? 'host' : 'mcp'}" data-role="${esc(r.key)}">${buildModelOptionsHtml(cur.channel, cur.model)}</select>`;
+          : `<select data-bind="role-model-select" data-scope="mcp" data-role="${esc(r.key)}">${buildModelOptionsHtml(cur.channel, cur.model)}</select>`;
 
         return `
-          <div class="role-card ${isHost ? 'role-card-host' : ''}">
+          <div class="role-card">
             <div class="role-card-head">
               <div class="head-left">
                 <span class="role-name">${esc(r.name)}</span>
@@ -1227,11 +1298,11 @@ function render() {
             <div class="role-duty">${esc(r.duty)}</div>
             <div class="grid-2">
               <label class="field">
-                <span>渠道</span>
-                <select data-bind="role-ch" data-scope="${isHost ? 'host' : 'mcp'}" data-role="${esc(r.key)}">${chOptions}</select>
+                <span class="field-label">渠道</span>
+                <select data-bind="role-ch" data-scope="mcp" data-role="${esc(r.key)}">${chOptions}</select>
               </label>
               <label class="field">
-                <span>模型</span>
+                <span class="field-label">模型</span>
                 ${modelSelectHtml}
               </label>
             </div>
@@ -1243,77 +1314,122 @@ function render() {
     return `
       <div class="stage-group">
         <div class="stage-head">
-          <span class="stage-pill ${stage.kind === 'host' ? 'stage-pill-host' : ''}">${esc(stage.badge)}</span>
+          <span class="stage-pill">${esc(stage.badge)}</span>
           <span class="stage-title">${esc(stage.title)}</span>
+          <span class="stage-desc">${esc(stage.desc)}</span>
         </div>
-        <div class="role-cards">${cardsHtml}</div>
+        <div class="role-grid">${cardsHtml}</div>
       </div>
     `;
   }).join('');
 
+  return `
+    <details class="card card-compact help-box" id="details-help" ${state.uiOpen.help ? 'open' : ''}>
+      <summary>${icon('info')}<span>快速上手说明</span></summary>
+      <ol class="help-list">
+        <li>在下方填入外部执行渠道的 API Key（默认 Paratera），点击右上角「保存配置」并测试连通。</li>
+        <li>在左侧对话中切好模型直接提需求，计划锁定后「运行看板」会自动同步进度与产物。</li>
+      </ol>
+    </details>
+    <section class="sec">
+      <div class="sec-head">
+        <h2>1. 外部执行与审查渠道</h2>
+        <span class="meta-text">${callableChannelIds.length} 个渠道</span>
+      </div>
+      ${channelsHtml}
+      <details class="card add-box" id="details-add-ch" ${state.uiOpen.addChannel ? 'open' : ''}>
+        <summary>${icon('plus')}<span>添加自定义 OpenAI 兼容渠道</span></summary>
+        <div class="preset-row">
+          <span class="preset-label">快捷预设：</span>
+          ${presetsHtml}
+        </div>
+        <div class="grid-2" style="margin-top:10px">
+          <label class="field"><span class="field-label">渠道 ID</span><input id="new-ch-id" placeholder="例如 openrouter" /></label>
+          <label class="field"><span class="field-label">显示名称</span><input id="new-ch-label" placeholder="例如 OpenRouter" /></label>
+          <label class="field"><span class="field-label">Base URL</span><input id="new-ch-url" placeholder="https://openrouter.ai/api/v1" /></label>
+          <label class="field"><span class="field-label">API Key</span><input id="new-ch-key" type="password" placeholder="sk-..." /></label>
+        </div>
+        <div style="margin-top:10px"><button class="btn btn-sm btn-primary" id="btn-add-ch">${icon('plus')}<span>添加到渠道列表</span></button></div>
+      </details>
+    </section>
+    <section class="sec">
+      <div class="sec-head">
+        <h2>2. 各环节模型分配</h2>
+        <span class="meta-text">Stage 1 / 4 跟随对话模型，Stage 2 / 3 在此配置</span>
+      </div>
+      ${stagesHtml}
+    </section>
+  `;
+}
+
+function render() {
+  const root = document.getElementById('app');
+  if (!root) return;
+
+  const channelIds = Object.keys(state.channels);
+  const hasActiveRun = Boolean(state.dashRun && state.dashRun.isActive && state.dashRun.stage !== 'CLOSED');
+
+  const bannerIcon = state.banner?.type === 'success' ? 'checkCircle' : state.banner?.type === 'error' ? 'alert' : 'info';
+  const bannerHtml = state.banner
+    ? `
+      <div class="banner banner-${esc(state.banner.type)}" role="status">
+        <div class="banner-body">${icon(bannerIcon)}<span>${esc(state.banner.text)}</span></div>
+        <button type="button" class="banner-close" id="btn-dismiss-banner" title="关闭提示">${icon('x')}</button>
+      </div>
+    `
+    : '';
+
   const headerActionsHtml =
     state.activeTab === 'dashboard'
       ? `
-        <label class="check-row" style="margin:0">
+        <label class="toggle-chip" title="每 3.5 秒静默同步状态（输入时不打断）">
           <input type="checkbox" id="chk-auto-refresh" ${state.dashAutoRefresh ? 'checked' : ''} />
-          <span>自动刷新</span>
+          <span>自动同步</span>
         </label>
-        <button class="btn" id="btn-dash-refresh" ${state.dashLoading ? 'disabled' : ''}>${state.dashLoading ? '刷新中...' : '立即刷新'}</button>
+        <button class="btn btn-sm" id="btn-dash-refresh" ${state.dashLoading ? 'disabled' : ''}>${icon('refresh', state.dashLoading ? 'spin' : '')}<span>${state.dashLoading ? '刷新中' : '刷新'}</span></button>
       `
       : `
-        <button class="btn" id="btn-reset" ${state.busy ? 'disabled' : ''}>恢复默认</button>
-        <button class="btn btn-primary" id="btn-save" ${state.busy ? 'disabled' : ''}>${state.busy ? '保存中...' : '保存配置'}</button>
+        <button class="btn btn-sm" id="btn-reset" ${state.busy ? 'disabled' : ''}>${icon('rotate')}<span>恢复默认</span></button>
+        <button class="btn btn-sm btn-primary ${state.settingsDirty ? 'btn-dirty' : ''}" id="btn-save" ${state.busy ? 'disabled' : ''}>${icon('save')}<span>${state.busy ? '保存中...' : state.settingsDirty ? '保存配置 *' : '保存配置'}</span></button>
       `;
 
-  const bodyHtml =
-    state.activeTab === 'dashboard'
-      ? renderDashboardHtml()
-      : `
-        <details class="card help-box">
-          <summary>怎么用</summary>
-          <ol class="help-list">
-            <li>在下方填入 API Key（默认 Paratera），点击“保存配置”并测试连通。</li>
-            <li>回到对话直接提需求即可；复杂任务会先和你对齐方案，锁定后可在“运行看板”实时查看四阶段进度并随时人工介入。</li>
-          </ol>
-        </details>
-        <section class="sec">
-          <h2>1. 渠道与 API Key</h2>
-          ${channelsHtml}
-          <details class="card add-box">
-            <summary>+ 添加自定义渠道</summary>
-            <div class="preset-row">
-              <span class="preset-label">预设：</span>
-              ${presetsHtml}
-            </div>
-            <div class="grid-2" style="margin-top:10px">
-              <label class="field"><span>渠道 ID</span><input id="new-ch-id" placeholder="例如 openrouter" /></label>
-              <label class="field"><span>显示名称</span><input id="new-ch-label" placeholder="例如 OpenRouter" /></label>
-              <label class="field"><span>Base URL</span><input id="new-ch-url" placeholder="https://openrouter.ai/api/v1" /></label>
-              <label class="field"><span>API Key</span><input id="new-ch-key" type="password" placeholder="sk-..." /></label>
-            </div>
-            <div style="margin-top:10px"><button class="btn btn-sm" id="btn-add-ch">添加到列表</button></div>
-          </details>
-        </section>
-        <section class="sec">
-          <h2>2. 各环节模型分配</h2>
-          ${stagesHtml}
-        </section>
-      `;
+  const bodyHtml = state.activeTab === 'dashboard' ? renderDashboardHtml() : renderSettingsHtml();
 
   root.innerHTML = `
     <header class="topbar">
-      <div class="head-left">
-        <h1>Formation Console</h1>
-        <div class="tab-bar">
-          <button type="button" class="tab-btn ${state.activeTab === 'dashboard' ? 'tab-active' : ''}" data-tab="dashboard">运行看板</button>
-          <button type="button" class="tab-btn ${state.activeTab === 'settings' ? 'tab-active' : ''}" data-tab="settings">渠道与模型设置</button>
+      <div class="topbar-inner">
+        <div class="head-left">
+          <div class="brand">
+            <span class="brand-mark">${icon('layers')}</span>
+            <h1>Formation Console</h1>
+          </div>
+          <div class="tab-bar" role="tablist">
+            <button type="button" role="tab" class="tab-btn ${state.activeTab === 'dashboard' ? 'tab-active' : ''}" data-tab="dashboard">
+              ${icon('activity')}
+              <span>运行看板</span>
+              ${hasActiveRun ? '<span class="tab-dot tab-dot-live" title="存在活跃编队"></span>' : ''}
+            </button>
+            <button type="button" role="tab" class="tab-btn ${state.activeTab === 'settings' ? 'tab-active' : ''}" data-tab="settings">
+              ${icon('sliders')}
+              <span>渠道与模型</span>
+              ${state.settingsDirty ? '<span class="tab-dot tab-dot-warn" title="有未保存更改"></span>' : ''}
+            </button>
+          </div>
         </div>
+        <div class="actions">${headerActionsHtml}</div>
       </div>
-      <div class="actions">${headerActionsHtml}</div>
     </header>
-    ${bannerHtml}
-    ${bodyHtml}
+    <main class="shell">
+      ${bannerHtml}
+      ${bodyHtml}
+    </main>
   `;
+
+  // Bind common listeners
+  document.getElementById('btn-dismiss-banner')?.addEventListener('click', () => {
+    state.banner = null;
+    render();
+  });
 
   root.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1324,62 +1440,71 @@ function render() {
     });
   });
 
+  // Persistent details open states
+  document.getElementById('details-help')?.addEventListener('toggle', (e) => {
+    state.uiOpen.help = e.target.open;
+  });
+  document.getElementById('details-add-ch')?.addEventListener('toggle', (e) => {
+    state.uiOpen.addChannel = e.target.open;
+  });
+
+  // Dashboard listeners
   document.getElementById('chk-auto-refresh')?.addEventListener('change', (e) => {
     state.dashAutoRefresh = e.target.checked;
     syncPolling();
   });
   document.getElementById('btn-dash-refresh')?.addEventListener('click', () => refreshDashboard(false));
   document.getElementById('btn-dash-pick')?.addEventListener('click', pickFolder);
-  document.getElementById('btn-draft-plan')?.addEventListener('click', draftNewPlan);
-  document.getElementById('btn-send-chat')?.addEventListener('click', sendGoalToChat);
-  document.getElementById('btn-draft-clear')?.addEventListener('click', () => {
-    state.launchDraft = null;
-    render();
-  });
-  document.getElementById('btn-lock-only')?.addEventListener('click', () => lockDraftedPlan(false));
-  document.getElementById('btn-lock-and-run')?.addEventListener('click', () => lockDraftedPlan(true));
-  document.getElementById('launch-goal-input')?.addEventListener('input', (e) => {
-    state.launchGoal = e.target.value;
-  });
-  document.getElementById('launch-outputs-input')?.addEventListener('input', (e) => {
-    state.launchOutputs = e.target.value;
-  });
-  document.getElementById('draft-reports-input')?.addEventListener('input', (e) => {
-    state.launchDraftReports = e.target.value;
-  });
-  document.getElementById('draft-apply-input')?.addEventListener('input', (e) => {
-    state.launchDraftApply = e.target.value;
-  });
-  document.getElementById('draft-json-input')?.addEventListener('input', (e) => {
-    state.launchDraftJson = e.target.value;
-  });
-  document.getElementById('btn-dash-load')?.addEventListener('click', () => {
+
+  const loadWorkspaceFromInput = () => {
     const val = document.getElementById('dash-ws-input')?.value?.trim() || '';
     state.dashWorkspace = val;
     state.dashWorkspaceInput = val;
     state.dashSelectedRunId = '';
+    state.dashShowArchived = false;
     state.dashArtifactPreview = null;
     refreshDashboard(false);
-  });
-  document.getElementById('dash-ws-input')?.addEventListener('input', (e) => {
+  };
+  document.getElementById('btn-dash-load')?.addEventListener('click', loadWorkspaceFromInput);
+  const wsInput = document.getElementById('dash-ws-input');
+  wsInput?.addEventListener('input', (e) => {
     state.dashWorkspaceInput = e.target.value;
   });
+  wsInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      loadWorkspaceFromInput();
+    }
+  });
+
   document.getElementById('dash-ws-select')?.addEventListener('change', (e) => {
     if (!e.target.value) return;
     state.dashWorkspace = e.target.value;
     state.dashWorkspaceInput = e.target.value;
     state.dashSelectedRunId = '';
+    state.dashShowArchived = false;
     state.dashArtifactPreview = null;
     refreshDashboard(false);
   });
   document.getElementById('dash-run-select')?.addEventListener('change', (e) => {
     state.dashSelectedRunId = e.target.value;
+    state.dashShowArchived = true;
     state.dashArtifactPreview = null;
     refreshDashboard(false);
+  });
+  document.getElementById('btn-expand-archived')?.addEventListener('click', () => {
+    state.dashShowArchived = true;
+    render();
+  });
+  document.getElementById('btn-collapse-archived')?.addEventListener('click', () => {
+    state.dashShowArchived = false;
+    state.dashArtifactPreview = null;
+    render();
   });
   document.getElementById('dash-effort-select')?.addEventListener('change', (e) => {
     state.dashReviewEffort = e.target.value;
   });
+  document.getElementById('btn-copy-preview')?.addEventListener('click', copyPreviewContent);
   document.getElementById('btn-close-preview')?.addEventListener('click', () => {
     state.dashArtifactPreview = null;
     render();
@@ -1393,6 +1518,7 @@ function render() {
   root.querySelectorAll('[data-repair-check]').forEach((el) => {
     el.addEventListener('change', () => {
       state.dashRepairChecked[el.dataset.repairCheck] = el.checked;
+      render();
     });
   });
   root.querySelectorAll('[data-repair-text]').forEach((el) => {
@@ -1401,6 +1527,7 @@ function render() {
     });
   });
 
+  // Settings listeners
   document.getElementById('btn-save')?.addEventListener('click', () => saveAll(false));
   document.getElementById('btn-reset')?.addEventListener('click', () => saveAll(true));
   document.getElementById('btn-add-ch')?.addEventListener('click', addCustomChannel);
@@ -1417,6 +1544,13 @@ function render() {
   root.querySelectorAll('[data-action="remove"]').forEach((btn) => {
     btn.addEventListener('click', () => removeCustomChannel(btn.dataset.ch));
   });
+  root.querySelectorAll('[data-action="toggle-key"]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.ch;
+      state.keyVisible[id] = !state.keyVisible[id];
+      render();
+    });
+  });
   root.querySelectorAll('[data-action="back-to-select"]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.customInputMode[btn.dataset.role] = false;
@@ -1424,19 +1558,34 @@ function render() {
     });
   });
   root.querySelectorAll('[data-bind="ch-url"]').forEach((el) => {
-    el.addEventListener('input', () => { state.channels[el.dataset.ch].baseUrl = el.value; });
+    el.addEventListener('input', () => {
+      state.channels[el.dataset.ch].baseUrl = el.value;
+      markSettingsDirty();
+    });
   });
   root.querySelectorAll('[data-bind="ch-key"]').forEach((el) => {
-    el.addEventListener('input', () => { state.draftKeys[el.dataset.ch] = el.value; });
+    el.addEventListener('input', () => {
+      state.draftKeys[el.dataset.ch] = el.value;
+      markSettingsDirty();
+    });
   });
   root.querySelectorAll('[data-bind="ch-clear"]').forEach((el) => {
-    el.addEventListener('change', () => { state.clearKeys[el.dataset.ch] = el.checked; });
+    el.addEventListener('change', () => {
+      state.clearKeys[el.dataset.ch] = el.checked;
+      markSettingsDirty();
+    });
   });
   root.querySelectorAll('[data-bind="ch-effort"]').forEach((el) => {
-    el.addEventListener('change', () => { state.channels[el.dataset.ch].reasoningEffort = el.value; });
+    el.addEventListener('change', () => {
+      state.channels[el.dataset.ch].reasoningEffort = el.value;
+      markSettingsDirty();
+    });
   });
   root.querySelectorAll('[data-bind="ch-codex"]').forEach((el) => {
-    el.addEventListener('input', () => { state.channels[el.dataset.ch].codexPath = el.value; });
+    el.addEventListener('input', () => {
+      state.channels[el.dataset.ch].codexPath = el.value;
+      markSettingsDirty();
+    });
   });
   root.querySelectorAll('[data-bind="role-ch"]').forEach((el) => {
     el.addEventListener('change', () => {
@@ -1453,8 +1602,14 @@ function render() {
         }
       }
       state.customInputMode[el.dataset.role] = false;
+      state.settingsDirty = true;
       render();
-      if (!state.channelModels[nextCh] && (state.channels[nextCh]?.hasApiKey || state.channels[nextCh]?.type === 'openai-codex-cli' || state.channels[nextCh]?.type === 'antigravity-native')) {
+      if (
+        !state.channelModels[nextCh] &&
+        (state.channels[nextCh]?.hasApiKey ||
+          state.channels[nextCh]?.type === 'openai-codex-cli' ||
+          state.channels[nextCh]?.type === 'antigravity-native')
+      ) {
         fetchModelsForChannel(nextCh, true);
       }
     });
@@ -1469,6 +1624,7 @@ function render() {
       const store = el.dataset.scope === 'host' ? state.hostRoles : state.roles;
       if (!store[el.dataset.role]) store[el.dataset.role] = { channel: channelIds[0] || 'paratera', model: el.value };
       else store[el.dataset.role].model = el.value;
+      state.settingsDirty = true;
       render();
     });
   });
@@ -1477,9 +1633,18 @@ function render() {
       const store = el.dataset.scope === 'host' ? state.hostRoles : state.roles;
       if (!store[el.dataset.role]) store[el.dataset.role] = { channel: channelIds[0] || 'paratera', model: el.value };
       else store[el.dataset.role].model = el.value;
+      markSettingsDirty();
     });
   });
 }
+
+// Escape key closes artifact preview
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && state.dashArtifactPreview) {
+    state.dashArtifactPreview = null;
+    render();
+  }
+});
 
 // Register handlers BEFORE connect() per MCP Apps spec
 app.ontoolresult = (result) => {
@@ -1495,8 +1660,6 @@ app.onhostcontextchanged = (ctx) => {
 async function boot() {
   render();
   await app.connect();
-  const caps = typeof app.getHostCapabilities === 'function' ? app.getHostCapabilities() : null;
-  state.hostCanMessage = Boolean(caps?.message);
   const ctx = app.getHostContext();
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);

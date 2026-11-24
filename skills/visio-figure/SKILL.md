@@ -99,9 +99,9 @@ PowerShell 变量名大小写不敏感，`$band` 和 `$BAND` 是同一个变量�
 
 主题改不了。`ThemeIndex` 0 到 30 都能设，导出字节完全一样，形状一直保留 `FillForegnd = THEMEVAL()`。配色只能逐个形状写死。
 
-## 素材库
+## 素材库（可选）
 
-`D:\PhD\商飞\_visio_stencils`，103 MB，是 bhdicaire/visioStencils 的稀疏检出，只拉了 `Stencils\Methodologies`、`Stencils\IT Generic`、`Templates\Methodologies`。BPMN 2、ArchiMate 3、C4 都在 `Methodologies` 里。
+如需扩展模具，可将 `bhdicaire/visioStencils` 稀疏检出到本地目录（例如 `<workspace>\_visio_stencils`），只拉取 `Stencils\Methodologies`、`Stencils\IT Generic`、`Templates\Methodologies`（约 103 MB，含 BPMN 2、ArchiMate 3、C4）。
 
 ```powershell
 $st = $app.Documents.OpenEx($path, 64)   # 64 = 只读
@@ -113,4 +113,16 @@ $shp = $pg.Drop($m, $x * $SC, $y * $SC)
 
 ## 验收
 
-用户认的是这个观感，改版式的时候盯住三件事：字占图宽 4.8% 上下、标题比正文大一级、四边留白对称。这三条一破就等于重做。
+用户认的是这个观感，改版式的时候盯住四件事：字占图宽 4.8% 上下、标题比正文大一级、四边留白对称、**图内零说明小字**。这四条一破就等于重做。
+
+## 硬红线：图内严禁说明小字
+
+- 框内只写核心名词或短语（尽量 ≤ 8 字），不塞多行解释、括号注释或英文副标题。
+- 禁止在图底加 `注：...`、图内加灰色小字说明、箭头上挂长句、角落贴装饰性角标。解释性内容全部写进正文或图题。
+
+## 复杂拓扑图分流（非三列分层图）
+
+`build.ps1` 的 JSON 模板只适合“分层框图 / 系统总体组成图”。遇到**闭环反馈、分支汇聚、跨层调用、泳道图**等复杂拓扑，禁止硬塞进三列模板：
+
+- **需交付 `.vsdx`（如项目报告流程图）**：按同一套 em 字号比例与配色常量写专用 Visio COM 脚本（或生成基础节点后在 Visio 中手动微调关键连线），同样过 `measure.py` 验留白与居中。
+- **不强制 `.vsdx`（如论文/方案草图）**：改用纯矢量 SVG（严格对齐网格、正交圆角折线、≤ 3 个低饱和专业色、图内零说明小字），高清渲染为 600 dpi PNG + 矢量 PDF。
