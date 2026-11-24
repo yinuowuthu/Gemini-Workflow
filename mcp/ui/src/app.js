@@ -4,13 +4,32 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const ROLE_META = [
-  { key: 'code', label: 'Stage 2 · 代码与数据 (code)', hint: '默认：paratera / DeepSeek-V4.1-Flash-1017' },
-  { key: 'write', label: '写作节点 (write)', hint: '默认：paratera / Kimi-K3.1-Pro' },
-  { key: 'research', label: '资料分析节点 (research)', hint: '默认：paratera / Kimi-K3.1-Pro' },
-  { key: 'figure', label: '图表与视觉节点 (figure)', hint: '默认：openai-codex-cli / gpt-6.2-sol' },
-  { key: 'review', label: 'Stage 3 · 独立审查 (review)', hint: '默认：openai-codex-cli / gpt-6.2-sol（也可切到任意 API 渠道）' },
+const STAGE_GROUPS = [
+  {
+    badge: 'Stage 2',
+    title: '执行阶段节点',
+    desc: '负责代码实现、写作起草与资料分析（零工具隔离运行）',
+    roles: [
+      { key: 'code', name: '代码与数据', defaultChannel: 'paratera', defaultModel: 'DeepSeek-V4.1-Flash-1017' },
+      { key: 'write', name: '写作节点', defaultChannel: 'paratera', defaultModel: 'Kimi-K3.1-Pro' },
+      { key: 'research', name: '资料分析', defaultChannel: 'paratera', defaultModel: 'Kimi-K3.1-Pro' },
+    ],
+  },
+  {
+    badge: 'Stage 3',
+    title: '独立审查与审图',
+    desc: '只读核验产物并签发 REVIEW_PASSED 闸门（支持 Codex CLI 或任意 API 渠道）',
+    roles: [
+      { key: 'review', name: '独立 Review', defaultChannel: 'openai-codex-cli', defaultModel: 'gpt-6.2-sol' },
+      { key: 'figure', name: '图表与视觉', defaultChannel: 'openai-codex-cli', defaultModel: 'gpt-6.2-sol' },
+    ],
+  },
 ];
+
+const MODEL_SUGGESTIONS = {
+  paratera: ['DeepSeek-V4.1-Flash-1017', 'Kimi-K3.1-Pro'],
+  'openai-codex-cli': ['gpt-6.2-sol', 'gpt-6-astra', 'gpt-5.6-sol'],
+};
 
 const app = new App({ name: 'Formation Settings', version: '1.1.0' }, {});
 
@@ -133,7 +152,6 @@ async function testChannel(channelId) {
   state.testResults[channelId] = { loading: true };
   render();
   try {
-    // Save unsaved draft key or baseUrl first so test uses latest inputs
     const ch = state.channels[channelId];
     if (state.draftKeys[channelId]?.trim() || state.clearKeys[channelId]) {
       await saveAll(false);
@@ -241,12 +259,12 @@ function render() {
 
       if (ch.type === 'openai-compatible') {
         const keyBadge = ch.hasApiKey
-          ? `<span class="badge badge-ok">已配置 (${esc(ch.apiKeySource)}: ${esc(ch.apiKeyPreview)})</span>`
-          : `<span class="badge badge-warn">未配置 API Key</span>`;
+          ? `<span class="badge badge-ok">已配置 · ${esc(ch.apiKeyPreview || ch.apiKeySource)}</span>`
+          : `<span class="badge badge-warn">未配置 Key</span>`;
         return `
           <div class="card">
             <div class="card-head">
-              <div>
+              <div class="head-left">
                 <strong>${esc(ch.label || id)}</strong>
                 <code class="tag">${esc(id)}</code>
                 ${keyBadge}
@@ -280,13 +298,13 @@ function render() {
       return `
         <div class="card">
           <div class="card-head">
-            <div>
+            <div class="head-left">
               <strong>${esc(ch.label || id)}</strong>
               <code class="tag">${esc(id)}</code>
-              <span class="badge badge-info">本机 Codex CLI 只读沙箱</span>
+              <span class="badge badge-info">只读沙箱</span>
             </div>
             <div class="actions">
-              <button class="btn btn-sm" data-action="test" data-ch="${esc(id)}" ${state.busy ? 'disabled' : ''}>检测登录状态</button>
+              <button class="btn btn-sm" data-action="test" data-ch="${esc(id)}" ${state.busy ? 'disabled' : ''}>检测登录</button>
             </div>
           </div>
           <div class="grid-2">
@@ -297,7 +315,7 @@ function render() {
               </select>
             </label>
             <label class="field">
-              <span>自定义 Codex 路径（可选，默认自动检测）</span>
+              <span>Codex 路径（可选，默认自动检测）</span>
               <input type="text" data-bind="ch-codex" data-ch="${esc(id)}" value="${esc(ch.codexPath || '')}" placeholder="留空自动查找 codex / codex.cmd" />
             </label>
           </div>
@@ -307,32 +325,71 @@ function render() {
     })
     .join('');
 
-  const rolesHtml = ROLE_META.map((r) => {
-    const cur = state.roles[r.key] || { channel: channelIds[0] || 'paratera', model: '' };
-    const options = channelIds
-      .map((cid) => `<option value="${esc(cid)}" ${cur.channel === cid ? 'selected' : ''}>${esc(state.channels[cid]?.label || cid)} (${esc(cid)})</option>`)
+  const datalistsHtml = Object.entries(MODEL_SUGGESTIONS)
+    .map(
+      ([cid, list]) =>
+        `<datalist id="models-${esc(cid)}">${list.map((m) => `<option value="${esc(m)}"></option>`).join('')}</datalist>`
+    )
+    .join('');
+
+  const stagesHtml = STAGE_GROUPS.map((group) => {
+    const cardsHtml = group.roles
+      .map((r) => {
+        const cur = state.roles[r.key] || { channel: r.defaultChannel, model: r.defaultModel };
+        const isCustom = cur.channel !== r.defaultChannel || cur.model !== r.defaultModel;
+        const options = channelIds
+          .map(
+            (cid) =>
+              `<option value="${esc(cid)}" ${cur.channel === cid ? 'selected' : ''}>${esc(state.channels[cid]?.label || cid)}</option>`
+          )
+          .join('');
+        const listAttr = MODEL_SUGGESTIONS[cur.channel] ? `list="models-${esc(cur.channel)}"` : '';
+        return `
+          <div class="role-card">
+            <div class="role-card-head">
+              <div class="head-left">
+                <span class="role-name">${esc(r.name)}</span>
+                <code class="tag">${esc(r.key)}</code>
+              </div>
+              ${isCustom ? '<span class="badge badge-info">已自定义</span>' : '<span class="badge badge-muted">默认</span>'}
+            </div>
+            <div class="grid-2">
+              <label class="field">
+                <span>渠道</span>
+                <select data-bind="role-ch" data-role="${esc(r.key)}">${options}</select>
+              </label>
+              <label class="field">
+                <span>模型名称</span>
+                <input type="text" ${listAttr} data-bind="role-model" data-role="${esc(r.key)}" value="${esc(cur.model || '')}" placeholder="${esc(r.defaultModel)}" />
+              </label>
+            </div>
+          </div>
+        `;
+      })
       .join('');
+
     return `
-      <div class="role-row">
-        <div class="role-info">
-          <div class="role-title">${esc(r.label)}</div>
-          <div class="role-hint">${esc(r.hint)}</div>
+      <div class="stage-group">
+        <div class="stage-head">
+          <span class="stage-pill">${esc(group.badge)}</span>
+          <span class="stage-title">${esc(group.title)}</span>
+          <span class="stage-desc">${esc(group.desc)}</span>
         </div>
-        <select data-bind="role-ch" data-role="${esc(r.key)}">${options}</select>
-        <input type="text" data-bind="role-model" data-role="${esc(r.key)}" value="${esc(cur.model || '')}" placeholder="模型名称" />
+        <div class="role-cards">${cardsHtml}</div>
       </div>
     `;
   }).join('');
 
   root.innerHTML = `
+    ${datalistsHtml}
     <header class="topbar">
       <div>
-        <h1>Gemini Workflow · 编队渠道与模型配置</h1>
-        <p class="subtitle">密钥仅保存在本机 <code>${esc(state.settingsFile || 'PLUGIN_DATA/settings.json')}</code>，不进入对话上下文。</p>
+        <h1>Gemini Workflow · 渠道与模型配置</h1>
+        <p class="subtitle">本地保存至 <code>${esc(state.settingsFile || 'PLUGIN_DATA/settings.json')}</code>，密钥不进入模型上下文。</p>
       </div>
       <div class="actions">
         <button class="btn" id="btn-reset" ${state.busy ? 'disabled' : ''}>恢复默认</button>
-        <button class="btn btn-primary" id="btn-save" ${state.busy ? 'disabled' : ''}>${state.busy ? '处理中...' : '保存配置'}</button>
+        <button class="btn btn-primary" id="btn-save" ${state.busy ? 'disabled' : ''}>${state.busy ? '保存中...' : '保存配置'}</button>
       </div>
     </header>
     ${bannerHtml}
@@ -352,7 +409,7 @@ function render() {
     </section>
     <section class="sec">
       <h2>2. 各环节模型分配</h2>
-      <div class="card role-list">${rolesHtml}</div>
+      ${stagesHtml}
     </section>
   `;
 
@@ -385,6 +442,7 @@ function render() {
     el.addEventListener('change', () => {
       if (!state.roles[el.dataset.role]) state.roles[el.dataset.role] = { channel: el.value, model: '' };
       else state.roles[el.dataset.role].channel = el.value;
+      render();
     });
   });
   root.querySelectorAll('[data-bind="role-model"]').forEach((el) => {
