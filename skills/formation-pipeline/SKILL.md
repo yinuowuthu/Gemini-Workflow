@@ -65,8 +65,7 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
 
 ## 模型路由硬规则（不可覆盖）
 
-- `code` -> `paratera / DeepSeek-V4.1-Flash-1017`
-- `write` / `research` -> `paratera / Kimi-K3.1-Pro`（仅当需要由外部模型执行研究/写作节点时；正式终稿由 Antigravity 原生 Gemini 在 Stage 4 完成）
+- `code` / `write` / `research` -> `paratera / DeepSeek-V4.1-Flash-1017`（可在 Formation Settings 面板中自定义渠道与模型）
 - `figure` / `review` -> `openai-codex-cli / gpt-6.2-sol`（官方 `codex.cmd exec -s read-only`）
 
 ## 常见阻断与排查

@@ -67,8 +67,8 @@ export const DEFAULT_CHANNELS = Object.freeze({
 
 export const DEFAULT_ROLE_ASSIGNMENTS = Object.freeze({
   code: Object.freeze({ channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' }),
-  write: Object.freeze({ channel: 'paratera', model: 'Kimi-K3.1-Pro' }),
-  research: Object.freeze({ channel: 'paratera', model: 'Kimi-K3.1-Pro' }),
+  write: Object.freeze({ channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' }),
+  research: Object.freeze({ channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' }),
   figure: Object.freeze({ channel: 'openai-codex-cli', model: 'gpt-6.2-sol' }),
   review: Object.freeze({ channel: 'openai-codex-cli', model: 'gpt-6.2-sol' }),
 });
@@ -258,9 +258,13 @@ export function normalizeAndValidateSettings(raw, existing = null, env = process
   const rawHostRoles = input.hostRoles && typeof input.hostRoles === 'object' ? input.hostRoles : prev.hostRoles;
   for (const hr of HOST_ROLES) {
     const r = rawHostRoles?.[hr] || prev.hostRoles?.[hr] || defaults.hostRoles[hr];
+    const channel = String(r?.channel || '').trim() || 'antigravity-native';
+    if (!outChannels[channel]) {
+      throw cfgErr('EINVALIDCONFIG', `hostRole "${hr}" references unknown channel "${channel}"`);
+    }
     const model = String(r?.model || '').trim() || defaults.hostRoles[hr].model;
     outHostRoles[hr] = {
-      channel: 'antigravity-native',
+      channel,
       model: model.slice(0, 128),
     };
   }

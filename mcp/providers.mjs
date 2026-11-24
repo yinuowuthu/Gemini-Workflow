@@ -21,8 +21,8 @@ import {
 
 export const ROLE_ROUTES = Object.freeze({
   code: Object.freeze({ provider: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' }),
-  write: Object.freeze({ provider: 'paratera', model: 'Kimi-K3.1-Pro' }),
-  research: Object.freeze({ provider: 'paratera', model: 'Kimi-K3.1-Pro' }),
+  write: Object.freeze({ provider: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' }),
+  research: Object.freeze({ provider: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' }),
   figure: Object.freeze({ provider: 'openai-codex-cli', model: 'gpt-6.2-sol' }),
   review: Object.freeze({ provider: 'openai-codex-cli', model: 'gpt-6.2-sol' }),
 });

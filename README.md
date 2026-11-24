@@ -16,9 +16,10 @@
 
 | 角色 | 默认渠道 | 默认模型 | 说明 |
 | --- | --- | --- | --- |
-| `code` | `paratera` (`https://llmapi.paratera.com/v1`) | `DeepSeek-V4.1-Flash-1017` | Stage 2 代码与数据实现 |
-| `write` / `research` | `paratera` (`https://llmapi.paratera.com/v1`) | `Kimi-K3.1-Pro` | 写作与资料分析节点 |
-| `figure` / `review` | `openai-codex-cli` | `gpt-6.2-sol` | Stage 3 只读审查与视觉审图 |
+| `plan` (Stage 1) | `antigravity-native` | `Claude Opus 5.5 (High)` | Stage 1 规划与拆解 |
+| `code` / `write` / `research` (Stage 2) | `paratera` (`https://llmapi.paratera.com/v1`) | `DeepSeek-V4.1-Flash-1017` | Stage 2 代码、写作与资料分析 |
+| `figure` / `review` (Stage 3) | `openai-codex-cli` | `gpt-6.2-sol` | Stage 3 只读审查与视觉审图 |
+| `report` (Stage 4) | `antigravity-native` | `Gemini 4 Neon (High)` | Stage 4 报告撰写与交付 |
 
 > 以上所有环节均可在 **Formation Settings** 面板中切换为自己的渠道和模型（支持任意 OpenAI 兼容接口或本机 Codex CLI）。
 

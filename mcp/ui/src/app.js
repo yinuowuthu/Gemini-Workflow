@@ -15,7 +15,7 @@ const CHANNEL_PRESETS = [
 
 const RECOMMENDED_MODELS = {
   'antigravity-native': ['Claude Opus 5.5 (High)', 'Claude Sonnet 5.5 (High)', 'Gemini 4 Neon (High)', 'Gemini 4 Neon (Medium)'],
-  paratera: ['DeepSeek-V4.1-Flash-1017', 'Kimi-K3.1-Pro'],
+  paratera: ['DeepSeek-V4.1-Flash-1017', 'DeepSeek-V4.1-Flash', 'DeepSeek-V4-Pro-0813'],
   'openai-codex-cli': ['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-5.6-sol'],
 };
 
@@ -54,9 +54,9 @@ const PIPELINE_STAGES = [
     badge: 'Stage 1',
     kind: 'host',
     title: '规划与拆解（Lead）',
-    desc: '由 Antigravity 主会话直接执行 formation_plan_lock，不消耗外部 API Key（需在顶部模型选择器切到对应模型）',
+    desc: '负责拆解任务与锁定 formation_plan_lock（默认 Antigravity 原生，也可切换其他渠道）',
     roles: [
-      { key: 'plan', name: '规划主控', defaultModel: 'Claude Opus 5.5 (High)' },
+      { key: 'plan', name: '规划主控', defaultChannel: 'antigravity-native', defaultModel: 'Claude Opus 5.5 (High)' },
     ],
   },
   {
@@ -66,15 +66,15 @@ const PIPELINE_STAGES = [
     desc: '通过 formation_run 零工具隔离执行，每个角色可独立指定渠道与模型',
     roles: [
       { key: 'code', name: '代码与数据', defaultChannel: 'paratera', defaultModel: 'DeepSeek-V4.1-Flash-1017' },
-      { key: 'write', name: '写作节点', defaultChannel: 'paratera', defaultModel: 'Kimi-K3.1-Pro' },
-      { key: 'research', name: '资料分析', defaultChannel: 'paratera', defaultModel: 'Kimi-K3.1-Pro' },
+      { key: 'write', name: '写作节点', defaultChannel: 'paratera', defaultModel: 'DeepSeek-V4.1-Flash-1017' },
+      { key: 'research', name: '资料分析', defaultChannel: 'paratera', defaultModel: 'DeepSeek-V4.1-Flash-1017' },
     ],
   },
   {
     badge: 'Stage 3',
     kind: 'mcp',
     title: '独立审查与审图',
-    desc: '通过 formation_review 只读核验并签发 REVIEW_PASSED 闸门（默认 Codex CLI，也可切到任意 API 渠道）',
+    desc: '通过 formation_review 只读核验并签发 REVIEW_PASSED 闸门（默认 Codex CLI，也可切到任意渠道）',
     roles: [
       { key: 'review', name: '独立 Review', defaultChannel: 'openai-codex-cli', defaultModel: 'gpt-6.2-sol' },
       { key: 'figure', name: '图表与视觉', defaultChannel: 'openai-codex-cli', defaultModel: 'gpt-6.2-sol' },
@@ -84,9 +84,9 @@ const PIPELINE_STAGES = [
     badge: 'Stage 4',
     kind: 'host',
     title: '报告撰写与交付（Reporter）',
-    desc: 'Review 通过后由 Antigravity 原生模型 / gemini-reporter 子代理按写作规范出稿',
+    desc: 'Review 通过后撰写正式报告与交付（默认 Antigravity 原生，也可切换其他渠道）',
     roles: [
-      { key: 'report', name: '报告撰写', defaultModel: 'Gemini 4 Neon (High)' },
+      { key: 'report', name: '报告撰写', defaultChannel: 'antigravity-native', defaultModel: 'Gemini 4 Neon (High)' },
     ],
   },
 ];
@@ -535,35 +535,9 @@ function render() {
   const stagesHtml = PIPELINE_STAGES.map((stage) => {
     const cardsHtml = stage.roles
       .map((r) => {
-        if (stage.kind === 'host') {
-          const cur = state.hostRoles[r.key] || { channel: 'antigravity-native', model: r.defaultModel };
-          const nativeOptions = [...new Set([cur.model, ...state.nativeModels].filter(Boolean))]
-            .map((m) => `<option value="${esc(m)}" ${cur.model === m ? 'selected' : ''}>${esc(m)}</option>`)
-            .join('');
-          return `
-            <div class="role-card role-card-host">
-              <div class="role-card-head">
-                <div class="head-left">
-                  <span class="role-name">${esc(r.name)}</span>
-                  <code class="tag">${esc(r.key)}</code>
-                </div>
-                <span class="badge badge-host">Antigravity 原生</span>
-              </div>
-              <div class="grid-2">
-                <label class="field">
-                  <span>渠道</span>
-                  <input type="text" value="Antigravity 原生（无需 API Key）" disabled />
-                </label>
-                <label class="field">
-                  <span>推荐模型</span>
-                  <select data-bind="host-model" data-role="${esc(r.key)}">${nativeOptions}</select>
-                </label>
-              </div>
-            </div>
-          `;
-        }
-
-        const cur = state.roles[r.key] || { channel: r.defaultChannel, model: r.defaultModel };
+        const isHost = stage.kind === 'host';
+        const store = isHost ? state.hostRoles : state.roles;
+        const cur = store[r.key] || { channel: r.defaultChannel, model: r.defaultModel };
         const isCustom = cur.channel !== r.defaultChannel || cur.model !== r.defaultModel;
         const chOptions = channelIds
           .map(
@@ -574,13 +548,13 @@ function render() {
         const isManual = Boolean(state.customInputMode[r.key]);
         const modelSelectHtml = isManual
           ? `<div class="inline-custom">
-               <input type="text" data-bind="role-model-input" data-role="${esc(r.key)}" value="${esc(cur.model || '')}" placeholder="输入任意模型 ID" />
+               <input type="text" data-bind="role-model-input" data-scope="${isHost ? 'host' : 'mcp'}" data-role="${esc(r.key)}" value="${esc(cur.model || '')}" placeholder="输入任意模型 ID" />
                <button type="button" class="btn btn-sm" data-action="back-to-select" data-role="${esc(r.key)}">列表</button>
              </div>`
-          : `<select data-bind="role-model-select" data-role="${esc(r.key)}">${buildModelOptionsHtml(cur.channel, cur.model)}</select>`;
+          : `<select data-bind="role-model-select" data-scope="${isHost ? 'host' : 'mcp'}" data-role="${esc(r.key)}">${buildModelOptionsHtml(cur.channel, cur.model)}</select>`;
 
         return `
-          <div class="role-card">
+          <div class="role-card ${isHost ? 'role-card-host' : ''}">
             <div class="role-card-head">
               <div class="head-left">
                 <span class="role-name">${esc(r.name)}</span>
@@ -591,7 +565,7 @@ function render() {
             <div class="grid-2">
               <label class="field">
                 <span>渠道</span>
-                <select data-bind="role-ch" data-role="${esc(r.key)}">${chOptions}</select>
+                <select data-bind="role-ch" data-scope="${isHost ? 'host' : 'mcp'}" data-role="${esc(r.key)}">${chOptions}</select>
               </label>
               <label class="field">
                 <span>模型（实时待选列表）</span>
@@ -646,7 +620,7 @@ function render() {
       </details>
     </section>
     <section class="sec">
-      <h2>2. 四阶段模型分配（Claude · DeepSeek/Kimi · Codex · Gemini）</h2>
+      <h2>2. 四阶段模型分配（Claude · DeepSeek · Codex · Gemini）</h2>
       ${stagesHtml}
     </section>
   `;
@@ -688,26 +662,23 @@ function render() {
   root.querySelectorAll('[data-bind="ch-codex"]').forEach((el) => {
     el.addEventListener('input', () => { state.channels[el.dataset.ch].codexPath = el.value; });
   });
-  root.querySelectorAll('[data-bind="host-model"]').forEach((el) => {
-    el.addEventListener('change', () => {
-      state.hostRoles[el.dataset.role] = { channel: 'antigravity-native', model: el.value };
-    });
-  });
   root.querySelectorAll('[data-bind="role-ch"]').forEach((el) => {
     el.addEventListener('change', () => {
+      const store = el.dataset.scope === 'host' ? state.hostRoles : state.roles;
       const nextCh = el.value;
       const rec = RECOMMENDED_MODELS[nextCh] || state.channelModels[nextCh] || [];
-      if (!state.roles[el.dataset.role]) {
-        state.roles[el.dataset.role] = { channel: nextCh, model: rec[0] || '' };
+      if (!store[el.dataset.role]) {
+        store[el.dataset.role] = { channel: nextCh, model: rec[0] || '' };
       } else {
-        state.roles[el.dataset.role].channel = nextCh;
-        if (rec.length > 0 && !rec.includes(state.roles[el.dataset.role].model)) {
-          state.roles[el.dataset.role].model = rec[0];
+        store[el.dataset.role].channel = nextCh;
+        const known = new Set([...(RECOMMENDED_MODELS[nextCh] || []), ...(state.channelModels[nextCh] || [])]);
+        if (rec.length > 0 && !known.has(store[el.dataset.role].model)) {
+          store[el.dataset.role].model = rec[0];
         }
       }
       state.customInputMode[el.dataset.role] = false;
       render();
-      if (!state.channelModels[nextCh] && (state.channels[nextCh]?.hasApiKey || state.channels[nextCh]?.type === 'openai-codex-cli')) {
+      if (!state.channelModels[nextCh] && (state.channels[nextCh]?.hasApiKey || state.channels[nextCh]?.type === 'openai-codex-cli' || state.channels[nextCh]?.type === 'antigravity-native')) {
         fetchModelsForChannel(nextCh, true);
       }
     });
@@ -719,15 +690,17 @@ function render() {
         render();
         return;
       }
-      if (!state.roles[el.dataset.role]) state.roles[el.dataset.role] = { channel: channelIds[0] || 'paratera', model: el.value };
-      else state.roles[el.dataset.role].model = el.value;
+      const store = el.dataset.scope === 'host' ? state.hostRoles : state.roles;
+      if (!store[el.dataset.role]) store[el.dataset.role] = { channel: channelIds[0] || 'paratera', model: el.value };
+      else store[el.dataset.role].model = el.value;
       render();
     });
   });
   root.querySelectorAll('[data-bind="role-model-input"]').forEach((el) => {
     el.addEventListener('input', () => {
-      if (!state.roles[el.dataset.role]) state.roles[el.dataset.role] = { channel: channelIds[0] || 'paratera', model: el.value };
-      else state.roles[el.dataset.role].model = el.value;
+      const store = el.dataset.scope === 'host' ? state.hostRoles : state.roles;
+      if (!store[el.dataset.role]) store[el.dataset.role] = { channel: channelIds[0] || 'paratera', model: el.value };
+      else store[el.dataset.role].model = el.value;
     });
   });
 }
