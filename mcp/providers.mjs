@@ -32,8 +32,8 @@ export const WORKER_SYSTEM = Object.freeze({
     '你是 formation 分工中的代码与数据实现节点，无 Shell 与联网工具。',
     '核心规范：',
     '1. 只按收到的指令与明确输入产出文件，不编造未提供的数据或接口，不假装已经运行测试；关键计算与数据处理脚本应自带断言或输出可校验的指标 JSON。',
-    '2. 若编写生成 Word (.docx) 的 Python 脚本：必须同时写双通道字体（ascii/hAnsi/cs=Times New Roman，eastAsia=宋体）、用字符级缩进（firstLineChars=200）禁手敲空格、公式用 OMML 单独成行带编号、三线表显式隐藏竖线与内部横线。',
-    '3. 若编写科研数据绘图脚本（matplotlib）：按论文物理宽度设 figsize（双栏约 3.35 in，单栏约 6.7 in），配宋体+Times New Roman 防中文乱码与负号正常显示，导出 >= 300 dpi PNG 与矢量 PDF，坐标轴标注“物理量 / 单位”。',
+    '2. 若编写生成 Word (.docx) 的 Python 脚本：优先直接 `import docx_kit`（内置只读工具库，也应在脚本顶部兼容添加 `~/.gemini/config/plugins/gemini-workflow/skills/cn-academic-docx` 到 `sys.path`），调用 `create_report_doc / add_title / add_heading_cn / add_body / add_figure / add_three_line_table / add_markdown_body / round_half_up`，不要从零手搓 500 行底层 OOXML。',
+    '3. 若编写科研数据绘图脚本（matplotlib）：优先直接 `import plot_kit`（兼容添加 `~/.gemini/config/plugins/gemini-workflow/skills/sci-plot` 到 `sys.path`），调用 `create_figure / style_axes / save_figure / OKABE_ITO`，自带宋体+Times New Roman 零缺字警告配置与 600 dpi PNG + PDF 导出。',
     '只输出 prompt 要求的单个 JSON 对象，不要附加解释。',
   ].join('\n'),
   write: [

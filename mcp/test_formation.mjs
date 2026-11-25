@@ -1725,7 +1725,7 @@ test('sandbox agent stops re-read loops with diagnostics and nudges wrap-up afte
             },
           },
         }),
-      (e) => e.code === 'EACCEPT' && /rounds=\d+\/80/.test(e.message) && /recent=\[/.test(e.message)
+      (e) => e.code === 'EACCEPT' && /rounds=\d+\/50/.test(e.message) && /recent=\[/.test(e.message)
     );
     assert.ok(readRound <= 10, `re-read loop should stop quickly, ran ${readRound} rounds`);
 
@@ -2535,4 +2535,182 @@ test('sandbox run_test allows read-only system fonts and matplotlib cache in scr
   assert.match(mplLog.stdout, /MPL_ZH_OK|NO_MPL/);
   assert.notEqual(escapeLog.exitCode, 0, 'writing outside .sandbox-tests must still be denied');
   assert.match(escapeLog.stderr, /sandbox write denied/);
+});
+
+test('Stage 3 prompt states Stage 4 binary delivery boundary and auto-repair halts on kind=plan blocks', async () => {
+  const ws = await mkWorkspace();
+  try {
+    let seenPrompt = '';
+    let seenGoalFile = '';
+    let workerCalls = 0;
+    const svc = createFormationService({
+      env: testEnv(ws),
+      fetchImpl: async () => {
+        workerCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            choices: [{
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  summary: 'ok',
+                  files: [{ path: 'norm.py', content: 'def normalize(s): return s.strip()\n' }],
+                }),
+              },
+            }],
+          }),
+        };
+      },
+      codexImpl: async ({ prompt, cwd }) => {
+        seenPrompt = prompt;
+        seenGoalFile = await fs.readFile(path.join(cwd, 'USER_GOAL.md'), 'utf8');
+        return {
+          text: JSON.stringify({
+            verdict: 'BLOCK',
+            summary: 'plan needs revision',
+            blocking_issues: [{
+              location: 'PLAN.json',
+              issue: 'plan scope issue',
+              impact: 'cannot fix without re-planning',
+              fix: 'revise plan in Stage 1',
+              taskIds: ['impl'],
+              kind: 'plan',
+            }],
+            non_blocking: [],
+            evidence: ['checked'],
+          }),
+        };
+      },
+    });
+    const locked = await svc.planLock({
+      workspaceRoot: ws,
+      userGoal: '生成包含一图一表的 Word 报告',
+      plan: SAMPLE_PLAN,
+      allowedReportOutputs: ['_work/report.docx', '_work/fig1.png'],
+      allowedApplyTargets: ['src/orig.py'],
+    });
+    const ran = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(ran.ok, true);
+    const rev = await svc.reviewRun({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(rev.verdict, 'BLOCK');
+    assert.match(seenPrompt, /Stage 4/);
+    assert.match(seenPrompt, /STAGE4_ALLOWED_REPORT_OUTPUTS/);
+    assert.match(seenPrompt, /non_blocking/);
+    assert.match(seenGoalFile, /_work\/report\.docx/);
+
+    const callsBefore = workerCalls;
+    await assert.rejects(
+      () => svc.executeRun({
+        workspaceRoot: ws,
+        runId: locked.runId,
+        isResume: true,
+        autoRoute: true,
+        autoReview: true,
+        maxAutoRounds: 2,
+      }),
+      (e) => e.code === 'EPLANBLOCKED'
+    );
+    assert.equal(workerCalls, callsBefore, 'auto-repair must not burn calls when blocked by kind=plan');
+    await svc.closeRun({ workspaceRoot: ws, runId: locked.runId });
+  } finally {
+    await fs.rm(ws, { recursive: true, force: true });
+  }
+});
+
+test('sandbox Python can import builtin plot_kit and docx_kit read-only and generate valid outputs', async () => {
+  const ws = await mkWorkspace();
+  try {
+    const runDir = path.join(ws, '.formation', 'runs', 'run-kit-smoke');
+    await fs.mkdir(runDir, { recursive: true });
+    const limits = {
+      maxInputBytesPerCall: 393216,
+      maxOutputTokensPerCall: 4096,
+      maxTotalInputBytes: 16 * 1024 * 1024,
+      maxCalls: 16,
+      callTimeoutMs: 15000,
+      maxArtifactBytes: 256 * 1024,
+      maxTaskArtifactBytes: 512 * 1024,
+    };
+    const kitScript = [
+      'import warnings, plot_kit, docx_kit',
+      'with warnings.catch_warnings(record=True) as w:',
+      '    warnings.simplefilter("always")',
+      '    fig, ax = plot_kit.create_figure(width_cm=15.0, height_cm=6.5)',
+      '    ax.plot([1, 2, 4], [10.0, 7.5, 6.2], color=plot_kit.OKABE_ITO[0], marker="o", label="TensorRT")',
+      '    plot_kit.style_axes(ax, xlabel="批量大小", ylabel="单帧耗时 / ms", panel_label="(a)")',
+      '    ax.legend(frameon=False)',
+      '    png, pdf = plot_kit.save_figure(fig, ".sandbox-tests/out", "fig1")',
+      '    bad = [str(x.message) for x in w if "missing from font" in str(x.message).lower() or "bold" in str(x.message).lower()]',
+      '    assert not bad, f"font warnings: {bad}"',
+      'doc = docx_kit.create_report_doc(header_left="测试报告", header_right="性能对比")',
+      'docx_kit.add_title(doc, "性能测试报告")',
+      'docx_kit.add_heading_cn(doc, "1 对比结果", level=1)',
+      'docx_kit.add_body(doc, "对比结果如图 1 所示，指标汇总如表 1 所示。")',
+      'docx_kit.add_figure(doc, png, "测试图", width_cm=15.0, seq_num=1)',
+      'docx_kit.add_three_line_table(doc, ["批量", "耗时 / ms"], [["1", docx_kit.round_half_up(156.25, 1)]], "测试表", seq_num=1)',
+      'doc.save(".sandbox-tests/out/test.docx")',
+      'print("KIT_OK", docx_kit.round_half_up(156.25, 1))',
+    ].join('\n') + '\n';
+
+    let step = 0;
+    const res = await runSandboxTask({
+      task: {
+        id: 'kit-test',
+        role: 'code',
+        instruction: 'use plot_kit and docx_kit',
+        outputs: [{ path: 'run_kit.py', format: 'python' }],
+      },
+      planName: 'kit-test',
+      rootReal: ws,
+      runDir,
+      parts: [],
+      limits,
+      endpoint: {
+        baseUrl: 'https://mock.local/v1',
+        apiKey: 'k',
+        model: 'mock',
+        fetchImpl: async () => {
+          step += 1;
+          if (step === 1) {
+            return {
+              ok: true, status: 200,
+              text: async () => JSON.stringify({
+                choices: [{
+                  finish_reason: 'tool_calls',
+                  message: {
+                    role: 'assistant', content: null,
+                    tool_calls: [{ id: 'c1', type: 'function', function: { name: 'write_file', arguments: JSON.stringify({ path: 'run_kit.py', content: kitScript }) } }],
+                  },
+                }],
+              }),
+            };
+          }
+          if (step === 2) {
+            return {
+              ok: true, status: 200,
+              text: async () => JSON.stringify({
+                choices: [{
+                  finish_reason: 'tool_calls',
+                  message: {
+                    role: 'assistant', content: null,
+                    tool_calls: [{ id: 'c2', type: 'function', function: { name: 'run_test', arguments: JSON.stringify({ command: 'python', args: ['run_kit.py'] }) } }],
+                  },
+                }],
+              }),
+            };
+          }
+          return {
+            ok: true, status: 200,
+            text: async () => JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Done.' } }] }),
+          };
+        },
+      },
+    });
+    assert.equal(res.testLogs[0].exitCode, 0, `kit script failed: ${res.testLogs[0].stderr}`);
+    assert.match(res.testLogs[0].stdout, /KIT_OK 156\.3/);
+  } finally {
+    await fs.rm(ws, { recursive: true, force: true });
+  }
 });

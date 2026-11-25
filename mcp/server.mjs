@@ -409,6 +409,10 @@ function blockingIssueFingerprint(review) {
   return sha256(JSON.stringify([...new Set(issues)].sort()));
 }
 
+function hasPlanLevelBlockingIssues(review) {
+  return (review?.blocking_issues || []).some((i) => i && String(i.kind || '').toLowerCase() === 'plan');
+}
+
 function clipText(value, max) {
   const text = String(value ?? '').trim();
   return text.length <= max ? text : text.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
@@ -781,7 +785,14 @@ export function createFormationService({
           throw fail('ESTAGE', 'review repair requires formation_resume at REVIEW_BLOCKED');
         }
         const gate = await readBoundReview(paths, manifest, stage);
-        const targets = repairTasks === null || ((autoRoute || autoReview) && repairTasks?.length === 0)
+        const isAutoSelection = repairTasks === null || ((autoRoute || autoReview) && repairTasks?.length === 0);
+        if ((autoReview || isAutoSelection) && hasPlanLevelBlockingIssues(gate)) {
+          throw fail(
+            'EPLANBLOCKED',
+            '独立审查包含计划级阻断项（kind=plan），自动修复无法修改已锁定的计划；请查看审查意见，先结束并解锁后回到 Stage 1 修订计划，或使用「手动调整」定向修复节点。'
+          );
+        }
+        const targets = isAutoSelection
           ? routeBlockingIssuesToTasks(plan, gate) : repairTasks;
         if (!Array.isArray(targets) || !targets.length || targets.length > plan.tasks.length) {
           throw fail('EINVALIDARGS', 'repairTasks must contain one entry per selected plan task');
@@ -917,7 +928,8 @@ export function createFormationService({
           entry.committing = false;
           entry.reviewProgress = null;
           const response = { ...reply(), autoRepairRounds: pending.round, review };
-          if (review.verdict === 'PASS' || pending.round >= pending.maxRounds ||
+          if (review.verdict === 'PASS' || hasPlanLevelBlockingIssues(review) ||
+              pending.round >= pending.maxRounds ||
               manifest.reviewRepairs >= MAX_REVIEW_REPAIRS || controller.signal.aborted) return response;
 
           const issueFingerprint = blockingIssueFingerprint(review);
@@ -1048,7 +1060,10 @@ export function createFormationService({
       await fs.writeFile(dest, data, { flag: 'wx' });
     };
     try {
-      await write('USER_GOAL.md', manifest.userGoal || '');
+      const stage4ReportLines = (manifest.allowedReportOutputs || []).length
+        ? `\n\n[STAGE4_ALLOWED_REPORT_OUTPUTS]\n${manifest.allowedReportOutputs.join('\n')}\n`
+        : '';
+      await write('USER_GOAL.md', (manifest.userGoal || '') + stage4ReportLines);
       await write('PLAN.json', JSON.stringify(plan, null, 2) + '\n');
       await write('PRECHECK.md', precheckHits.length ? precheckHits.join('\n') + '\n' : '未命中本地文本预检规则。\n');
       if (spec !== null) {
@@ -1190,7 +1205,10 @@ export function createFormationService({
     }
 
     if (isApiReview && manifest.userGoal) {
-      appendChunk('USER_GOAL (用户初始原始目标，审查必须核对产出与初始目标对齐)', manifest.userGoal);
+      const stage4Hint = (manifest.allowedReportOutputs || []).length
+        ? `\n\n[STAGE4_ALLOWED_REPORT_OUTPUTS]\n${manifest.allowedReportOutputs.join('\n')}`
+        : '';
+      appendChunk('USER_GOAL (用户初始原始目标，审查必须核对产出与初始目标对齐)', manifest.userGoal + stage4Hint);
     }
     const reviewFocus = String(focus || '').trim();
     if (isApiReview && reviewFocus) appendChunk('REVIEW_FOCUS', reviewFocus);
@@ -1218,9 +1236,10 @@ export function createFormationService({
 
     const reviewLines = [
       '请作为独立只读审查者核对以下计划与隔离区产物。',
+      '四阶段分工边界（重要）：当前处于 Stage 3（审查 Stage 2 隔离区产物）。Stage 2 在架构上仅产出纯文本/数据/代码/SVG（PLAN.json 的 outputs 仅支持 text/json/python/svg，不能直接声明二进制 .docx/.png/.pdf）；最终二进制 Word (.docx)、成图渲染、格式巡检与正式落盘属于 Stage 4（在 Review PASS 放行后执行，目标路径列于 STAGE4_ALLOWED_REPORT_OUTPUTS）。因此，只要 Stage 2 已交付对应的生成脚本、数据与正文且能覆盖用户需求，不得以“隔离区缺少成品 .docx/.png”或“PLAN.json 未将 .docx 列入 outputs”为由判 BLOCK。',
       '审查原则：',
-      '1. 核对产物是否同时满足【用户初始目标 USER_GOAL】、【计划指令 PLAN】、【口径规格 SPEC】与必含项；若计划拆分或最终产物遗漏、偏离了用户初始目标，同样判 BLOCK；',
-      '2. 中文稿件核查（speak-human）：若产物包含中文报告、论文或文字段落，必须逐句核查 11 类问题：杂糅、聊天腔、翻译腔、频繁否定、防御性表达（0 出现硬红线，原稿自带未删净同样判 BLOCK，含否定找补及其换皮变体如尚待/仍需/暂定/仅作为/仅用于/只能说明/在一定程度上）、破折号、引号强调、冒号分号密集、生造名词、替材料下总评、数字丢主体；同时排查同义重申、词面注水与过度切碎；',
+      '1. 核对 Stage 2 产物是否对齐【用户初始目标 USER_GOAL】、【计划指令 PLAN】、【口径规格 SPEC】与必含项；若计划拆分或 Stage 2 产物遗漏、偏离了其应承担的逻辑、数据或正文要求，判 BLOCK；',
+      '2. 中文稿件核查（分层判定）：Stage 2 的 write 节点属于初稿/素材，Stage 4 仍会由报告模型负责润色定稿与 lint_text 终检。因此必须严格区分 BLOCK 与 non_blocking：仅当出现【事实/数据/图表引用矛盾、破折号、防御性表达（不能证明/不代表/不等于/不意味着/尚待/仍需/暂定/仅作为/仅用于/只能说明/在一定程度上等）、无编号图表公式引用（见下图/见下表/见下式）】等硬错误时判 BLOCK；其余文风润色问题（如句式偏啰嗦、轻微复述表格、结论略有重复、冒号/分号偏多、详略取舍等）一律写入 non_blocking 交由 Stage 4 顺手修订，不得单独作为 BLOCK 阻断放行；',
       '3. 代码与数据脚本核查：若产物包含代码或数据处理脚本，核对逻辑与公式正确性、边界条件、单位与口径一致性、是否存在硬编码假数据；若生成 Word (.docx) 核对双通道中英文字体/OMML 公式/三线表规范；若生成图表脚本核对分辨率 ≥ 300 dpi 与中文字体防乱码配置；',
     ];
     if (validatedImages.length > 0) {
@@ -2127,7 +2146,7 @@ export function createFormationService({
       '你是四阶段硬权限编队的任务规划助手。根据用户需求和工作区文件列表，生成一个严格合法的 JSON 计划草案。',
       '规则：',
       '1. 只输出一个 JSON 对象，格式：{"plan":{"version":1,"name":string,"tasks":[{"id":string,"role":"code"|"write"|"research"|"figure","instruction":string,"dependsOn":[...],"inputs":[{"from":"workspace","path":string}|{"from":"task","task":string,"path":string}],"outputs":[{"path":string,"format":"text"|"json"|"python"|"svg","mustContain":[...]}]}]},"allowedReportOutputs":[string],"allowedApplyTargets":[string]}',
-      '2. tasks 数量 1~6 个，id 仅小写字母开头含 a-z/0-9/-，不能包含 provider/model/limits 字段。',
+      '2. tasks 数量 1~6 个，id 仅小写字母开头含 a-z/0-9/-，不能包含 provider/model/limits 字段；plan.name 必须使用清晰可读的中文任务名（禁止纯英文缩写代号）。',
       '3. inputs 中 from="workspace" 的 path 必须是工作区里真实存在的文件；如工作区为空则 inputs 留空数组 []。',
       '4. 不要解释，只输出合法 JSON。',
     ].join('\n');
@@ -2228,7 +2247,11 @@ const TOOL_DEFINITIONS = [
       properties: {
         workspaceRoot: { type: 'string', description: 'Absolute path to the active workspace root.' },
         userGoal: { type: 'string', description: 'Original user goal/requirements verbatim, passed to Stage 3 reviewer to verify end-to-end alignment.' },
-        plan: { type: 'object', description: 'Strict v1 DAG plan ({version:1, name, tasks:[...]}). No provider/model/limits allowed.' },
+        plan: {
+          type: 'object',
+          description:
+            'Strict v1 DAG plan ({version:1, name, tasks:[...]}). `name` MUST be a clear, human-readable Chinese task title (e.g. "航电调度策略仿真对比（1图1表）"), never an opaque ASCII slug. No provider/model/limits allowed.',
+        },
         allowedReportOutputs: {
           type: 'array',
           items: { type: 'string' },

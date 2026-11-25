@@ -175,9 +175,12 @@ GB/T 7714—2025 的一处实质变化：西文与汉语拼音著者姓氏由全
 6. 域：图题表题用 SEQ 域，正文编号用 REF 交叉引用域，目录用 TOC 域。手打编号改稿后必然错位。
 7. 公式对象：段内含 `w:oMath` 即公式段。公式段里除编号外不应再有普通 `w:t` 文字。
 
-## 8. 脚本
+## 8. 脚本与内置排版库
 
 脚本位于 `~/.gemini/config/plugins/gemini-workflow/skills/cn-academic-docx/`：
+
+- **`docx_kit.py`**（内置高层排版库，沙箱内可直接 `import docx_kit`，外部脚本将本目录加入 `sys.path` 即可）：封装 `create_report_doc`、`add_title`、`add_heading_cn`、`add_body`、`add_figure`、`add_three_line_table`、`add_markdown_body`、`round_half_up`，开箱即含双通道字体、字符级缩进、`SEQ`/`PAGE`/`NUMPAGES` 域与固定列宽三线表，避免每次从零手写底层 OOXML。
+- `probe_template.py` / `lint_docx.py`：模板探测与成稿格式巡检。
 
 ```powershell
 python ~/.gemini/config/plugins/gemini-workflow/skills/cn-academic-docx/probe_template.py 模板.docx

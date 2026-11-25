@@ -64,7 +64,9 @@ mpl.rcParams.update({
    - 图内只保留必要元素：坐标轴「物理量 / 单位」、刻度、简洁图例、必要子图编号 `(a)(b)`，以及极少数确需指出的关键拐点/阈值短标签（≤ 6 字）；
    - 所有背景解释、百分比拆解、方法说明一律回归正文或下方图题，保持画面干净克制。
 
-## 4. 导出与验收
+## 4. 内置绘图库、导出与验收
+
+- **内置工具库 `plot_kit.py`**（位于 `~/.gemini/config/plugins/gemini-workflow/skills/sci-plot/`，沙箱内可直接 `import plot_kit`）：封装 `OKABE_ITO`、`setup_sci_style`、`create_figure(width_cm, height_cm, nrows, ncols)`、`style_axes(ax, xlabel, ylabel, panel_label)`、`save_figure(fig, out_dir, stem, dpi=600)`，自带 Times New Roman + SimSun 零缺字/零粗体警告配置与双格式导出。
 
 1. **双格式落盘**：同时保存 `<name>.png`（`dpi=600`，插 Word，至少 300 dpi）与 `<name>.pdf`（矢量图，插 LaTeX），数据脚本同时把关键统计量打印或写入 `_work/` JSON 供正文核对。
 2. **必须实际审图**：出图后必须用 `read_file` 看 PNG，或通过 `formation_review(images=[...])` 让独立审查者看图。重点查五项：

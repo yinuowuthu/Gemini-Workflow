@@ -3,9 +3,16 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { applySearchReplaceEdits, atomicWriteFile, inside, normalizeRelPath, validateOutput } from './core.mjs';
 
-const MAX_ROUNDS = 80;
+const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const BUILTIN_KIT_DIRS = [
+  path.join(PLUGIN_ROOT, 'skills', 'cn-academic-docx'),
+  path.join(PLUGIN_ROOT, 'skills', 'sci-plot'),
+];
+
+const MAX_ROUNDS = 50;
 const MAX_TOOL_TEXT = 12000;
 const COMPACTED_TOOL_OUTPUT = JSON.stringify({
   compacted: true,
@@ -189,7 +196,11 @@ else:
         "/usr/share/zoneinfo", "/etc/fonts",
     ])
 sys_readonly = tuple(set(os.path.realpath(p) for p in sys_ro_candidates if p and os.path.exists(p)))
-read_roots = (root,) + runtime + sys_readonly
+kit_dirs = tuple(set(
+    os.path.realpath(p) for p in os.environ.get("FORMATION_KIT_DIRS", "").split(os.pathsep)
+    if p and os.path.isdir(p)
+))
+read_roots = (root,) + runtime + sys_readonly + kit_dirs
 
 def within(base, candidate):
     try:
@@ -241,7 +252,7 @@ def audit(event, args):
 sys.addaudithook(audit)
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
-sys.path[:0] = [root, *extra_sites, sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]
+sys.path[:0] = [root, *kit_dirs, *extra_sites, sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]
 mode, *argv = sys.argv[1:]
 if mode == "pytest":
     sys.argv = ["pytest", "-o", "cache_dir=.sandbox-tests/.pytest_cache", *argv]
@@ -292,6 +303,7 @@ async function runTest(sandboxDir, command, args, signal) {
     PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1',
     MPLBACKEND: 'Agg', MPLCONFIGDIR: scratch, XDG_CACHE_HOME: scratch, FONTCONFIG_CACHE: scratch,
     TMP: scratch, TEMP: scratch, TMPDIR: scratch,
+    FORMATION_KIT_DIRS: BUILTIN_KIT_DIRS.join(path.delimiter),
   });
   const python = await findPython(sandboxDir);
   signal?.throwIfAborted();
@@ -468,7 +480,7 @@ export async function runSandboxTask({
     }
   }
   const messages = [
-    { role: 'system', content: `Implement the task using these tools. Edit declared outputs only. Put disposable tests under ${TEST_DIR}/. Run relevant tests, inspect failures and fix them. Be concise and stop immediately once all declared outputs are written and core verification tests pass (exitCode=0): do NOT repeatedly polish formatting, trim line counts, or re-run passing tests; reply directly in plain text to submit.` },
+    { role: 'system', content: `Implement the task using these tools. Edit declared outputs only. Put disposable tests under ${TEST_DIR}/. Work efficiently in minimal rounds: batch independent reads/writes in one turn, write complete files in a single write_file call rather than piecemeal edits, and run one combined verification test instead of many tiny probes. Run relevant tests, inspect failures and fix them. Be concise and stop immediately once all declared outputs are written and core verification tests pass (exitCode=0): do NOT repeatedly polish formatting, trim line counts, or re-run passing tests; reply directly in plain text to submit.` },
     { role: 'user', content: [
       `PLAN: ${planName}\nTASK: ${task.id}\n${task.instruction}`,
       `COPIED INPUTS:\n${inputIndex.join('\n')}`,
@@ -684,10 +696,10 @@ export async function runSandboxTask({
       });
       if (call === toolCalls[toolCalls.length - 1] && touched.size === outputs.size && !wroteThisRound) {
         const shouldNudge =
-          (lastTestPassed && round >= 3) ||
-          round >= 18 ||
+          (lastTestPassed && round >= 2) ||
+          round >= 12 ||
           round >= MAX_ROUNDS - 5;
-        if (shouldNudge && round - lastNudgeRound >= 3) {
+        if (shouldNudge && round - lastNudgeRound >= 2) {
           lastNudgeRound = round;
           result.host_hint = lastTestPassed
             ? 'All declared output files are written and your latest test passed (exitCode=0). Stop calling tools and reply now with a brief plain-text summary to finish the task.'

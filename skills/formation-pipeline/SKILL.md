@@ -10,51 +10,48 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
 ## 阶段流转与硬门禁
 
 ```text
-[Stage 1A: 派发摸底 & 需求对齐（主会话坐等，Claude 单次循环硬限 <= 5 次调用）]
-  0) 摸底外包：凡涉及拆 docx/抽批注、翻代码库、查实验输出或外部文献检索，主会话第 1 次调用直接派发 `scout` 子代理（默认 model=flash，调用时仍显式传 Model="flash"），
-     指定任务专属摘要路径 _work/scout_brief_<tag>.md（<= 200 行 / 16 KB），派发后立刻结束本轮坐等回报；主会话严禁自己连跑多轮碎命令摸底。
+[Stage 1A: 需求对齐（仅需摸底已有大文件时派只读 scout；严禁在对话里派子代理代干活）]
+  0) 按需摸底：仅当涉及拆 docx/抽批注、翻代码库、查实验输出或外部文献检索时，主会话第 1 次调用派发只读 `scout` 子代理（显式传 Model="flash"）落盘 `_work/scout_brief_<tag>.md`（<= 200 行 / 16 KB）并立刻结束本轮坐等回报；若任务从零新建、需求已清晰，无需派 `scout`。严禁派任何子代理直接写代码或生成交付物。
      （Claude 主会话及未解析的 auto 会话由 PreInvocation Hook 代码级硬限单次循环 <= 5 次调用：第 4 次预警收尾，第 5 次仅限纯文字回复禁止再调工具，第 6 次物理熔断）
-  1) 需求对齐：主会话只读专属薄摘要，与用户简明确认任务目标、拆分步骤、产出路径与关键口径/假设
-    -> 未经用户确认一律不锁计划（如需自动推进 Stage 2/3，单独由用户口头或按钮授权）
+  1) 需求对齐：主会话与用户简明确认任务目标、拆分步骤、产出路径与关键口径/假设
+    -> 未经用户确认一律不锁计划
     -> 外部文献/网页检索由 scout 在 Stage 1 完成并落盘到 _work/，Stage 2 无联网
           │
           ▼
-[Stage 1B: 锁定规划]
+[Stage 1B: 锁定规划（常态化中文命名 + 锁完即停）]
   用户确认后，主会话调用 formation_plan_lock
+    -> plan.name 必须使用清晰可读的中文任务名（如“商飞1124报告修订与排队建模”），禁止仅用英文缩写或代号
     -> 严格校验 JSON DAG 计划 + 输入/输出白名单 + 报告路径白名单
-    -> 按预算拆粒度：节点 <= 12，单次输入 <= 160 KB，总输入 <= 256 MB，单产物 <= 128 KB；code 节点走独立沙箱 5 工具自修循环（单节点最多 200 轮、整轮最多 1000 次调用、60 分钟超时）
+    -> 按预算拆粒度：节点 <= 12，单次输入 <= 384 KB，总输入 <= 256 MB，单产物 <= 128 KB；code 节点走独立沙箱 5 工具自修循环（单节点默认 50 轮温和暂停可续跑、整轮最多 1000 次调用、60 分钟超时）
        （锁计划时自动预检工作区输入文件大小；大文档先用 docx_index.py 转薄索引或切片，严禁整份塞进 inputs）
+    -> 职责解耦与防连坐：Stage 2 专注代码、数据计算、绘图脚本与 Word 排版脚本，正式中文报告正文默认留到 Stage 4 由 Gemini 撰写；若确需 Stage 2 产初稿，严禁把 `code` 排版脚本挂在 `write` 节点下游（脚本应通过 CLI 参数读取文本），防止改两行文字导致下游代码节点连坐重跑
     -> 写入 .formation/runs/<runId>/plan.json 与 .formation/active_run.json (stage=PLANNED)
     -> PreToolUse 钩子立即激活：锁定业务源码与最终报告路径，禁止越权写入
-    -> 【省额度交棒】：锁完计划后默认停手，不继续在对话里调 formation_run / formation_review（除非用户明确要求全自动跑完），
-       提示用户切到 Formation Console 运行看板点按钮推进 Stage 2 与 Stage 3（0 消耗 Claude/Gemini 对话额度）
+    -> 【强制锁完即停】：锁完计划后默认必须停手，不自行调 formation_run / formation_review，也不再派任何子代理；
+       提示用户直接在 Formation Console 运行看板点按钮推进 Stage 2 与 Stage 3（0 消耗对话模型额度）
           │
           ▼
-[Stage 2: 隔离执行（推荐在面板一键点击，0 消耗对话额度）]
-  在 Formation Console 点击「启动 Stage 2 执行」（或主会话调 formation_run）
-    -> 默认路由 Paratera / DeepSeek-V4.1-Flash-1017（可在 Settings 面板自定义；零工具，只读白名单输入）
+[Stage 2: 隔离执行（在面板一键点击，0 消耗对话额度）]
+  在 Formation Console 点击「启动 Stage 2 执行」
+    -> 默认路由 Paratera / DeepSeek-V4.1-Flash-1017（可在 Settings 面板自定义；code 节点走隔离沙箱工具循环，内置 plot_kit / docx_kit 与系统字体只读支持；write/research 走单轮结构化输出）
     -> 并发 <= 4，产物仅写 .formation/runs/<runId>/tasks/<id>/；内置 Python AST 语法与中文硬红线零 token 前置快检
-    -> 硬限输入字节、输出预留（65536 × 1000 次调用，单节点沙箱最多 200 轮）、调用次数与超时；落盘 SHA256
-    -> 全部完成 -> stage=EXECUTED（若失败，可用 formation_resume 断点续跑）
+    -> 支持暂停（保留进度）与 50 轮温和暂停（paused 状态保存检查点），随时一键继续执行
+    -> 全部完成 -> stage=EXECUTED
           │
           ▼
-[Stage 3: 独立 Review（含内置零 Token 预检与审图预览）]
+[Stage 3: 独立 Review 与自动修复闭环（含实时进度条与零 Token 预检）]
   0) 若 Stage 2 产出了 Visio JSON / 绘图脚本需要渲染成 PNG 审图：
-     调用 formation_apply({ workspaceRoot, runId, previewToWork: true, dryRun: false, mappings })
-     -> 安全只读复制到 _work/preview/<runId>/，主会话渲染 PNG 到 _work/preview/ 后再传给 formation_review(images=[...])
-  1) 调用 formation_review(runId, images?, reasoningEffort?)
-    -> 服务端自动对隔离区中文文稿跑零 token 硬红线预检（破折号/防御词/无编号引用）并附入审查包（禁止主会话用命令行直接访问 .formation/）
-    -> 默认路由本机官方 OpenAI Codex CLI (`codex.cmd exec -s read-only -m gpt-6.2-sol`)，内置 240s 超时防挂死
-    -> 额度分级：日常默认 reasoningEffort="high"（支持 low / medium / high / xhigh / max；终审/复杂复算可切 "max"，xhigh/max 超时自动放宽至 600s）
-    -> 操作系统级只读沙箱，读取原始需求、plan.json 与隔离区产物（单次上限 256 KB，超限零 token 快速返回 BLOCK 提示拆节点）
-    -> 必须输出结构化 JSON：{ verdict: "PASS" | "BLOCK", blocking_issues, non_blocking, evidence, summary }
-    -> 若 BLOCK：保持闸门关闭，调用 formation_resume({ workspaceRoot, runId, repairTasks: [{ id, feedback }] })
-       仅重跑被打回节点及下游，其余已通过节点直接复用缓存不重扣费（每 run 最多 1 次 Review 后原地修复）
+     在面板点击「导出到 _work/preview」后渲染 PNG 再传入审图
+  1) 在面板点击「触发独立 Review」（日常默认 medium，终审/复杂复算可选 high / max）
+    -> 服务端自动对隔离区中文文稿跑零 token 硬红线预检并打包完整 review_bundle/（禁止主会话用命令行直接访问 .formation/）
+    -> 默认路由本机官方 OpenAI Codex CLI (`codex.cmd exec -s read-only -m gpt-6.2-sol --json`)，看板实时显示已耗时与读取动态
+    -> 输出结构化 JSON：{ verdict: "PASS" | "BLOCK", blocking_issues（含 taskIds / kind）, non_blocking, evidence, summary }
+    -> 若 BLOCK：保持闸门关闭，面板主按钮切换为「自动修复并复审」，自动按 taskIds/文件归属拆单并接续沙箱成果增量修复、刷新上游输入后自动复审（每 run 最多 3 次修复）
     -> 若 PASS 且产物哈希与 state.json 完全一致：写入 review_gate.json，stage=REVIEW_PASSED
           │
           ▼
-[Stage 4: 切 Gemini 撰写 / 质检 / 合并交付（全部验收后再解锁）]
-  0) 强制入口：必须切回或新开一条已确认的 Gemini 主会话接手（可粘贴面板「复制 Stage 4 接手指令」），禁止在 Claude 主会话继续跑质检和收尾。
+[Stage 4: 一键切 Gemini 撰写 / 质检 / 合并交付（全部验收后再解锁）]
+  0) 强制入口：在面板点击「一键交给对话完成 Stage 4」（或新开已确认的 Gemini 主会话接手），禁止在 Claude 主会话继续跑质检和收尾。
   1) 核验状态与写报告：先调 formation_status 核验 REVIEW_PASSED 与白名单，再派发 `gemini-reporter` 子代理（tools 硬锁为 read_file/write_file/edit_file，无 run_command）或在 Gemini 主会话写稿
      - 派发时必须在 Prompt 中显式提供 runId、隔离区产物完整相对路径（.formation/runs/<runId>/tasks/...）与 allowedReportOutputs 白名单；所有中间脚本/JSON 放 _work/
      - PreToolUse 钩子核验 review_gate.json 的 status==REVIEW_PASSED 与哈希一致性后，
