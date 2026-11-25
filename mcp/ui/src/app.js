@@ -554,27 +554,70 @@ async function openArtifactPreview(taskId, outputPath) {
   }
 }
 
+async function copyTextSafe(text) {
+  try {
+    if (navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* fallback to execCommand */
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand && document.execCommand('copy');
+    document.body.removeChild(ta);
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+
 async function copyStage4Prompt() {
   if (!state.dashRun || !state.dashWorkspace) return;
   const prompt = `工作区在 ${state.dashWorkspace}，Stage 3 独立审查已通过（runId: ${state.dashRun.runId}），请按 formation-pipeline 完成 Stage 4 报告撰写、产物合并并解锁。`;
   try {
-    await navigator.clipboard.writeText(prompt);
-    state.copiedStage4 = true;
+    if (typeof app.sendMessage === 'function') {
+      const res = await app.sendMessage({ role: 'user', content: [{ type: 'text', text: prompt }] });
+      if (!res?.isError) {
+        state.copiedStage4 = 'sent';
+        setBanner('success', '已一键发送 Stage 4 接手指令到对话。');
+        render();
+        setTimeout(() => {
+          state.copiedStage4 = false;
+          render();
+        }, 2200);
+        return;
+      }
+    }
+  } catch {
+    /* fall through to clipboard fallback */
+  }
+  if (await copyTextSafe(prompt)) {
+    state.copiedStage4 = 'copied';
+    setBanner('success', '已复制 Stage 4 接手指令到剪贴板，直接粘贴发送即可。');
     render();
     setTimeout(() => {
       state.copiedStage4 = false;
       render();
     }, 1800);
-  } catch {
-    setBanner('error', '当前环境不支持剪贴板写入，请手动告知对话工作区路径与 runId。');
+  } else {
+    setBanner('info', `请复制发送到对话：${prompt}`);
   }
 }
 
 async function copyPreviewContent() {
   const content = state.dashArtifactPreview?.content;
   if (content == null) return;
-  try {
-    await navigator.clipboard.writeText(content);
+  if (await copyTextSafe(content)) {
     state.copiedPreview = true;
     render();
     if (copyTimer) clearTimeout(copyTimer);
@@ -582,7 +625,7 @@ async function copyPreviewContent() {
       state.copiedPreview = false;
       render();
     }, 1600);
-  } catch {
+  } else {
     setBanner('error', '当前环境不支持剪贴板写入，请手动选中复制。');
   }
 }
@@ -1024,7 +1067,7 @@ function renderDashboardHtml() {
     run.stage === 'REVIEW_PASSED'
       ? `<div class="callout callout-ok" style="margin-bottom:12px;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
            <div class="head-left" style="flex:1;min-width:220px">${icon('checkCircle')}<span>独立审查已通过，闸门已解锁。可原地切回或<strong>新开一条</strong> <code class="tag">${esc(reportModelLabel)}</code> 对话轻装完成 Stage 4 成稿与落盘。</span></div>
-           <button type="button" class="btn btn-sm" id="btn-copy-stage4">${state.copiedStage4 ? `${icon('check')}<span>已复制接手指令</span>` : `${icon('copy')}<span>复制 Stage 4 接手指令</span>`}</button>
+           <button type="button" class="btn btn-sm btn-primary" id="btn-copy-stage4">${state.copiedStage4 === 'sent' ? `${icon('check')}<span>已发送到对话</span>` : state.copiedStage4 ? `${icon('check')}<span>已复制接手指令</span>` : `${icon('play')}<span>一键交给对话完成 Stage 4</span>`}</button>
          </div>`
       : '';
 
