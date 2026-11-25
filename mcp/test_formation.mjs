@@ -9,6 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { resolveParateraApiKey } from './providers.mjs';
+import { DEFAULT_LIMITS } from './core.mjs';
 import { createFormationService } from './server.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
@@ -281,6 +282,165 @@ test('parallel sandbox tasks get separate copies and repair rejected Python synt
     assert.equal(seen.get(id), 4);
     assert.equal(await fs.readFile(path.join(locked.runDir, 'sandbox', id, 'out.py'), 'utf8'), `value = "${id}"\n`);
   }
+});
+
+const longSandboxInput = Array.from({ length: 29 }, () => '测'.repeat(1550)).join('\n');
+const sandboxReasoning = (round) => `Round ${round}\n${'r'.repeat(4500)}`;
+const sandboxReadArgs = (start) => ({ path: 'large.txt', start_line: start, end_line: start + 7 });
+
+function sandboxToolReply(round, ...actions) {
+  const message = actions.length ? {
+    content: null, reasoning_content: sandboxReasoning(round),
+    tool_calls: actions.map(([name, args], i) => ({
+      id: `call-${round}-${i}`, type: 'function', function: { name, arguments: JSON.stringify(args) },
+    })),
+  } : { content: 'Submitted.' };
+  return Response.json({ choices: [{ message, finish_reason: actions.length ? 'tool_calls' : 'stop' }] });
+}
+
+test('sandbox compacts old reasoning and tool output through all 24 rounds', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  await fs.writeFile(path.join(ws, 'large.txt'), longSandboxInput);
+  let round = 0;
+  let initialMessages;
+  let removedReasoning = false;
+  let compactedRead = false;
+  let removedWriteExchange = false;
+  const originalMessages = new Map();
+  const svc = createFormationService({
+    env: testEnv(ws), enableSandbox: true,
+    fetchImpl: async (_url, { body }) => {
+      const { messages } = JSON.parse(body);
+      assert.ok(Buffer.byteLength(body) <= Math.floor(DEFAULT_LIMITS.maxInputBytesPerCall * 0.85));
+      round++;
+      initialMessages ??= messages.slice(0, 2);
+      assert.deepEqual(messages.slice(0, 2), initialMessages);
+      const toolIds = messages.flatMap((message) => message.tool_calls?.map((call) => call.id) ?? []);
+      assert.deepEqual(messages.filter((message) => message.role === 'tool').map((message) => message.tool_call_id), toolIds);
+      for (const message of messages.slice(2).slice(-6)) {
+        const id = message.tool_call_id ?? message.tool_calls[0].id;
+        const key = `${message.role}:${id}`;
+        if (!originalMessages.has(key)) originalMessages.set(key, message);
+        assert.deepEqual(message, originalMessages.get(key));
+        if (message.role === 'assistant') {
+          assert.equal(message.reasoning_content, sandboxReasoning(Number(id.split('-')[1])));
+        } else {
+          assert.equal(JSON.parse(message.content).compacted, undefined);
+        }
+      }
+      const early = messages.slice(2, -6);
+      removedReasoning ||= early.some((m) => m.role === 'assistant' && !('reasoning_content' in m));
+      compactedRead ||= early.some((m) => m.role === 'tool' && JSON.parse(m.content).compacted);
+      removedWriteExchange ||= round > 4 && !toolIds.includes('call-1-0');
+      if (round === 1) return sandboxToolReply(round,
+        ['write_file', { path: 'out.py', content: `# ${'x'.repeat(110000)}\n` }]);
+      if (round <= 3) return sandboxToolReply(round,
+        ['read_file', { ...sandboxReadArgs(round), end_line: round }]);
+      if (round <= 22) return sandboxToolReply(round, ['read_file', sandboxReadArgs(round)]);
+      if (round === 23) return sandboxToolReply(round, ['write_file', { path: 'out.py', content: 'value = 42\n' }]);
+      return sandboxToolReply(round);
+    },
+  });
+  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+    version: 1, name: 'Sandbox context compaction',
+    tasks: [{ id: 'impl', role: 'code', instruction: 'Read the input and write the answer.',
+      inputs: [{ from: 'workspace', path: 'large.txt' }], outputs: [{ path: 'out.py', format: 'python' }] }],
+  } });
+  const result = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
+  assert.equal(result.ok, true, JSON.stringify(result.nodes));
+  assert.equal(round, 24);
+  assert.ok(removedReasoning);
+  assert.ok(compactedRead);
+  assert.ok(removedWriteExchange);
+  assert.equal(await fs.readFile(path.join(locked.runDir, 'tasks/impl/out.py'), 'utf8'), 'value = 42\n');
+});
+
+test('legacy sandbox resume keeps partial outputs, sealed nodes and the original fingerprint', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const updated = 'def old(): return 42\n';
+  const added = 'answer = 42\n';
+  await fs.writeFile(path.join(ws, 'large.txt'), longSandboxInput);
+  let resuming = false;
+  const steps = new Map();
+  const fetchImpl = async (_url, { body }) => {
+    const { messages } = JSON.parse(body);
+    const id = /TASK: (t[1-4])\b/.exec(messages[1].content)[1];
+    const round = (steps.get(id) || 0) + 1;
+    steps.set(id, round);
+    if (id !== 't1') {
+      if (resuming) assert.equal(id, 't2', 'Completed nodes must be reused');
+      return round < (id === 't2' ? 2 : 15)
+        ? sandboxToolReply(round, ['write_file', { path: `${id}.py`, content: `value = ${round}\n` }])
+        : sandboxToolReply(round);
+    }
+    if (!resuming) {
+      if (round === 1) return sandboxToolReply(round,
+        ['write_file', { path: 'src/orig.py', content: updated }],
+        ['write_file', { path: 'new.py', content: added }]);
+      throw new Error('Simulated connection loss after writing sandbox outputs');
+    }
+    if (round === 1) {
+      assert.match(messages[1].content, /RESUMED SANDBOX PROGRESS:[^\n]*\nsrc\/orig\.py\nnew\.py/);
+      return sandboxToolReply(round, ['read_file', { path: 'src/orig.py' }]);
+    }
+    const last = JSON.parse(messages.at(-1).content);
+    if (round === 2) assert.equal(last.text, updated);
+    else assert.ok(last.text.startsWith('测'), 'Missing declared input should be copied again');
+    if (round <= 23) return sandboxToolReply(round, ['read_file', sandboxReadArgs(round - 1)]);
+    return sandboxToolReply(round);
+  };
+  const makeService = () => createFormationService({ env: testEnv(ws), enableSandbox: true, fetchImpl });
+  const svc = makeService();
+  const makeTask = (id, dependsOn = []) => ({
+    id, role: 'code', instruction: 'Write the requested file.', dependsOn,
+    outputs: [{ path: `${id}.py`, format: 'python' }],
+  });
+  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+    version: 1, name: 'Legacy sandbox resume',
+    tasks: [makeTask('t3'), makeTask('t4'), {
+      id: 't1', role: 'code', instruction: 'Update the source and add a second file.', dependsOn: ['t3', 't4'],
+      inputs: ['src/orig.py', 'large.txt'].map((p) => ({ from: 'workspace', path: p })),
+      outputs: ['src/orig.py', 'new.py'].map((p) => ({ path: p, format: 'python' })),
+    }, makeTask('t2', ['t1'])],
+  } });
+  const manifestFile = path.join(locked.runDir, 'manifest.json');
+  const stateFile = path.join(locked.runDir, 'state.json');
+  const readJson = async (file) => JSON.parse(await fs.readFile(file, 'utf8'));
+  const manifest = await readJson(manifestFile);
+  const oldLimits = { ...manifest.limits, maxCalls: 32,
+    maxTotalInputBytes: 2 * 1024 * 1024, maxTotalReservedOutputTokens: 32 * 65536 };
+  await fs.writeFile(manifestFile, JSON.stringify({ ...manifest, limits: oldLimits }));
+  const first = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
+  assert.equal(first.ok, false);
+  assert.match(first.nodes.find((n) => n.id === 't1').error.message, /Simulated connection loss/);
+  const before = await readJson(stateFile);
+  assert.equal(before.budget.calls, 32);
+  const sandbox = path.join(locked.runDir, 'sandbox/t1');
+  assert.equal(await fs.readFile(path.join(sandbox, 'src/orig.py'), 'utf8'), updated);
+  assert.equal(await fs.readFile(path.join(sandbox, 'new.py'), 'utf8'), added);
+  await fs.unlink(path.join(sandbox, 'large.txt'));
+
+  resuming = true;
+  steps.delete('t1');
+  const result = await makeService().executeRun({ workspaceRoot: ws, runId: locked.runId, isResume: true });
+  assert.equal(result.ok, true, JSON.stringify(result.nodes));
+  assert.equal(result.resumed, true);
+  assert.deepEqual(Object.fromEntries(steps), { t3: 15, t4: 15, t1: 24, t2: 2 });
+  const after = await readJson(stateFile);
+  assert.equal(after.fingerprint, before.fingerprint);
+  assert.deepEqual(after.limits, oldLimits);
+  assert.deepEqual((await readJson(manifestFile)).limits, oldLimits);
+  assert.equal(after.budget.calls, 58);
+  assert.equal(after.budget.outputTokensReserved, 58 * 65536);
+  for (const id of ['t3', 't4']) assert.deepEqual(after.nodes[id], before.nodes[id]);
+  const taskDir = path.join(locked.runDir, 'tasks/t1');
+  assert.equal(await fs.readFile(path.join(taskDir, 'src/orig.py'), 'utf8'), updated);
+  assert.equal(await fs.readFile(path.join(taskDir, 'new.py'), 'utf8'), added);
+  const evidence = await readJson(path.join(taskDir, '.sandbox_evidence.json'));
+  assert.deepEqual(evidence.diffSummary.map((diff) => diff.change), ['modified', 'added']);
+  assert.ok(evidence.calls.reduce((bytes, call) => bytes + call.inputBytes, 0) > oldLimits.maxTotalInputBytes);
 });
 
 function makeMockFetch(filesPayload) {
@@ -725,11 +885,10 @@ test('custom channels and per-role models persist masked and drive Stage 2 + API
 });
 
 test('DEFAULT_LIMITS output budget covers maxCalls without deadlock and API review flags truncation', async () => {
-  const { DEFAULT_LIMITS } = await import('./server.mjs');
-  assert.ok(
-    DEFAULT_LIMITS.maxTotalReservedOutputTokens >= DEFAULT_LIMITS.maxCalls * DEFAULT_LIMITS.maxOutputTokensPerCall,
-    'maxTotalReservedOutputTokens must cover maxCalls * maxOutputTokensPerCall'
-  );
+  assert.equal(DEFAULT_LIMITS.maxCalls, 96);
+  assert.equal(DEFAULT_LIMITS.maxTotalInputBytes, 12 * 1024 * 1024);
+  assert.equal(DEFAULT_LIMITS.maxOutputTokensPerCall, 65536);
+  assert.equal(DEFAULT_LIMITS.maxTotalReservedOutputTokens, 96 * 65536);
 
   const ws = await mkWorkspace();
   try {

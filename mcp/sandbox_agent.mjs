@@ -3,10 +3,14 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { applySearchReplaceEdits, inside, normalizeRelPath, validateOutput } from './core.mjs';
+import { applySearchReplaceEdits, atomicWriteFile, inside, normalizeRelPath, validateOutput } from './core.mjs';
 
 const MAX_ROUNDS = 24;
 const MAX_TOOL_TEXT = 12000;
+const COMPACTED_TOOL_OUTPUT = JSON.stringify({
+  compacted: true,
+  note: 'Earlier tool output omitted to stay within context budget; re-read if needed.',
+});
 const TEST_DIR = '.sandbox-tests';
 const SKIP = new Set(['.git', '.formation', 'node_modules', '__pycache__', '.sandbox_evidence.json']);
 const WIN = process.platform === 'win32';
@@ -37,6 +41,44 @@ const TOOLS = [
 
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const clipped = (text) => text.length <= MAX_TOOL_TEXT ? text : text.slice(0, MAX_TOOL_TEXT) + '\n...[truncated]';
+
+function compactMessages(messages, maxBytes) {
+  let protectedStart = Math.max(2, messages.length - 6);
+  // A parallel tool batch can span more than six messages. Keep its current reasoning too.
+  let last = messages.length - 1;
+  while (messages[last]?.role === 'tool') last--;
+  protectedStart = Math.min(protectedStart, last);
+
+  const messageBytes = messages.map((msg) => Buffer.byteLength(JSON.stringify(msg)));
+  let bytes = 1 + messages.length + messageBytes.reduce((sum, size) => sum + size, 0);
+  const resize = (index) => {
+    const size = Buffer.byteLength(JSON.stringify(messages[index]));
+    bytes += size - messageBytes[index];
+    messageBytes[index] = size;
+  };
+  for (let i = 2; i < protectedStart && bytes > maxBytes; i++) {
+    if (messages[i].role !== 'assistant' || messages[i].reasoning_content === undefined) continue;
+    delete messages[i].reasoning_content;
+    resize(i);
+  }
+  for (let i = 2; i < protectedStart && bytes > maxBytes; i++) {
+    if (messages[i].role !== 'tool') continue;
+    if (Buffer.byteLength(JSON.stringify(messages[i].content)) <=
+        Buffer.byteLength(JSON.stringify(COMPACTED_TOOL_OUTPUT))) continue;
+    messages[i].content = COMPACTED_TOOL_OUTPUT;
+    resize(i);
+  }
+  // Old write/edit arguments can also be large. Drop complete exchanges so
+  // that every retained tool response still has its matching tool call.
+  let end = 2;
+  while (end < protectedStart && bytes > maxBytes) {
+    let next = end + 1;
+    while (messages[next]?.role === 'tool') next++;
+    if (next > protectedStart) break;
+    for (; end < next; end++) bytes -= messageBytes[end] + 1;
+  }
+  messages.splice(2, end - 2);
+}
 
 function relPath(raw) {
   const rel = normalizeRelPath(raw, 'sandbox path');
@@ -251,6 +293,7 @@ async function runTest(sandboxDir, command, args, signal) {
 
 export async function runSandboxTask({
   task, planName, rootReal, runDir, parts = [], baseTexts, limits, endpoint, signal, onStep, repairFeedback,
+  isResume = false, reuseSandbox = isResume,
 }) {
   const runReal = await fs.realpath(runDir);
   if (runReal === rootReal || !inside(rootReal, runReal) || !/^[a-z][a-z0-9-]{0,31}$/.test(task.id)) {
@@ -262,11 +305,9 @@ export async function runSandboxTask({
     if (e.code !== 'ENOENT') throw e;
     return null;
   });
-  if (previous) {
-    await checkedPath(parent, task.id, { kind: 'dir' });
-    await fs.rm(sandboxDir, { recursive: true });
-  }
-  await fs.mkdir(sandboxDir);
+  if (previous) await checkedPath(parent, task.id, { kind: 'dir' });
+  if (previous && !reuseSandbox) await fs.rm(sandboxDir, { recursive: true });
+  if (!previous || !reuseSandbox) await fs.mkdir(sandboxDir);
 
   const outputs = new Map(task.outputs.map((o) => {
     const rel = relPath(o.path);
@@ -290,29 +331,55 @@ export async function runSandboxTask({
     const rel = outputs.get(key)?.path || prior?.rel || inputRel;
     if (!prior) {
       const dest = await checkedPath(sandboxDir, rel, { makeDirs: true, missing: true });
-      await fs.writeFile(dest, bytes, { flag: 'wx' });
+      await fs.writeFile(dest, bytes, { flag: 'wx' }).catch((e) => {
+        if (!reuseSandbox || e.code !== 'EEXIST') throw e;
+      });
       copied.set(key, { hash, bytes: bytes.length, label: part.label, rel });
     }
     inputIndex.push(`${part.label} -> ${rel}`);
   }
 
+  const baselineFor = (key) => {
+    const text = baseTexts?.get(key);
+    return copied.get(key) ?? (text === undefined ? null : { hash: digest(text), bytes: Buffer.byteLength(text) });
+  };
+  const touched = new Set();
+  const preserved = [];
+  if (previous && reuseSandbox) {
+    for (const [key, output] of outputs) {
+      signal?.throwIfAborted();
+      try {
+        const abs = await checkedPath(sandboxDir, output.path);
+        const baseline = baselineFor(key);
+        if (baseline && (await fs.stat(abs)).size === baseline.bytes && digest(await fs.readFile(abs)) === baseline.hash) continue;
+        touched.add(key);
+        preserved.push(output.path);
+      } catch (e) {
+        if (e.code !== 'ENOENT') throw e;
+      }
+    }
+  }
   const messages = [
     { role: 'system', content: `Implement the task using these tools. Edit declared outputs only. Put disposable tests under ${TEST_DIR}/. Run relevant tests, inspect failures and fix them. When finished, return a short summary in plain text.` },
     { role: 'user', content: [
       `PLAN: ${planName}\nTASK: ${task.id}\n${task.instruction}`,
       `COPIED INPUTS:\n${inputIndex.join('\n')}`,
       `REQUIRED OUTPUTS:\n${JSON.stringify(task.outputs)}`,
+      preserved.length && `RESUMED SANDBOX PROGRESS: 以下输出文件已保留上次写入内容，请直接在此基础上继续检查、补全与测试，不要推倒重写。\n${preserved.join('\n')}`,
       repairFeedback && `REVIEW REPAIR FEEDBACK:\n${repairFeedback}`,
     ].filter(Boolean).join('\n\n') },
   ];
   const testLogs = [];
   const calls = [];
-  const touched = new Set();
   const testOutcomes = new Set();
   const seenReads = new Set();
   const fetchImpl = endpoint.fetchImpl ?? globalThis.fetch;
   const url = `${endpoint.baseUrl.replace(/\/+$/, '')}/chat/completions`;
   let maxTokens = limits.maxOutputTokensPerCall;
+  const legacyResume = isResume && limits.maxCalls === 32;
+  const maxCalls = legacyResume ? Math.max(limits.maxCalls, MAX_ROUNDS) : limits.maxCalls;
+  const maxTotalInputBytes = legacyResume ? Math.max(limits.maxTotalInputBytes, 4 * 1024 * 1024) : limits.maxTotalInputBytes;
+  const compactThreshold = Math.floor(limits.maxInputBytesPerCall * 0.85);
   let inputTotal = 0;
   let idleRounds = 0;
   let lastFeedback;
@@ -321,10 +388,16 @@ export async function runSandboxTask({
     let choice;
     for (let retry = 0; ; retry++) {
       signal?.throwIfAborted();
-      const body = JSON.stringify({ model: endpoint.model, messages, tools: TOOLS, tool_choice: 'auto', max_tokens: maxTokens });
+      const request = { model: endpoint.model, messages, tools: TOOLS, tool_choice: 'auto', max_tokens: maxTokens };
+      let body = JSON.stringify(request);
+      if (Buffer.byteLength(body) > compactThreshold) {
+        const overhead = Buffer.byteLength(JSON.stringify({ ...request, messages: [] })) - 2;
+        compactMessages(messages, compactThreshold - overhead);
+        body = JSON.stringify(request);
+      }
       const inputBytes = Buffer.byteLength(body);
       if (inputBytes > limits.maxInputBytesPerCall) throw new Error(`Sandbox request exceeds maxInputBytesPerCall (${inputBytes} bytes)`);
-      if (calls.length >= limits.maxCalls || inputTotal + inputBytes > limits.maxTotalInputBytes) {
+      if (calls.length >= maxCalls || inputTotal + inputBytes > maxTotalInputBytes) {
         throw new Error('Sandbox request budget exhausted');
       }
       await onStep?.({ type: 'call-start', round, inputBytes, maxTokens });
@@ -437,7 +510,7 @@ export async function runSandboxTask({
           }
           const updated = Buffer.from(content, 'utf8');
           const changed = !before || !before.equals(updated);
-          if (changed) await fs.writeFile(abs, updated);
+          if (changed) await atomicWriteFile(abs, updated);
           if (output) touched.add(key);
           progress ||= changed;
           result = { path: rel, bytes: updated.length, changed };
@@ -476,8 +549,7 @@ export async function runSandboxTask({
             const entry = await validateOutput(output, utf8.decode(buf), task.role, limits, true);
             if (!entry.content.trim()) throw new Error('output is empty');
             total += entry.bytes;
-            const baseline = copied.get(key) ?? (baseTexts?.has(key)
-              ? { hash: digest(baseTexts.get(key)), bytes: Buffer.byteLength(baseTexts.get(key)) } : null);
+            const baseline = baselineFor(key);
             const sha256 = digest(buf);
             diffSummary.push({
               path: output.path, change: !baseline ? 'added' : baseline.hash === sha256 ? 'unchanged' : 'modified',

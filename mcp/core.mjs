@@ -17,7 +17,7 @@ import path from 'node:path';
 const ROLES = ['code', 'write', 'research', 'figure', 'review'];
 const FORMATS = ['text', 'json', 'python', 'svg'];
 
-const MAX_CALLS = 32;
+const MAX_CALLS = 96;
 const MAX_OUTPUT_TOKENS_PER_CALL = 65536;
 const AUTO_SPLIT_CODE_THRESHOLD = 2;
 
@@ -26,7 +26,7 @@ export const DEFAULT_LIMITS = Object.freeze({
   concurrency: 4,
   maxCalls: MAX_CALLS,
   maxInputBytesPerCall: 163840,
-  maxTotalInputBytes: 2097152,
+  maxTotalInputBytes: 12 * 1024 * 1024,
   maxOutputTokensPerCall: MAX_OUTPUT_TOKENS_PER_CALL,
   maxTotalReservedOutputTokens: MAX_CALLS * MAX_OUTPUT_TOKENS_PER_CALL,
   maxArtifactBytes: 131072,
@@ -893,6 +893,12 @@ export async function runPlan(plan, options) {
       };
       ownsState = true;
     }
+    // Old sandbox runs keep their locked limits in the fingerprint and their
+    // cumulative usage in state, but resume with the expanded run budget.
+    const budgetLimits = resumed && sandboxRunner && thePlan.tasks.some((t) => t.role === 'code') &&
+      limits.maxCalls === 32 && limits.maxTotalInputBytes === 2 * 1024 * 1024 &&
+      limits.maxTotalReservedOutputTokens === 32 * MAX_OUTPUT_TOKENS_PER_CALL
+      ? DEFAULT_LIMITS : limits;
     for (const t of thePlan.tasks) {
       if (!Object.prototype.hasOwnProperty.call(state.nodes, t.id)) {
         state.nodes[t.id] = {
@@ -1074,14 +1080,14 @@ export async function runPlan(plan, options) {
       if (bytes > limits.maxInputBytesPerCall) {
         throw err('EINPUTPERCALL', `call input would be ${bytes} bytes, maxInputBytesPerCall is ${limits.maxInputBytesPerCall}`, 'call');
       }
-      if (state.budget.calls + 1 > limits.maxCalls) {
-        throw err('EMAXCALLS', `run would exceed maxCalls ${limits.maxCalls}`, 'run');
+      if (state.budget.calls + 1 > budgetLimits.maxCalls) {
+        throw err('EMAXCALLS', `run would exceed maxCalls ${budgetLimits.maxCalls}`, 'run');
       }
-      if (state.budget.inputBytes + bytes > limits.maxTotalInputBytes) {
-        throw err('EINPUTTOTAL', `run would exceed maxTotalInputBytes ${limits.maxTotalInputBytes}`, 'run');
+      if (state.budget.inputBytes + bytes > budgetLimits.maxTotalInputBytes) {
+        throw err('EINPUTTOTAL', `run would exceed maxTotalInputBytes ${budgetLimits.maxTotalInputBytes}`, 'run');
       }
-      if (state.budget.outputTokensReserved + limits.maxOutputTokensPerCall > limits.maxTotalReservedOutputTokens) {
-        throw err('EOUTPUTTOTAL', `run would exceed maxTotalReservedOutputTokens ${limits.maxTotalReservedOutputTokens}`, 'run');
+      if (state.budget.outputTokensReserved + limits.maxOutputTokensPerCall > budgetLimits.maxTotalReservedOutputTokens) {
+        throw err('EOUTPUTTOTAL', `run would exceed maxTotalReservedOutputTokens ${budgetLimits.maxTotalReservedOutputTokens}`, 'run');
       }
       state.budget.calls += 1;
       state.budget.inputBytes += bytes;
@@ -1219,7 +1225,7 @@ export async function runPlan(plan, options) {
       emit({ type: 'task-start', taskId: task.id });
       try {
         const { parts, inputDigest } = await buildInputs(task);
-        node.inputDigest = inputDigest;
+        const reuseSandbox = resumed && !rerun.has(task.id) && node.inputDigest === inputDigest;
         const baseTexts = new Map();
         for (const p of parts) {
           if (p.label.startsWith('workspace:')) {
@@ -1300,17 +1306,20 @@ export async function runPlan(plan, options) {
           }
           const controller = new AbortController();
           activeControllers.add(controller);
+          if (!reuseSandbox) delete node.inputDigest;
           try {
             if (stopped || signal?.aborted) throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled');
             const route = normalizedRoles[task.role];
             const parsed = await sandboxRunner({
               task, planName: thePlan.name, rootReal, runDir: runReal, parts, baseTexts, limits,
+              isResume: resumed, reuseSandbox,
               repairFeedback: normalizedRepairs?.[task.id],
               signal: controller.signal,
               onStep: async (step) => {
                 if (controller.signal.aborted) throw controller.signal.reason;
                 if (step.type === 'call-start') {
                   reserveCall(step.inputBytes);
+                  node.inputDigest = inputDigest;
                   node.attempts += 1;
                   await saveState();
                 } else if (step.type === 'call-end') {
@@ -1416,6 +1425,7 @@ export async function runPlan(plan, options) {
           node.outputs = outputs;
           node.summary = parsed.summary;
         }
+        node.inputDigest = inputDigest;
         node.status = 'completed';
         node.endedAt = nowIso();
         delete node.error;
@@ -1523,9 +1533,9 @@ export async function runPlan(plan, options) {
         outputTokensReserved: state.budget.outputTokensReserved,
       },
       limits: {
-        maxCalls: limits.maxCalls,
-        maxTotalInputBytes: limits.maxTotalInputBytes,
-        maxTotalReservedOutputTokens: limits.maxTotalReservedOutputTokens,
+        maxCalls: budgetLimits.maxCalls,
+        maxTotalInputBytes: budgetLimits.maxTotalInputBytes,
+        maxTotalReservedOutputTokens: budgetLimits.maxTotalReservedOutputTokens,
       },
     };
     if (stopped) result.stop = { code: stopped.code, message: truncate(stopped.message, 200) };
