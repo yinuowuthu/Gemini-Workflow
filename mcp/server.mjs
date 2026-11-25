@@ -22,7 +22,7 @@ import {
   sanitizeSettingsForUi,
   saveSettings,
 } from './config.mjs';
-import { DEFAULT_LIMITS, preflightPlanInputs, runPlan, validatePlan } from './core.mjs';
+import { atomicWriteFile, DEFAULT_LIMITS, preflightPlanInputs, runPlan, validatePlan } from './core.mjs';
 export { DEFAULT_LIMITS };
 import {
   REVIEW_OUTPUT_SCHEMA,
@@ -135,10 +135,16 @@ async function ensureSafeDir(abs, rootReal) {
       st = await fs.lstat(cur);
     } catch (e) {
       if (e.code === 'ENOENT') {
-        await fs.mkdir(cur);
-        continue;
+        try {
+          await fs.mkdir(cur);
+          continue;
+        } catch (mkErr) {
+          if (mkErr.code !== 'EEXIST') throw mkErr;
+          st = await fs.lstat(cur);
+        }
+      } else {
+        throw e;
       }
-      throw e;
     }
     if (st.isSymbolicLink()) throw fail('EESCAPE', `symlink component rejected: ${cur}`);
     if (!st.isDirectory()) throw fail('EPATH', `expected directory, got file: ${cur}`);
@@ -147,20 +153,28 @@ async function ensureSafeDir(abs, rootReal) {
 }
 
 async function atomicWriteJson(filePath, data) {
-  const dir = path.dirname(filePath);
-  const tmp = path.join(dir, `.tmp-${randomUUID()}.json`);
-  await fs.writeFile(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
-  await fs.rename(tmp, filePath);
+  await atomicWriteFile(filePath, JSON.stringify(data, null, 2) + '\n');
 }
 
+const WIN_TRANSIENT_READ_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
 async function readJsonSafe(filePath, missingCode = 'ENOTFOUND') {
-  try {
-    const raw = await fs.readFile(filePath, 'utf8');
-    return { raw, data: JSON.parse(raw) };
-  } catch (e) {
-    if (e.code === 'ENOENT') throw fail(missingCode, `missing file: ${filePath}`);
-    throw fail('ECORRUPT', `failed to read JSON ${filePath}: ${e.message}`);
+  let lastErr;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const raw = await fs.readFile(filePath, 'utf8');
+      return { raw, data: JSON.parse(raw) };
+    } catch (e) {
+      if (e.code === 'ENOENT') throw fail(missingCode, `missing file: ${filePath}`);
+      if (WIN_TRANSIENT_READ_CODES.has(e?.code) && attempt < 3) {
+        lastErr = e;
+        await new Promise((r) => setTimeout(r, 25 * (attempt + 1)));
+        continue;
+      }
+      throw fail('ECORRUPT', `failed to read JSON ${filePath}: ${e.message}`);
+    }
   }
+  throw fail('ECORRUPT', `failed to read JSON ${filePath}: ${lastErr?.message || 'transient read error'}`);
 }
 
 function getRunPaths(rootReal, runId) {
@@ -557,12 +571,12 @@ export function createFormationService({
     const runBody = async () => {
       try {
         const activeSettings = await loadSettings(env);
-        const activeRoles = buildRoleRoutes(activeSettings);
+        const lockedRoles = manifest.roles || buildRoleRoutes(activeSettings);
         const generate = createGenerate({ cwd: paths.runDir, env, settings: activeSettings, fetchImpl, codexImpl });
         const result = await runPlan(plan, {
           root: rootReal,
           runDir: paths.runDir,
-          roles: activeRoles,
+          roles: lockedRoles,
           limits: manifest.limits || DEFAULT_LIMITS,
           systemPrompts: WORKER_SYSTEM,
           repairNotes,
@@ -1428,7 +1442,9 @@ export function createFormationService({
     let rootReal;
     try {
       rootReal = await resolveWorkspaceRoot(targetWs);
-      await recordRecentWorkspace(rootReal);
+      if (recentWorkspaces[0] !== rootReal) {
+        await recordRecentWorkspace(rootReal);
+      }
     } catch (e) {
       return {
         ok: false,

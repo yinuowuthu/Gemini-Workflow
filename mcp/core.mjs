@@ -110,6 +110,32 @@ function inside(parent, child) {
   return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
 }
 
+const WIN_TRANSIENT_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+export async function atomicWriteFile(filePath, content) {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  const tmp = path.join(dir, `.${base}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`);
+  try {
+    await fs.writeFile(tmp, content);
+    let lastErr = null;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      try {
+        await fs.rename(tmp, filePath);
+        return;
+      } catch (e) {
+        if (!WIN_TRANSIENT_FS_CODES.has(e?.code)) throw e;
+        lastErr = e;
+        const delayMs = Math.min(350, 20 * (attempt + 1) + Math.floor(Math.random() * 25));
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+    throw lastErr;
+  } finally {
+    await fs.unlink(tmp).catch(() => undefined);
+  }
+}
+
 // Directory confinement, one level at a time: an existing symlinked component
 // (.formation, runs/<x>, tasks/<id>, an artifact subdirectory) is resolved and rejected
 // before anything is created below it, so no write can be redirected outside the root.
@@ -125,7 +151,11 @@ async function ensureDirChain(abs, rootReal, code) {
       st = await fs.lstat(cur);
     } catch (e) {
       if (e.code !== 'ENOENT') throw err(code, `cannot inspect ${cur}: ${e.code || e.message}`);
-      await fs.mkdir(cur);
+      try {
+        await fs.mkdir(cur);
+      } catch (mkErr) {
+        if (mkErr.code !== 'EEXIST') throw mkErr;
+      }
       st = await fs.lstat(cur);
     }
     if (st.isSymbolicLink()) {
@@ -629,25 +659,29 @@ function applySearchReplaceEdits(filePath, baseText, edits) {
   if (!Array.isArray(edits) || edits.length === 0) {
     throw accept(`reply file "${filePath}" edits must be a non-empty array`);
   }
-  let cur = baseText;
+  // Normalize CRLF -> LF for matching so Windows CRLF files match LF model edits, then restore original EOL style.
+  const usesCrlf = baseText.includes('\r\n');
+  let cur = baseText.replace(/\r\n/g, '\n');
   for (let i = 0; i < edits.length; i++) {
     const ed = edits[i];
     if (!isPlainObject(ed) || typeof ed.old_text !== 'string' || typeof ed.new_text !== 'string') {
       throw accept(`reply file "${filePath}" edits[${i}] must have string old_text and new_text`);
     }
-    if (ed.old_text.length === 0) {
+    const oldNorm = ed.old_text.replace(/\r\n/g, '\n');
+    const newNorm = ed.new_text.replace(/\r\n/g, '\n');
+    if (oldNorm.length === 0) {
       throw accept(`reply file "${filePath}" edits[${i}].old_text must be non-empty`);
     }
-    const first = cur.indexOf(ed.old_text);
+    const first = cur.indexOf(oldNorm);
     if (first === -1) {
       throw accept(`reply file "${filePath}" edits[${i}].old_text not found in baseline file`);
     }
-    if (cur.indexOf(ed.old_text, first + 1) !== -1) {
+    if (cur.indexOf(oldNorm, first + 1) !== -1) {
       throw accept(`reply file "${filePath}" edits[${i}].old_text matched multiple places; include more surrounding context`);
     }
-    cur = cur.slice(0, first) + ed.new_text + cur.slice(first + ed.old_text.length);
+    cur = cur.slice(0, first) + newNorm + cur.slice(first + oldNorm.length);
   }
-  return cur;
+  return usesCrlf ? cur.replace(/\n/g, '\r\n') : cur;
 }
 
 async function validateResponse(text, task, limits, baseTexts = null) {
@@ -971,9 +1005,7 @@ export async function runPlan(plan, options) {
       state.updatedAt = nowIso();
       const snapshot = JSON.stringify(state);
       const p = writeChain.then(async () => {
-        const tmp = `${statePath}.tmp-${process.pid}-${++tmpSeq}`;
-        await fs.writeFile(tmp, snapshot);
-        await fs.rename(tmp, statePath);
+        await atomicWriteFile(statePath, snapshot);
       });
       writeChain = p.then(
         () => undefined,
@@ -1242,12 +1274,42 @@ export async function runPlan(plan, options) {
         };
 
         // Auto per-file fan-out inside Stage 2 when a code task declares > 2 files,
-        // so planners & users never have to manually split multi-file code tasks.
+        // with per-file disk checkpoints so resume reuses already-accepted files.
         if (task.role === 'code' && task.outputs.length > AUTO_SPLIT_CODE_THRESHOLD) {
           const allFiles = new Map();
           const summaries = [];
           const rollingParts = [...parts];
-          for (let fi = 0; fi < task.outputs.length; fi++) {
+          let cumulativeArtifactBytes = 0;
+          const prevPartial = Array.isArray(node.partialOutputs) ? node.partialOutputs : [];
+          const nextPartial = [];
+
+          // Reuse contiguous verified prefix from previous attempt if inputDigest matches
+          const taskDir = await ensureDirChain(path.join(tasksRoot, task.id), tasksRoot, 'EACCEPT');
+          let reuseCount = 0;
+          if (node.partialInputDigest === inputDigest && prevPartial.length > 0) {
+            for (let fi = 0; fi < task.outputs.length && fi < prevPartial.length; fi++) {
+              const outSpec = task.outputs[fi];
+              const rec = prevPartial[fi];
+              if (!rec || rec.path?.toLowerCase() !== outSpec.path.toLowerCase()) break;
+              try {
+                const fAbs = await realFileInside(path.join(taskDir, outSpec.path), taskDir, 'EHASH', outSpec.path);
+                const buf = await fs.readFile(fAbs);
+                if (sha256(buf) !== rec.sha256) break;
+                const content = buf.toString('utf8');
+                cumulativeArtifactBytes += buf.length;
+                allFiles.set(outSpec.path.toLowerCase(), { content, bytes: buf.length, path: outSpec.path });
+                nextPartial.push(rec);
+                if (rec.summary) summaries.push(rec.summary);
+                rollingParts.push({ label: `generated:${outSpec.path}`, text: content });
+                reuseCount += 1;
+              } catch {
+                break;
+              }
+            }
+          }
+
+          node.partialInputDigest = inputDigest;
+          for (let fi = reuseCount; fi < task.outputs.length; fi++) {
             const outSpec = task.outputs[fi];
             const subTask = {
               ...task,
@@ -1257,14 +1319,35 @@ export async function runPlan(plan, options) {
                 `Any previously generated files from this task are included in INPUTS as generated:<path> for exact interface consistency.`,
               outputs: [outSpec],
             };
-            const parsed = await runSubStep(subTask, rollingParts, `${fi + 1}/${task.outputs.length}`);
+            // Keep rollingParts within maxInputBytesPerCall budget by trimming oldest generated context if needed
+            const systemStr = systems && systems[subTask.role] ? systems[subTask.role] : ROLE_SYSTEM[subTask.role];
+            const stepParts = [...rollingParts];
+            while (
+              stepParts.length > parts.length &&
+              Buffer.byteLength(systemStr + buildPrompt(subTask, stepParts), 'utf8') > limits.maxInputBytesPerCall
+            ) {
+              stepParts.splice(parts.length, 1);
+            }
+            const parsed = await runSubStep(subTask, stepParts, `${fi + 1}/${task.outputs.length}`);
             const fEntry = parsed.files.get(outSpec.path.toLowerCase());
+            cumulativeArtifactBytes += fEntry.bytes;
+            if (cumulativeArtifactBytes > limits.maxTaskArtifactBytes) {
+              throw accept(
+                `task artifacts total ${cumulativeArtifactBytes} bytes, maxTaskArtifactBytes is ${limits.maxTaskArtifactBytes}`
+              );
+            }
+            const writtenOne = await writeArtifacts({ ...task, outputs: [outSpec] }, parsed.files);
+            const recOne = { ...writtenOne[0], summary: parsed.summary ? `${path.basename(outSpec.path)}: ${parsed.summary}` : '' };
+            nextPartial.push(recOne);
+            node.partialOutputs = [...nextPartial];
+            await saveState();
             allFiles.set(outSpec.path.toLowerCase(), fEntry);
-            if (parsed.summary) summaries.push(`${path.basename(outSpec.path)}: ${parsed.summary}`);
+            if (recOne.summary) summaries.push(recOne.summary);
             rollingParts.push({ label: `generated:${outSpec.path}`, text: fEntry.content });
           }
-          const outputs = await writeArtifacts(task, allFiles);
-          node.outputs = outputs;
+          node.outputs = nextPartial.map(({ path: p, format, bytes, sha256: h }) => ({ path: p, format, bytes, sha256: h }));
+          delete node.partialOutputs;
+          delete node.partialInputDigest;
           node.summary = truncate(summaries.join(' | '), 400);
         } else {
           const parsed = await runSubStep(task, parts, '1/1');
