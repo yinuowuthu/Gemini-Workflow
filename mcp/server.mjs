@@ -840,22 +840,36 @@ export function createFormationService({
       }
       const listing = index.join('\n') + '\n';
       await write('INDEX.txt', listing);
+      const renameWithRetry = async (src, dst) => {
+        let lastErr;
+        for (let i = 0; i < 8; i++) {
+          try {
+            await fs.rename(src, dst);
+            return;
+          } catch (e) {
+            if (!WIN_TRANSIENT_READ_CODES.has(e?.code)) throw e;
+            lastErr = e;
+            await new Promise((r) => setTimeout(r, 30 * (i + 1) + Math.floor(Math.random() * 25)));
+          }
+        }
+        throw lastErr;
+      };
       const current = await fs.lstat(bundle).catch((e) => {
         if (e.code !== 'ENOENT') throw e;
         return null;
       });
       if (current) {
         await ensureSafeDir(bundle, runDir);
-        await fs.rename(bundle, backup);
+        await renameWithRetry(bundle, backup);
         hasBackup = true;
       }
-      await fs.rename(pending, bundle);
+      await renameWithRetry(pending, bundle);
     } catch (e) {
-      if (hasBackup) await fs.rename(backup, bundle);
-      await fs.rm(pending, { recursive: true, force: true });
+      if (hasBackup) await fs.rename(backup, bundle).catch(() => undefined);
+      await fs.rm(pending, { recursive: true, force: true }).catch(() => undefined);
       throw e;
     }
-    if (hasBackup) await fs.rm(backup, { recursive: true, force: true });
+    if (hasBackup) await fs.rm(backup, { recursive: true, force: true }).catch(() => undefined);
     return bundle;
   }
 
