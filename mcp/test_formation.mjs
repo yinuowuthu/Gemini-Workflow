@@ -885,10 +885,10 @@ test('custom channels and per-role models persist masked and drive Stage 2 + API
 });
 
 test('DEFAULT_LIMITS output budget covers maxCalls without deadlock and API review flags truncation', async () => {
-  assert.equal(DEFAULT_LIMITS.maxCalls, 96);
-  assert.equal(DEFAULT_LIMITS.maxTotalInputBytes, 12 * 1024 * 1024);
+  assert.equal(DEFAULT_LIMITS.maxCalls, 1000);
+  assert.equal(DEFAULT_LIMITS.maxTotalInputBytes, 256 * 1024 * 1024);
   assert.equal(DEFAULT_LIMITS.maxOutputTokensPerCall, 65536);
-  assert.equal(DEFAULT_LIMITS.maxTotalReservedOutputTokens, 96 * 65536);
+  assert.equal(DEFAULT_LIMITS.maxTotalReservedOutputTokens, 1000 * 65536);
 
   const ws = await mkWorkspace();
   try {

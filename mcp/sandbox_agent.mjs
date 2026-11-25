@@ -5,7 +5,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { applySearchReplaceEdits, atomicWriteFile, inside, normalizeRelPath, validateOutput } from './core.mjs';
 
-const MAX_ROUNDS = 24;
+const MAX_ROUNDS = 200;
 const MAX_TOOL_TEXT = 12000;
 const COMPACTED_TOOL_OUTPUT = JSON.stringify({
   compacted: true,
@@ -570,7 +570,7 @@ export async function runSandboxTask({
       messages.push({ role: 'user', content: `Host validation requires another iteration:\n${lastFeedback}` });
     }
     idleRounds = progress ? 0 : idleRounds + 1;
-    if (idleRounds >= 5) break;
+    if (idleRounds >= 8) break;
   }
   const error = new Error(`Sandbox task ${task.id} did not finish within its progress budget${lastFeedback ? ': ' + lastFeedback : ''}`);
   error.code = 'EACCEPT';

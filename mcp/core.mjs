@@ -17,7 +17,7 @@ import path from 'node:path';
 const ROLES = ['code', 'write', 'research', 'figure', 'review'];
 const FORMATS = ['text', 'json', 'python', 'svg'];
 
-const MAX_CALLS = 96;
+const MAX_CALLS = 1000;
 const MAX_OUTPUT_TOKENS_PER_CALL = 65536;
 const AUTO_SPLIT_CODE_THRESHOLD = 2;
 
@@ -26,13 +26,13 @@ export const DEFAULT_LIMITS = Object.freeze({
   concurrency: 4,
   maxCalls: MAX_CALLS,
   maxInputBytesPerCall: 163840,
-  maxTotalInputBytes: 12 * 1024 * 1024,
+  maxTotalInputBytes: 256 * 1024 * 1024,
   maxOutputTokensPerCall: MAX_OUTPUT_TOKENS_PER_CALL,
   maxTotalReservedOutputTokens: MAX_CALLS * MAX_OUTPUT_TOKENS_PER_CALL,
   maxArtifactBytes: 131072,
   maxTaskArtifactBytes: 262144,
   callTimeoutMs: 300000,
-  runTimeoutMs: 900000,
+  runTimeoutMs: 3600000,
   maxRepairs: 3,
   maxSummaryChars: 2000,
 });
