@@ -1654,3 +1654,139 @@ test('efficiency upgrades: concurrency=4, Stage 2 Python AST syntax & write Chin
     await fs.rm(ws, { recursive: true, force: true });
   }
 });
+
+test('sandbox agent stops re-read loops with diagnostics and nudges wrap-up after passing test', async () => {
+  const { runSandboxTask } = await import('./sandbox_agent.mjs');
+  const ws = await mkWorkspace();
+  const runDir = path.join(ws, '.formation', 'runs', 'run-sandbox-loop');
+  await fs.mkdir(runDir, { recursive: true });
+  const limits = {
+    maxInputBytesPerCall: 393216,
+    maxOutputTokensPerCall: 4096,
+    maxTotalInputBytes: 16 * 1024 * 1024,
+    maxCalls: 64,
+    callTimeoutMs: 10000,
+    maxArtifactBytes: 256 * 1024,
+    maxTaskArtifactBytes: 512 * 1024,
+  };
+  try {
+    // 1) Sliding-window re-reads of the same small file must hit idleRounds cap quickly with diagnostics
+    let readRound = 0;
+    await assert.rejects(
+      () =>
+        runSandboxTask({
+          task: {
+            id: 'loop-read',
+            role: 'code',
+            instruction: 'edit a.py',
+            outputs: [{ path: 'a.py', format: 'python' }],
+          },
+          planName: 'loop-test',
+          rootReal: ws,
+          runDir,
+          parts: [{ label: 'workspace:a.py', text: 'x = 1\ny = 2\nz = 3\nw = 4\n' }],
+          limits,
+          endpoint: {
+            baseUrl: 'https://mock.local/v1',
+            apiKey: 'k',
+            model: 'mock',
+            fetchImpl: async () => {
+              readRound += 1;
+              return {
+                ok: true,
+                status: 200,
+                text: async () =>
+                  JSON.stringify({
+                    choices: [
+                      {
+                        finish_reason: 'tool_calls',
+                        message: {
+                          role: 'assistant',
+                          content: null,
+                          tool_calls: [
+                            {
+                              id: `c-${readRound}`,
+                              type: 'function',
+                              function: {
+                                name: 'read_file',
+                                arguments: JSON.stringify({ path: 'a.py', start_line: 1, end_line: readRound === 1 ? 4 : 3 }),
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  }),
+              };
+            },
+          },
+        }),
+      (e) => e.code === 'EACCEPT' && /rounds=\d+\/50/.test(e.message) && /recent=\[/.test(e.message)
+    );
+    assert.ok(readRound <= 10, `re-read loop should stop quickly, ran ${readRound} rounds`);
+
+    // 2) After writing output and passing a test, subsequent extra read triggers wrap-up nudge
+    let step = 0;
+    let sawWrapUpNudge = false;
+    const res = await runSandboxTask({
+      task: {
+        id: 'nudge-ok',
+        role: 'code',
+        instruction: 'write ok.py and test it',
+        outputs: [{ path: 'ok.py', format: 'python' }],
+      },
+      planName: 'nudge-test',
+      rootReal: ws,
+      runDir,
+      parts: [{ label: 'workspace:ok.py', text: 'def f():\n    return 1\n' }],
+      limits,
+      endpoint: {
+        baseUrl: 'https://mock.local/v1',
+        apiKey: 'k',
+        model: 'mock',
+        fetchImpl: async (_url, init) => {
+          step += 1;
+          const body = JSON.parse(init.body);
+          if (body.messages.some((m) => m.role === 'tool' && String(m.content).includes('Stop calling tools'))) {
+            sawWrapUpNudge = true;
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Done.' } }],
+                }),
+            };
+          }
+          const tc =
+            step === 1
+              ? { name: 'write_file', arguments: JSON.stringify({ path: 'ok.py', content: 'def f():\n    return 2\n' }) }
+              : step === 2
+              ? { name: 'run_test', arguments: JSON.stringify({ command: 'python', args: ['-c', 'import ok; assert ok.f() == 2'] }) }
+              : { name: 'read_file', arguments: JSON.stringify({ path: 'ok.py', start_line: 1, end_line: 2 }) };
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                choices: [
+                  {
+                    finish_reason: 'tool_calls',
+                    message: {
+                      role: 'assistant',
+                      content: null,
+                      tool_calls: [{ id: `s-${step}`, type: 'function', function: tc }],
+                    },
+                  },
+                ],
+              }),
+          };
+        },
+      },
+    });
+    assert.equal(sawWrapUpNudge, true, 'expected wrap-up nudge after passing test');
+    assert.equal(res.summary, 'Done.');
+  } finally {
+    await fs.rm(ws, { recursive: true, force: true });
+  }
+});

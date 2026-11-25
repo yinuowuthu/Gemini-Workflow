@@ -5,11 +5,11 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { applySearchReplaceEdits, atomicWriteFile, inside, normalizeRelPath, validateOutput } from './core.mjs';
 
-const MAX_ROUNDS = 200;
+const MAX_ROUNDS = 50;
 const MAX_TOOL_TEXT = 12000;
 const COMPACTED_TOOL_OUTPUT = JSON.stringify({
   compacted: true,
-  note: 'Earlier tool output omitted to stay within context budget; re-read if needed.',
+  note: 'Earlier tool output omitted to save context. Do NOT re-read files you already read or edited unless a specific test/error line requires it.',
 });
 const TEST_DIR = '.sandbox-tests';
 const SKIP = new Set(['.git', '.formation', 'node_modules', '__pycache__', '.sandbox_evidence.json']);
@@ -389,7 +389,7 @@ export async function runSandboxTask({
     }
   }
   const messages = [
-    { role: 'system', content: `Implement the task using these tools. Edit declared outputs only. Put disposable tests under ${TEST_DIR}/. Run relevant tests, inspect failures and fix them. When finished, return a short summary in plain text.` },
+    { role: 'system', content: `Implement the task using these tools. Edit declared outputs only. Put disposable tests under ${TEST_DIR}/. Run relevant tests, inspect failures and fix them. Avoid re-reading files you already read or wrote; once all declared outputs are written and verified, immediately return a short plain-text summary without further tool calls.` },
     { role: 'user', content: [
       `PLAN: ${planName}\nTASK: ${task.id}\n${task.instruction}`,
       `COPIED INPUTS:\n${inputIndex.join('\n')}`,
@@ -402,6 +402,8 @@ export async function runSandboxTask({
   const calls = [];
   const testOutcomes = new Set();
   const seenReads = new Set();
+  const readRanges = new Map();
+  const recentActions = [];
   const fetchImpl = endpoint.fetchImpl ?? globalThis.fetch;
   const url = `${endpoint.baseUrl.replace(/\/+$/, '')}/chat/completions`;
   let maxTokens = limits.maxOutputTokensPerCall;
@@ -411,6 +413,8 @@ export async function runSandboxTask({
   const compactThreshold = Math.floor(limits.maxInputBytesPerCall * 0.85);
   let inputTotal = 0;
   let idleRounds = 0;
+  let lastTestPassed = false;
+  let lastNudgeRound = 0;
   let lastFeedback;
 
   for (let round = 1; round <= MAX_ROUNDS; round++) {
@@ -481,6 +485,7 @@ export async function runSandboxTask({
     if (toolCalls.length) assistant.tool_calls = toolCalls;
     messages.push(assistant);
     let progress = false;
+    let wroteThisRound = false;
     for (const call of toolCalls) {
       signal?.throwIfAborted();
       let result;
@@ -514,10 +519,32 @@ export async function runSandboxTask({
           const lines = utf8.decode(await fs.readFile(abs)).split(/\r?\n/);
           const last = Math.min(end, start + 399, lines.length);
           result = { start_line: start, end_line: last, total_lines: lines.length, text: clipped(lines.slice(start - 1, last).join('\n')) };
-          const readKey = `read:${relRead.toLowerCase()}:${start}-${last}`;
-          if (!seenReads.has(readKey)) {
+          const fileKey = relRead.toLowerCase();
+          const readKey = `read:${fileKey}:${start}-${last}`;
+          const intervals = readRanges.get(fileKey) || [];
+          let uncovered = false;
+          let cursor = start;
+          for (const [s, e] of intervals) {
+            if (e < cursor) continue;
+            if (s > last) break;
+            if (s > cursor) { uncovered = true; break; }
+            cursor = Math.max(cursor, e + 1);
+            if (cursor > last) break;
+          }
+          if (cursor <= last) uncovered = true;
+          if (uncovered) {
+            intervals.push([start, last]);
+            intervals.sort((a, b) => a[0] - b[0]);
+            const merged = [];
+            for (const iv of intervals) {
+              if (!merged.length || iv[0] > merged[merged.length - 1][1] + 1) merged.push([...iv]);
+              else merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], iv[1]);
+            }
+            readRanges.set(fileKey, merged);
             seenReads.add(readKey);
             progress = true;
+          } else {
+            result.note = 'All lines in this range were already read earlier. Do not re-read; proceed to edit, test, or finish.';
           }
         } else if (name === 'write_file' || name === 'edit_file') {
           const requested = relPath(args.path);
@@ -539,7 +566,11 @@ export async function runSandboxTask({
           }
           const updated = Buffer.from(content, 'utf8');
           const changed = !before || !before.equals(updated);
-          if (changed) await atomicWriteFile(abs, updated);
+          if (changed) {
+            await atomicWriteFile(abs, updated);
+            wroteThisRound = true;
+            lastTestPassed = false;
+          }
           if (output) touched.add(key);
           progress ||= changed;
           result = { path: rel, bytes: updated.length, changed };
@@ -547,6 +578,7 @@ export async function runSandboxTask({
           const argsList = args.args ?? [];
           result = await runTest(sandboxDir, args.command, argsList, signal);
           testLogs.push({ command: args.command, args: argsList, ...result });
+          lastTestPassed = result.exitCode === 0;
           const key = JSON.stringify([args.command, argsList, result.exitCode, result.stderr, result.stdout]);
           progress ||= !testOutcomes.has(key);
           testOutcomes.add(key);
@@ -557,10 +589,26 @@ export async function runSandboxTask({
         signal?.throwIfAborted();
         result = { error: e.message };
       }
+      const toolLabel = call.function?.name || 'unknown';
+      const detail = result.error ? 'err' : result.exitCode !== undefined ? `exit=${result.exitCode}` : (result.path || '');
+      recentActions.push(`r${round}:${toolLabel}${detail ? `(${detail})` : ''}`);
+      if (recentActions.length > 8) recentActions.shift();
       await onStep?.({
         type: 'tool-end', round, tool: call.function?.name, ok: !result.error,
         ...(result.exitCode !== undefined && { exitCode: result.exitCode }),
       });
+      if (call === toolCalls[toolCalls.length - 1] && touched.size === outputs.size && !wroteThisRound) {
+        const shouldNudge =
+          (lastTestPassed && round >= 3) ||
+          round >= 18 ||
+          round >= MAX_ROUNDS - 5;
+        if (shouldNudge && round - lastNudgeRound >= 3) {
+          lastNudgeRound = round;
+          result.host_hint = lastTestPassed
+            ? 'All declared output files are written and your latest test passed (exitCode=0). Stop calling tools and reply now with a brief plain-text summary to finish the task.'
+            : 'All declared output files already exist. Stop re-reading files; if needed run one final verification test, otherwise reply now in plain text (with no tool calls) to submit your work.';
+        }
+      }
       messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
     }
     if (!toolCalls.length) {
@@ -599,9 +647,10 @@ export async function runSandboxTask({
       messages.push({ role: 'user', content: `Host validation requires another iteration:\n${lastFeedback}` });
     }
     idleRounds = progress ? 0 : idleRounds + 1;
-    if (idleRounds >= 8) break;
+    if (idleRounds >= 6) break;
   }
-  const error = new Error(`Sandbox task ${task.id} did not finish within its progress budget${lastFeedback ? ': ' + lastFeedback : ''}`);
+  const diag = `rounds=${calls.length}/${MAX_ROUNDS}, idleRounds=${idleRounds}, touched=${touched.size}/${outputs.size}, recent=[${recentActions.slice(-5).join(', ')}]`;
+  const error = new Error(`Sandbox task ${task.id} did not finish within its progress budget (${diag})${lastFeedback ? ': ' + lastFeedback : ''}`);
   error.code = 'EACCEPT';
   throw error;
 }
