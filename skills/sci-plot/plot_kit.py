@@ -32,8 +32,8 @@ LINE_STYLES = ["-", "--", "-.", ":"]
 MARKERS = ["o", "s", "^", "D", "v", "P"]
 
 
-def setup_sci_style(base_size=9.0):
-    """配置中文宋体 + 西文 Times New Roman、STIX 数学字体与学术坐标轴样式（0 缺字/粗体警告）。"""
+def setup_sci_style(base_size=10.5):
+    """配置中文宋体 + 西文 Times New Roman、STIX 数学字体与学术坐标轴样式（0 缺字/粗体警告，贴合 Word 五号清晰阅读字号）。"""
     mpl.rcParams.update({
         "font.family": ["Times New Roman", "SimSun", "DejaVu Sans"],
         "mathtext.fontset": "stix",
@@ -44,13 +44,13 @@ def setup_sci_style(base_size=9.0):
         "xtick.labelsize": base_size - 0.5,
         "ytick.labelsize": base_size - 0.5,
         "legend.fontsize": base_size - 0.5,
-        "axes.linewidth": 0.8,
-        "lines.linewidth": 1.4,
-        "lines.markersize": 4.8,
+        "axes.linewidth": 0.9,
+        "lines.linewidth": 1.6,
+        "lines.markersize": 5.5,
         "xtick.direction": "in",
         "ytick.direction": "in",
-        "xtick.major.width": 0.8,
-        "ytick.major.width": 0.8,
+        "xtick.major.width": 0.9,
+        "ytick.major.width": 0.9,
         "savefig.dpi": 600,
         "savefig.bbox": "tight",
         "savefig.pad_inches": 0.04,
@@ -85,7 +85,7 @@ def style_axes(ax, xlabel="", ylabel="", panel_label="", grid=True, top_right_of
             1.04,
             panel_label,
             transform=ax.transAxes,
-            fontsize=9.5,
+            fontsize=11.0,
             fontweight="bold",
             fontfamily="Times New Roman",
             va="bottom",

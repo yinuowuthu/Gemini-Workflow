@@ -179,7 +179,8 @@ GB/T 7714—2025 的一处实质变化：西文与汉语拼音著者姓氏由全
 
 脚本位于 `~/.gemini/config/plugins/gemini-workflow/skills/cn-academic-docx/`：
 
-- **`docx_kit.py`**（内置高层排版库，沙箱内可直接 `import docx_kit`，外部脚本将本目录加入 `sys.path` 即可）：封装 `create_report_doc`、`add_title`、`add_heading_cn`、`add_body`、`add_figure`、`add_three_line_table`、`add_markdown_body`、`round_half_up`，开箱即含双通道字体、字符级缩进、`SEQ`/`PAGE`/`NUMPAGES` 域与固定列宽三线表，避免每次从零手写底层 OOXML。
+- **`docx_kit.py`**（内置高层排版库，沙箱内可直接 `import docx_kit`，外部脚本将本目录加入 `sys.path` 即可）：封装 `open_template_doc`、`create_report_doc`、`add_title`、`add_heading_cn`、`add_body`、`add_equation`（原生 OMML 行间公式 + 三列无框编号表）、`add_figure`、`add_three_line_table`、`add_markdown_body`、`round_half_up`，开箱即含双通道字体、字符级缩进、`SEQ`/`PAGE`/`NUMPAGES` 域与固定列宽三线表，避免每次从零手写底层 OOXML。
+- **`docx_render.py`**（一键转图目检）：`python ~/.gemini/config/plugins/gemini-workflow/skills/cn-academic-docx/docx_render.py 稿件.docx --out-dir _work/pages`，自动走 Word COM（兜底 LibreOffice）导 PDF 并逐页渲染 PNG。
 - `probe_template.py` / `lint_docx.py`：模板探测与成稿格式巡检。
 
 ```powershell

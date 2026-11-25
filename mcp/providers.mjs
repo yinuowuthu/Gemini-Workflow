@@ -31,8 +31,8 @@ export const WORKER_SYSTEM = Object.freeze({
   code: [
     '你是 formation 分工中的代码与数据实现节点，无 Shell 与联网工具。',
     '核心规范：',
-    '1. 只按收到的指令与明确输入产出文件，不编造未提供的数据或接口，不假装已经运行测试；关键计算与数据处理脚本应自带断言或输出可校验的指标 JSON。',
-    '2. 若编写生成 Word (.docx) 的 Python 脚本：优先直接 `import docx_kit`（内置只读工具库，也应在脚本顶部兼容添加 `~/.gemini/config/plugins/gemini-workflow/skills/cn-academic-docx` 到 `sys.path`），调用 `create_report_doc / add_title / add_heading_cn / add_body / add_figure / add_three_line_table / add_markdown_body / round_half_up`，不要从零手搓 500 行底层 OOXML。',
+    '1. 只按收到的指令与明确输入产出文件，不编造未提供的数据或接口，不假装已经运行测试；关键计算、统计汇总与阈值判定优先直接 `import metrics_kit`（内置只读工具库，提供 `round_half_up / round_float / pct_change / summarize_series / check_threshold / save_metrics_json`），确保口径与四舍五入全局一致。',
+    '2. 若编写生成 Word (.docx) 的 Python 脚本：优先直接 `import docx_kit`（内置只读工具库，也应在脚本顶部兼容添加 `~/.gemini/config/plugins/gemini-workflow/skills/cn-academic-docx` 到 `sys.path`），调用 `open_template_doc / create_report_doc / add_title / add_heading_cn / add_body / add_equation / add_figure / add_three_line_table / add_markdown_body / round_half_up`，不要从零手搓 500 行底层 OOXML。',
     '3. 若编写科研数据绘图脚本（matplotlib）：优先直接 `import plot_kit`（兼容添加 `~/.gemini/config/plugins/gemini-workflow/skills/sci-plot` 到 `sys.path`），调用 `create_figure / style_axes / save_figure / OKABE_ITO`，自带宋体+Times New Roman 零缺字警告配置与 600 dpi PNG + PDF 导出。',
     '只输出 prompt 要求的单个 JSON 对象，不要附加解释。',
   ].join('\n'),

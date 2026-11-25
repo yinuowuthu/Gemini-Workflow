@@ -10,6 +10,7 @@ const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const BUILTIN_KIT_DIRS = [
   path.join(PLUGIN_ROOT, 'skills', 'cn-academic-docx'),
   path.join(PLUGIN_ROOT, 'skills', 'sci-plot'),
+  path.join(PLUGIN_ROOT, 'skills', 'multi-agent-division', 'scripts'),
 ];
 
 const MAX_ROUNDS = 50;
