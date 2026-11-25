@@ -760,7 +760,8 @@ async function validateResponse(text, task, limits, baseTexts = null) {
 
 export async function runPlan(plan, options) {
   if (!isPlainObject(options)) throw err('EINVALIDOPTIONS', 'options must be an object');
-  const { root, runDir, roles, generate, signal, onProgress, systemPrompts, repairNotes, sandboxRunner } = options;
+  const { root, runDir, roles, generate, signal, onProgress, systemPrompts,
+    repairNotes, repairId, executionId, requireState, sandboxRunner } = options;
   const limits = normalizeLimits(options.limits);
   const normalizedRoles = normalizeRoles(roles);
   if (!normalizedRoles) throw err('EINVALIDROLES', 'options.roles must define all five fixed roles');
@@ -877,6 +878,7 @@ export async function runPlan(plan, options) {
       resumed = true;
       ownsState = true;
     } else {
+      if (repairId || requireState) throw err('ESTATE', 'state.json is missing; refusing to reset the resume ledger');
       state = {
         version: 1,
         runId: randomUUID(),
@@ -895,6 +897,7 @@ export async function runPlan(plan, options) {
     }
     // Old sandbox runs keep their locked limits in the fingerprint and their
     // cumulative usage in state, but resume with the expanded run budget.
+    if (executionId) state.executionId = executionId;
     const budgetLimits = resumed && sandboxRunner && thePlan.tasks.some((t) => t.role === 'code') &&
       limits.maxCalls === 32 && limits.maxTotalInputBytes === 2 * 1024 * 1024 &&
       limits.maxTotalReservedOutputTokens === 32 * MAX_OUTPUT_TOKENS_PER_CALL
@@ -986,7 +989,7 @@ export async function runPlan(plan, options) {
     }
     // Explicit review-driven repairs: reset only targeted nodes (and let descendants cascade below)
     // while keeping state.budget intact so untouched completed nodes are reused with zero re-billing.
-    if (resumed && normalizedRepairs) {
+    if (resumed && normalizedRepairs && (!repairId || state.repairId !== repairId)) {
       for (const taskId of Object.keys(normalizedRepairs)) {
         const n = state.nodes[taskId];
         if (!n) throw err('EINVALIDREPAIR', `repair task "${taskId}" is not in plan`);
@@ -997,6 +1000,7 @@ export async function runPlan(plan, options) {
         n.repairs = 0;
         if (!repaired.includes(taskId)) repaired.push(taskId);
       }
+      if (repairId) state.repairId = repairId;
     }
     // a re-run upstream invalidates every completed descendant: new code must not ship with old docs
     const rerun = new Set(repaired);
@@ -1130,8 +1134,9 @@ export async function runPlan(plan, options) {
       return { parts, inputDigest: sha256(JSON.stringify(digestEntries)) };
     };
 
-    const buildPrompt = (task, parts) =>
-      buildTaskPrompt(thePlan.name, task, parts, normalizedRepairs && normalizedRepairs[task.id] ? normalizedRepairs[task.id] : '');
+    const getRepairFeedback = (id) => normalizedRepairs && Object.hasOwn(normalizedRepairs, id)
+      ? normalizedRepairs[id] : undefined;
+    const buildPrompt = (task, parts) => buildTaskPrompt(thePlan.name, task, parts, getRepairFeedback(task.id));
 
     const callModel = async (task, system, prompt, attempt) => {
       const remaining = deadline - Date.now();
@@ -1225,7 +1230,8 @@ export async function runPlan(plan, options) {
       emit({ type: 'task-start', taskId: task.id });
       try {
         const { parts, inputDigest } = await buildInputs(task);
-        const reuseSandbox = resumed;
+        const inputsChanged = node.inputDigest !== undefined && node.inputDigest !== inputDigest;
+        const repairFeedback = getRepairFeedback(task.id);
         const baseTexts = new Map();
         for (const p of parts) {
           if (p.label.startsWith('workspace:')) {
@@ -1306,14 +1312,14 @@ export async function runPlan(plan, options) {
           }
           const controller = new AbortController();
           activeControllers.add(controller);
-          if (!reuseSandbox) delete node.inputDigest;
           try {
             if (stopped || signal?.aborted) throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled');
             const route = normalizedRoles[task.role];
             const parsed = await sandboxRunner({
               task, planName: thePlan.name, rootReal, runDir: runReal, parts, baseTexts, limits,
-              isResume: resumed, reuseSandbox,
-              repairFeedback: normalizedRepairs?.[task.id],
+              isResume: resumed, reuseSandbox: resumed, inputsChanged,
+              repairFeedback,
+              repairId: repairFeedback ? repairId : undefined,
               signal: controller.signal,
               onStep: async (step) => {
                 if (controller.signal.aborted) throw controller.signal.reason;
@@ -1490,7 +1496,10 @@ export async function runPlan(plan, options) {
     }
 
     const allCompleted = thePlan.tasks.every((t) => nodeOf(t.id).status === 'completed');
-    const status = allCompleted ? 'completed' : stopped && stopped.code === 'ECANCEL' ? 'cancelled' : 'failed';
+    const statuses = thePlan.tasks.map((t) => nodeOf(t.id).status);
+    const status = allCompleted ? 'completed'
+      : externalAborted || stopped?.code === 'ECANCEL' ? 'cancelled'
+      : !stopped && statuses.includes('paused') && !statuses.includes('failed') ? 'paused' : 'failed';
     state.status = status;
     state.finishedAt = nowIso();
     await saveState();

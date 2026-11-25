@@ -386,20 +386,31 @@ export function resolveCodexBin(codexBin, env = process.env) {
   return 'codex';
 }
 
+async function codexInvocation(bin) {
+  if (/\.(?:mjs|cjs|js)$/i.test(bin)) return [process.execPath, path.resolve(bin)];
+  if (process.platform !== 'win32' || !/\.(?:cmd|bat)$/i.test(bin)) return [bin];
+  // npm's official shim delegates to this JS entry point. Launch it directly so
+  // cmd.exe cannot reinterpret quotes or metacharacters in model and file arguments.
+  const npmEntry = path.resolve(path.dirname(bin), 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+  if (path.basename(bin).toLowerCase() === 'codex.cmd' &&
+      await fs.stat(npmEntry).then((st) => st.isFile(), () => false)) return [process.execPath, npmEntry];
+  throw providerErr('EAUTH', 'Use the Codex executable or the official npm Codex installation on Windows.');
+}
+
 export async function probeCodexCli({ codexBin, env = process.env } = {}) {
   const bin = resolveCodexBin(codexBin, env);
+  let command, prefix;
+  try {
+    [command, ...prefix] = await codexInvocation(bin);
+  } catch (e) {
+    return { ok: false, bin, error: e.message };
+  }
   const runOne = (args) =>
     new Promise((resolve) => {
-      const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
-      const child = isWinCmd
-        ? spawn('cmd.exe', ['/d', '/s', '/c', bin, ...args], {
-            stdio: ['ignore', 'pipe', 'pipe'],
-            windowsHide: true,
-          })
-        : spawn(bin, args, {
-            stdio: ['ignore', 'pipe', 'pipe'],
-            windowsHide: true,
-          });
+      const child = spawn(command, [...prefix, ...args], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
       let out = '';
       let err = '';
       const timer = setTimeout(() => {
@@ -455,6 +466,7 @@ export async function callCodexCli({
 }) {
   const effort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(reasoningEffort) ? reasoningEffort : 'high';
   const bin = resolveCodexBin(codexBin);
+  const [command, ...prefix] = await codexInvocation(bin);
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agw-codex-'));
   const outFile = path.join(tmpDir, `last-${randomUUID()}.txt`);
@@ -467,11 +479,15 @@ export async function callCodexCli({
       '-s', 'read-only',
       '--ephemeral',
       '--skip-git-repo-check',
+      '--ignore-user-config',
+      '--ignore-rules',
       '--disable', 'apps',
       '--disable', 'plugins',
+      '--disable', 'hooks',
       '--color', 'never',
       '--json',
       '-c', 'approval_policy="never"',
+      '-c', 'web_search="disabled"',
       '-c', `model_reasoning_effort="${effort}"`,
       '-o', outFile,
     ];
@@ -492,22 +508,16 @@ export async function callCodexCli({
 
     const result = await new Promise((resolve, reject) => {
       if (signal?.aborted) {
-        reject(providerErr('ECANCEL', 'codex CLI cancelled before start'));
+        reject(signal.reason instanceof Error ? signal.reason : providerErr('ECANCEL', 'codex CLI cancelled before start'));
         return;
       }
 
-      const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
-      const child = isWinCmd
-        ? spawn('cmd.exe', ['/d', '/s', '/c', bin, ...cliArgs], {
-            cwd: cwd || os.tmpdir(),
-            stdio: ['pipe', 'pipe', 'pipe'],
-            windowsHide: true,
-          })
-        : spawn(bin, cliArgs, {
-            cwd: cwd || os.tmpdir(),
-            stdio: ['pipe', 'pipe', 'pipe'],
-            windowsHide: true,
-          });
+      const child = spawn(command, [...prefix, ...cliArgs], {
+        cwd: cwd || os.tmpdir(),
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+      });
 
       let stdout = '';
       let stderr = '';
@@ -521,30 +531,32 @@ export async function callCodexCli({
         else resolve(val);
       };
 
-      const killTree = () => {
+      const killChild = () => {
+        try {
+          if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL');
+          else child.kill();
+        } catch {
+          /* already exited */
+        }
+      };
+      const onAbort = () => {
         if (process.platform === 'win32' && child.pid) {
+          const taskkill = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
           try {
-            const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            const killer = spawn(taskkill, ['/PID', String(child.pid), '/T', '/F'], {
               stdio: 'ignore',
               windowsHide: true,
             });
-            killer.on('error', () => {
-              /* ignore taskkill launch failures */
+            killer.on('error', killChild);
+            killer.on('close', (code) => {
+              if (code !== 0) killChild();
             });
+            return;
           } catch {
-            /* fallback below */
+            /* Fall back to terminating the child directly. */
           }
         }
-        try {
-          child.kill();
-        } catch {
-          /* ignore */
-        }
-      };
-
-      const onAbort = () => {
-        killTree();
-        finish(providerErr('ETIMEOUT', 'codex CLI aborted or timed out'));
+        killChild();
       };
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
@@ -552,7 +564,9 @@ export async function callCodexCli({
       const outDecoder = new StringDecoder('utf8');
       const errDecoder = new StringDecoder('utf8');
       let jsonlBuf = '';
+      let discardLine = false;
       let lastAgentText = '';
+      let turnFailure = '';
       const appendTail = (cur, text) => {
         const next = cur + text;
         return next.length > MAX_STDIO_CHARS ? next.slice(-MAX_STDIO_CHARS) : next;
@@ -568,29 +582,50 @@ export async function callCodexCli({
         }
         const at = new Date().toISOString();
         const item = ev?.item;
+        if (ev?.type === 'turn.failed') {
+          turnFailure = String(ev.error?.message || 'Codex turn failed');
+          return;
+        }
+        const progress = (action) => {
+          try {
+            onProgress?.({ at, action });
+          } catch {
+            /* A telemetry consumer must not interrupt the subprocess. */
+          }
+        };
         if (ev?.type === 'turn.started') {
-          onProgress?.({ at, action: '已连接审查模型，开始分析审查包…' });
+          progress('已连接审查模型，开始分析审查包…');
         } else if (ev?.type === 'item.started' && item?.type === 'command_execution') {
           const cmd = String(item.command || '').replace(/\s+/g, ' ').trim();
           const shortCmd = cmd.length > 90 ? cmd.slice(0, 87) + '…' : cmd;
-          onProgress?.({ at, action: shortCmd ? `正在读取/检查：${shortCmd}` : '正在执行只读检查命令…' });
+          progress(shortCmd ? `正在读取/检查：${shortCmd}` : '正在执行只读检查命令…');
         } else if (ev?.type === 'item.completed' && item?.type === 'command_execution') {
-          onProgress?.({ at, action: `已完成只读检查（exit=${item.exit_code ?? 0}）` });
-        } else if (ev?.type === 'item.completed' && item?.type === 'agent_message' && typeof item.text === 'string') {
+          progress(Number.isInteger(item.exit_code) ? `已完成只读检查（exit=${item.exit_code}）` : '只读检查已结束');
+        } else if (ev?.type === 'item.completed' && item?.type === 'agent_message' && typeof item.text === 'string' && item.text.trim()) {
           lastAgentText = item.text.trim();
-          onProgress?.({ at, action: '已生成审查意见，正在整理最终结论…' });
+          progress('已生成审查意见，正在整理最终结论…');
         }
       };
-      child.stdout.on('data', (chunk) => {
-        const text = outDecoder.write(chunk);
+      const consumeStdout = (text) => {
         stdout = appendTail(stdout, text);
-        jsonlBuf += text;
-        let nl;
-        while ((nl = jsonlBuf.indexOf('\n')) >= 0) {
-          handleJsonLine(jsonlBuf.slice(0, nl));
-          jsonlBuf = jsonlBuf.slice(nl + 1);
+        let start = 0;
+        while (start < text.length) {
+          const nl = text.indexOf('\n', start);
+          const end = nl === -1 ? text.length : nl;
+          if (!discardLine && jsonlBuf.length + end - start <= MAX_STDIO_CHARS) {
+            jsonlBuf += text.slice(start, end);
+          } else {
+            discardLine = true;
+            jsonlBuf = '';
+          }
+          if (nl === -1) break;
+          if (!discardLine) handleJsonLine(jsonlBuf);
+          discardLine = false;
+          jsonlBuf = '';
+          start = nl + 1;
         }
-      });
+      };
+      child.stdout.on('data', (chunk) => consumeStdout(outDecoder.write(chunk)));
       child.stderr.on('data', (chunk) => {
         stderr = appendTail(stderr, errDecoder.write(chunk));
       });
@@ -601,12 +636,14 @@ export async function callCodexCli({
         finish(providerErr('EAUTH', `failed to launch official Codex CLI (${bin}): ${e.message}`));
       });
       child.on('close', (code) => {
-        const remOut = outDecoder.end();
-        stdout = appendTail(stdout, remOut);
-        jsonlBuf += remOut;
-        if (jsonlBuf.trim()) handleJsonLine(jsonlBuf);
+        if (signal?.aborted) {
+          finish(signal.reason instanceof Error ? signal.reason : providerErr('ECANCEL', 'codex CLI cancelled'));
+          return;
+        }
+        consumeStdout(outDecoder.end());
+        if (!discardLine && jsonlBuf) handleJsonLine(jsonlBuf);
         stderr = appendTail(stderr, errDecoder.end());
-        finish(null, { code, stdout, stderr, lastAgentText });
+        finish(null, { code, stdout, stderr, lastAgentText, turnFailure });
       });
 
       try {
@@ -624,15 +661,15 @@ export async function callCodexCli({
       lastMsg = '';
     }
 
-    if (result.code !== 0) {
-      const detail = (result.stderr || result.stdout || lastMsg || '').trim().slice(-600);
-      if (/login|auth|unauthorized|401|403/i.test(detail)) {
+    if (result.code !== 0 || result.turnFailure) {
+      const detail = (result.turnFailure || result.stderr.trim() || result.stdout.trim() || lastMsg).trim().slice(-600);
+      if (/login|\bauth(?:entication)?\b|unauthorized|\b40[13]\b/i.test(detail)) {
         throw providerErr('EAUTH', `Codex CLI 未登录或订阅鉴权失败，请先在终端运行 codex login：${detail}`);
       }
-      if (/rate|quota|limit|429/i.test(detail)) {
+      if (/rate.limit|\bquota\b|usage limit|\b429\b/i.test(detail)) {
         throw providerErr('ERATE_LIMIT', `Codex CLI ChatGPT Plus 额度受限：${detail}`);
       }
-      throw providerErr('EPROVIDER', `Codex CLI exited with code ${result.code}: ${detail}`);
+      throw providerErr('EPROVIDER', `Codex CLI failed (exit=${result.code}): ${detail}`);
     }
 
     const text = lastMsg || result.lastAgentText || '';

@@ -13,7 +13,8 @@ const COMPACTED_TOOL_OUTPUT = JSON.stringify({
 });
 const TEST_DIR = '.sandbox-tests';
 const CHECKPOINT_FILE = '.sandbox_checkpoint.json';
-const SKIP = new Set(['.git', '.formation', 'node_modules', '__pycache__', '.sandbox_evidence.json', CHECKPOINT_FILE]);
+const INPUTS_FILE = '.sandbox_inputs.json';
+const SKIP = new Set(['.git', '.formation', 'node_modules', '__pycache__', '.sandbox_evidence.json', CHECKPOINT_FILE, INPUTS_FILE]);
 const WIN = process.platform === 'win32';
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -270,7 +271,7 @@ async function runTest(sandboxDir, command, args, signal) {
   const python = await findPython(sandboxDir);
   signal?.throwIfAborted();
   return new Promise((resolve) => {
-    const child = spawn(python, ['-B', '-X', 'utf8', '-c', TEST_BOOTSTRAP, command, ...args], {
+    const child = spawn(python, ['-I', '-S', '-B', '-X', 'utf8', '-c', TEST_BOOTSTRAP, command, ...args], {
       cwd: sandboxDir, env, shell: false, windowsHide: true, detached: !WIN,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -323,7 +324,7 @@ async function runTest(sandboxDir, command, args, signal) {
 
 export async function runSandboxTask({
   task, planName, rootReal, runDir, parts = [], baseTexts, limits, endpoint, signal, onStep, repairFeedback,
-  isResume = false, reuseSandbox = isResume,
+  isResume = false, reuseSandbox = isResume, inputsChanged = false, repairId,
 }) {
   const runReal = await fs.realpath(runDir);
   if (runReal === rootReal || !inside(rootReal, runReal) || !/^[a-z][a-z0-9-]{0,31}$/.test(task.id)) {
@@ -346,6 +347,26 @@ export async function runSandboxTask({
   }));
   const copied = new Map();
   const inputIndex = [];
+  const readMetadata = async (name) => {
+    try {
+      const file = await checkedPath(sandboxDir, name);
+      if ((await fs.stat(file)).size <= 64 * 1024) {
+        const data = JSON.parse(await fs.readFile(file, 'utf8'));
+        if (data && typeof data === 'object' && !Array.isArray(data)) return data;
+      }
+    } catch {
+      /* Missing, malformed or unsafe metadata cannot establish provenance. */
+    }
+    return null;
+  };
+  const priorInputs = previous && reuseSandbox ? await readMetadata(INPUTS_FILE) : null;
+  const savedCheckpoint = previous && reuseSandbox && !inputsChanged ? await readMetadata(CHECKPOINT_FILE) : null;
+  const checkpoint = savedCheckpoint?.repairId === repairId && (!repairFeedback || repairId)
+    ? savedCheckpoint : null;
+  const clearCheckpoint = () => fs.unlink(path.join(sandboxDir, CHECKPOINT_FILE)).catch((e) => {
+    if (e.code !== 'ENOENT') throw e;
+  });
+  if (!checkpoint) await clearCheckpoint();
   for (const part of parts) {
     signal?.throwIfAborted();
     const match = /^(workspace:|task:[a-z][a-z0-9-]*:)(.+)$/s.exec(part.label);
@@ -359,56 +380,66 @@ export async function runSandboxTask({
     const prior = copied.get(key);
     if (prior && prior.hash !== hash) throw new Error(`Sandbox input collision: ${part.label} and ${prior.label}`);
     const rel = outputs.get(key)?.path || prior?.rel || inputRel;
-    if (!prior) {
-      const dest = await checkedPath(sandboxDir, rel, { makeDirs: true, missing: true });
-      const isUpstreamTask = match[1].startsWith('task:');
-      const isDeclaredOutput = outputs.has(key);
-      if (reuseSandbox && isDeclaredOutput && !isUpstreamTask) {
-        // Preserve previously edited declared output in sandbox across resume/repair
-        await fs.writeFile(dest, bytes, { flag: 'wx' }).catch((e) => {
-          if (e.code !== 'EEXIST') throw e;
-        });
-      } else {
-        // Always refresh non-output workspace inputs and upstream task artifacts
-        await atomicWriteFile(dest, bytes);
-      }
-      copied.set(key, { hash, bytes: bytes.length, label: part.label, rel });
+    if (!prior || match[1].startsWith('task:')) {
+      copied.set(key, { hash, bytes: bytes.length, content: bytes, label: part.label, rel });
     }
     inputIndex.push(`${part.label} -> ${rel}`);
   }
+  const refreshed = new Set();
+  for (const [key, input] of copied) {
+    const dest = await checkedPath(sandboxDir, input.rel, { makeDirs: true, missing: true });
+    const sameBase = priorInputs ? priorInputs[key] === input.hash : !inputsChanged;
+    if (reuseSandbox && outputs.has(key) && input.label.startsWith('workspace:') && sameBase) {
+      try {
+        await fs.writeFile(dest, input.content, { flag: 'wx' });
+      } catch (e) {
+        if (e.code === 'EEXIST') continue;
+        throw e;
+      }
+    } else {
+      await atomicWriteFile(dest, input.content);
+    }
+    refreshed.add(key);
+  }
+  await atomicWriteFile(path.join(sandboxDir, INPUTS_FILE), JSON.stringify(Object.fromEntries(
+    [...copied].filter(([key]) => outputs.has(key)).map(([key, input]) => [key, input.hash])
+  )));
 
   const baselineFor = (key) => {
     const text = baseTexts?.get(key);
     return copied.get(key) ?? (text === undefined ? null : { hash: digest(text), bytes: Buffer.byteLength(text) });
   };
   const touched = new Set();
+  const writtenUnchanged = new Map();
   const preserved = [];
   let checkpointNote = '';
   if (previous && reuseSandbox) {
     for (const [key, output] of outputs) {
       signal?.throwIfAborted();
+      if (refreshed.has(key)) continue;
       try {
         const abs = await checkedPath(sandboxDir, output.path);
         const baseline = baselineFor(key);
-        if (baseline && (await fs.stat(abs)).size === baseline.bytes && digest(await fs.readFile(abs)) === baseline.hash) continue;
+        if (baseline && (await fs.stat(abs)).size === baseline.bytes && digest(await fs.readFile(abs)) === baseline.hash) {
+          if (checkpoint?.outputHashes?.[key] !== baseline.hash) continue;
+          writtenUnchanged.set(key, baseline.hash);
+        }
         touched.add(key);
         preserved.push(output.path);
       } catch (e) {
         if (e.code !== 'ENOENT') throw e;
       }
     }
-    try {
-      const cpRaw = await fs.readFile(path.join(sandboxDir, CHECKPOINT_FILE), 'utf8');
-      const cp = JSON.parse(cpRaw);
+    if (checkpoint) {
+      const cp = checkpoint;
       const cpLines = [
-        `上次执行已推进 ${cp.roundsUsed ?? '?'} 轮，已写入 ${Array.isArray(cp.touchedOutputs) ? cp.touchedOutputs.length : preserved.length}/${outputs.size} 份声明产物。`,
-        cp.lastTestSummary ? `最近一次测试结果：${cp.lastTestSummary}` : '',
-        Array.isArray(cp.recentActions) && cp.recentActions.length ? `最近步骤：${cp.recentActions.slice(-5).join(', ')}` : '',
-        cp.lastFeedback ? `上次校验提示：${cp.lastFeedback}` : '',
+        `上次执行已推进 ${cp.roundsUsed ?? '?'} 轮，本次保留 ${preserved.length}/${outputs.size} 份声明产物。`,
+        typeof cp.lastTestSummary === 'string' && cp.lastTestSummary ? `最近一次测试结果：${cp.lastTestSummary}` : '',
+        Array.isArray(cp.recentActions) && cp.recentActions.length
+          ? `最近步骤：${cp.recentActions.filter((a) => typeof a === 'string').slice(-5).join(', ')}` : '',
+        typeof cp.lastFeedback === 'string' && cp.lastFeedback ? `上次校验提示：${cp.lastFeedback}` : '',
       ].filter(Boolean);
       if (cpLines.length) checkpointNote = `RESUMED CHECKPOINT:\n${cpLines.join('\n')}`;
-    } catch {
-      /* no prior checkpoint */
     }
   }
   const messages = [
@@ -595,7 +626,12 @@ export async function runSandboxTask({
             wroteThisRound = true;
             lastTestPassed = false;
           }
-          if (output) touched.add(key);
+          if (output) {
+            touched.add(key);
+            const baseline = copied.get(key);
+            if (baseline?.bytes === updated.length && baseline.hash === digest(updated)) writtenUnchanged.set(key, baseline.hash);
+            else writtenUnchanged.delete(key);
+          }
           progress ||= changed;
           result = { path: rel, bytes: updated.length, changed };
         } else if (name === 'run_test') {
@@ -663,7 +699,10 @@ export async function runSandboxTask({
         }
         if (total > limits.maxTaskArtifactBytes) problems.push(`Output total ${total} exceeds maxTaskArtifactBytes`);
         signal?.throwIfAborted();
-        if (!problems.length) return { summary: String(msg.content ?? '').trim().slice(0, 400), files, testLogs, calls, diffSummary };
+        if (!problems.length) {
+          await clearCheckpoint();
+          return { summary: String(msg.content ?? '').trim().slice(0, 400), files, testLogs, calls, diffSummary };
+        }
         lastFeedback = problems.join('\n');
       } else {
         lastFeedback = `Model stopped with finish_reason=${choice.finish_reason}; continue with smaller tool calls.`;
@@ -677,19 +716,22 @@ export async function runSandboxTask({
   const lastTestSummary = lastTest
     ? `${lastTest.command} ${(lastTest.args || []).join(' ')} -> exitCode=${lastTest.exitCode}`
     : '';
+  signal?.throwIfAborted();
+  const outputHashes = Object.fromEntries(writtenUnchanged);
   await atomicWriteFile(
     path.join(sandboxDir, CHECKPOINT_FILE),
     JSON.stringify({
       savedAt: new Date().toISOString(),
+      repairId,
       roundsUsed: calls.length,
       idleRounds,
-      touchedOutputs: [...touched],
+      outputHashes,
       lastTestPassed,
       lastTestSummary,
       recentActions: recentActions.slice(-8),
       lastFeedback: lastFeedback || null,
     }, null, 2) + '\n',
-  ).catch(() => undefined);
+  );
 
   if (idleRounds < 6 && touched.size > 0) {
     const pauseErr = new Error(

@@ -8,8 +8,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { resolveParateraApiKey } from './providers.mjs';
+import vm from 'node:vm';
+import { callCodexCli, resolveParateraApiKey } from './providers.mjs';
 import { DEFAULT_LIMITS } from './core.mjs';
+import { runSandboxTask } from './sandbox_agent.mjs';
 import { createFormationService } from './server.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
@@ -99,6 +101,8 @@ test('Stage 2 repairs a real Python test failure in a copy and seals test eviden
   const initial = 'def answer():\r\n    return 0\r\n';
   await fs.writeFile(source, initial);
   await fs.writeFile(testPath, [
+    'import sys',
+    'assert sys.flags.isolated and sys.flags.no_site, "interpreter startup was not isolated"',
     'from pathlib import Path',
     'from src.orig import answer',
     'try:',
@@ -1825,6 +1829,7 @@ test('auto-route + auto-review closed loop repairs blocked node and reaches REVI
     let reviewCalls = 0;
     const codexImpl = async () => {
       reviewCalls += 1;
+      if (reviewCalls === 2) return reviewReply([{ location: 't2/calc.py:1', issue: 'still needs contract checks', taskIds: ['t2'] }]);
       return reviewCalls === 1
         ? {
             text: JSON.stringify({
@@ -1891,10 +1896,536 @@ test('auto-route + auto-review closed loop repairs blocked node and reaches REVI
     });
     assert.equal(looped.stage, 'REVIEW_PASSED');
     assert.equal(looped.review.verdict, 'PASS');
-    assert.equal(t2Calls, 2);
-    assert.equal(reviewCalls, 2);
+    assert.equal(looped.autoRepairRounds, 2);
+    assert.equal((await svc.getDashboardView({ workspaceRoot: ws, runId: locked.runId })).run.reviewRepairs, 2);
+    assert.equal(t2Calls, 3);
+    assert.equal(reviewCalls, 3);
     await svc.closeRun({ workspaceRoot: ws, runId: locked.runId });
   } finally {
     await fs.rm(ws, { recursive: true, force: true });
   }
+});
+
+const readTestJson = async (file) => JSON.parse(await fs.readFile(file, 'utf8'));
+const reviewReply = (issues = []) => ({
+  text: JSON.stringify({
+    verdict: issues.length ? 'BLOCK' : 'PASS', summary: 'review result',
+    blocking_issues: issues, non_blocking: [], evidence: [],
+  }),
+});
+
+test('sandbox refreshes changed baselines and upstream inputs without losing unrelated edits', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = await fs.mkdtemp(path.join(ws, 'run-'));
+  const sandbox = path.join(runDir, 'sandbox', 'impl');
+  const files = ['orig.py', 'keep.py', 'up.py'];
+  const parts = (source, upstream, readOnly) => [
+    ['workspace:orig.py', source], ['workspace:keep.py', 'keep = 0\n'],
+    ['workspace:read.txt', readOnly], ['workspace:up.py', upstream], ['task:parent:up.py', upstream],
+  ].map(([label, text]) => ({ label, text }));
+  const opts = {
+    task: { id: 'impl', role: 'code', instruction: 'Edit the files', outputs: files.map((p) => ({ path: p, format: 'python' })) },
+    planName: 'input provenance', rootReal: await fs.realpath(ws), runDir, limits: DEFAULT_LIMITS,
+  };
+  let step = 0;
+  await assert.rejects(runSandboxTask({
+    ...opts, parts: parts('source = 0\n', 'up = 0\n', 'old'),
+    endpoint: { baseUrl: 'https://mock.example', fetchImpl: async () => {
+      if (++step === 1) return sandboxToolReply(step,
+        ['write_file', { path: 'keep.py', content: 'keep = 1\n' }],
+        ['write_file', { path: 'up.py', content: 'up = 1\n' }]);
+      throw new Error('interrupted after work was copied');
+    } },
+  }), /interrupted/);
+  await fs.unlink(path.join(sandbox, 'read.txt'));
+
+  step = 0;
+  const result = await runSandboxTask({
+    ...opts, parts: parts('source = 2\n', 'up = 2\n', 'fresh'), isResume: true, inputsChanged: true,
+    endpoint: { baseUrl: 'https://mock.example', fetchImpl: async (_url, { body }) => {
+      const { messages } = JSON.parse(body);
+      if (++step === 1) {
+        const copies = await Promise.all([...files, 'read.txt'].map((p) => fs.readFile(path.join(sandbox, p), 'utf8')));
+        assert.deepEqual(copies, ['source = 2\n', 'keep = 1\n', 'up = 2\n', 'fresh']);
+        return sandboxToolReply(step);
+      }
+      if (step === 2) {
+        assert.match(messages.at(-1).content, /orig\.py: output was not written/);
+        assert.match(messages.at(-1).content, /up\.py: output was not written/);
+        return sandboxToolReply(step,
+          ['write_file', { path: 'orig.py', content: 'source = 3\n' }],
+          ['write_file', { path: 'up.py', content: 'up = 3\n' }]);
+      }
+      return sandboxToolReply(step);
+    } },
+  });
+  assert.deepEqual(result.diffSummary.map((diff) => diff.change), ['modified', 'modified', 'modified']);
+});
+
+test('a paused repair resumes the same round, retains unchanged written outputs and keeps its ledger', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const original = await fs.readFile(path.join(ws, 'src/orig.py'), 'utf8');
+  const resetBaseline = 'reset_value = 0\n';
+  await fs.writeFile(path.join(ws, 'reset.py'), resetBaseline);
+  let phase = 'initial';
+  let calls = 0;
+  let reviews = 0;
+  const fetchImpl = async (_url, { body }) => {
+    const { messages } = JSON.parse(body);
+    const prompt = messages[1].content;
+    if (/TASK: peer\b/.test(prompt)) {
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+        summary: 'peer', files: [{ path: 'peer.txt', content: 'peer content' }],
+      }) } }] });
+    }
+    calls++;
+    if (phase === 'initial' && calls === 2) return sandboxToolReply(calls);
+    if (phase === 'repair') assert.match(prompt, /REVIEW REPAIR FEEDBACK:[\s\S]*adjust edge/);
+    if (phase === 'resume') {
+      assert.match(prompt, /RESUMED CHECKPOINT:/);
+      assert.match(prompt, /REVIEW REPAIR FEEDBACK:[\s\S]*adjust edge/);
+      if (calls === 84) {
+        const feedback = messages.at(-1).content;
+        assert.match(feedback, /reset\.py: output was not written/);
+        assert.doesNotMatch(feedback, /src\/orig\.py: output was not written/);
+        return sandboxToolReply(calls, ['write_file', { path: 'reset.py', content: 'reset_value = 2\n' }]);
+      }
+      return sandboxToolReply(calls);
+    }
+    return sandboxToolReply(calls,
+      ['write_file', { path: 'src/orig.py', content: original }],
+      ['write_file', { path: 'reset.py', content: 'reset_value = 1\n' }],
+      ['write_file', { path: 'partial.py', content: 'revision = ' + calls + '\n' }]);
+  };
+  const makeService = () => createFormationService({
+    env: testEnv(ws), enableSandbox: true, fetchImpl,
+    codexImpl: async () => ++reviews === 1
+      ? reviewReply([{ location: 'partial.py', issue: 'edge', fix: 'adjust edge', taskIds: ['impl', 'peer'] }])
+      : reviewReply(),
+  });
+  const svc = makeService();
+  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+    version: 1, name: 'pause repair', tasks: [
+      { ...SAMPLE_PLAN.tasks[0], inputs: ['src/orig.py', 'reset.py'].map((p) => ({ from: 'workspace', path: p })),
+        outputs: ['src/orig.py', 'partial.py', 'reset.py'].map((p) => ({ path: p, format: 'python' })) },
+      { id: 'peer', role: 'write', instruction: 'Write peer output', outputs: [{ path: 'peer.txt', format: 'text' }] },
+    ],
+  } });
+  const args = { workspaceRoot: ws, runId: locked.runId };
+  const manifestFile = path.join(locked.runDir, 'manifest.json');
+  const stateFile = path.join(locked.runDir, 'state.json');
+  const checkpoint = path.join(locked.runDir, 'sandbox/impl/.sandbox_checkpoint.json');
+  assert.equal((await svc.executeRun(args)).stage, 'EXECUTED');
+  assert.equal((await svc.reviewRun(args)).verdict, 'BLOCK');
+  phase = 'repair';
+  const paused = await svc.executeRun({ ...args, isResume: true, autoReview: true, maxAutoRounds: 2 });
+  assert.equal(paused.status, 'paused');
+  assert.equal(paused.stage, 'PAUSED');
+  assert.equal(paused.nodes.find((n) => n.id === 'impl').error.code, 'EPAUSED');
+  assert.equal((await svc.getStatus(args)).stage, 'PAUSED');
+  assert.equal((await readTestJson(path.join(ws, '.formation/active_run.json'))).stage, 'PAUSED');
+  const before = await readTestJson(stateFile);
+  const manifest = await readTestJson(manifestFile);
+  assert.equal(manifest.reviewRepairs, 1);
+  assert.equal(before.budget.calls, 84);
+  assert.equal((await readTestJson(checkpoint)).repairId, manifest.pendingRepair.id);
+
+  // Simulate a process exit between persisting the terminal node state and
+  // publishing that state through manifest/active_run.
+  await fs.writeFile(manifestFile, JSON.stringify({ ...manifest, stage: 'RUNNING' }));
+  const opDir = path.join(locked.runDir, '.operation');
+  await fs.mkdir(opDir);
+  await fs.writeFile(path.join(opDir, '99999999-12345678-1234-1234-1234-123456789abc'), '');
+  const restarted = makeService();
+  assert.equal((await restarted.getDashboardView(args)).run.stage, 'PAUSED');
+  await fs.writeFile(path.join(locked.runDir, 'sandbox/impl/reset.py'), resetBaseline);
+  phase = 'resume';
+  const resumed = await restarted.executeRun({ ...args, isResume: true });
+  assert.equal(resumed.stage, 'REVIEW_PASSED');
+  assert.equal(resumed.autoRepairRounds, 1);
+  const after = await readTestJson(stateFile);
+  assert.equal(after.fingerprint, before.fingerprint);
+  assert.deepEqual(after.nodes.peer, before.nodes.peer);
+  assert.equal(after.budget.calls, before.budget.calls + 3);
+  assert.equal(after.budget.outputTokensReserved, before.budget.outputTokensReserved + 3 * DEFAULT_LIMITS.maxOutputTokensPerCall);
+  assert.ok(after.budget.inputBytes > before.budget.inputBytes);
+  assert.equal(reviews, 2);
+  assert.equal((await readTestJson(manifestFile)).reviewRepairs, 1);
+  await assert.rejects(fs.access(checkpoint), { code: 'ENOENT' });
+  await assert.rejects(fs.access(opDir), { code: 'ENOENT' });
+});
+
+async function waitForDashboard(svc, args, predicate) {
+  for (let i = 0; i < 150; i++) {
+    const { run } = await svc.getDashboardView(args);
+    if (run && predicate(run)) return run;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.fail('dashboard did not reach the expected state');
+}
+
+test('repair routing respects explicit ownership, isolates ambiguous paths and retains all issue slots', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const longPath = 'nested/' + 'x'.repeat(145) + '/result.txt';
+  const outputs = new Map([
+    ['a', 'one/report.txt'], ['aa', longPath], ['calc', 'calc.txt'], ['other', 'two/report.txt'],
+    ...Array.from({ length: 6 }, (_, n) => ['job-' + n, 'out-' + n + '.txt']),
+  ]);
+  const issues = [
+    { location: 'aa/' + longPath, issue: 'explicit owner only', fix: 'fix explicit', taskIds: ['calc'] },
+    { location: 'tasks\\aa\\' + longPath.replaceAll('/', '\\') + ':99', issue: 'long qualified path', fix: 'fix long path' },
+    { location: 'calc.txt:1', issue: 'a generic sentence about report.txt.bak', fix: 'fix exact owner' },
+    { issue: 'ambiguous basename', location: 'report.txt:2', fix: 'shared check' },
+    { issue: 'cross contract', taskIds: ['a', 'aa'], kind: 'contract', fix: 'align contract' },
+    ...Array.from({ length: 7 }, (_, n) => ({
+      issue: 'shared issue ' + n + ' ' + '说明😀'.repeat(100),
+      fix: 'shared fix ' + n + ' ' + '修改😀'.repeat(100),
+    })),
+  ];
+  let reviews = 0;
+  let workerCalls = 0;
+  const svc = createFormationService({
+    env: testEnv(ws),
+    fetchImpl: async (url, init) => {
+      workerCalls++;
+      const id = /^TASK: (\S+)/m.exec(JSON.parse(init.body).messages[1].content)[1];
+      return makeMockFetch({ summary: 'done', files: [{ path: outputs.get(id), content: 'complete' }] }).fetchImpl(url, init);
+    },
+    codexImpl: async () => reviewReply(++reviews === 1 ? issues : [...issues].reverse()),
+  });
+  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+    version: 1, name: 'routing boundaries',
+    tasks: [...outputs].map(([id, p]) => ({ id, role: 'write', instruction: 'Write the artifact', outputs: [{ path: p, format: 'text' }] })),
+  } });
+  const args = { workspaceRoot: ws, runId: locked.runId };
+  await svc.executeRun(args);
+  await svc.reviewRun(args);
+  const before = (await svc.getDashboardView(args)).run;
+  const routed = new Map(before.suggestedRepairs.map((r) => [r.id, r.feedback]));
+  assert.equal(routed.size, 10);
+  assert.match(routed.get('calc'), /explicit owner only/);
+  assert.match(routed.get('calc'), /fix exact owner/);
+  assert.doesNotMatch(routed.get('aa'), /explicit owner only|fix exact owner/);
+  assert.match(routed.get('aa'), /long qualified path[\s\S]*fix long path/);
+  assert.match(routed.get('a'), /跨节点对齐: 关联 aa/);
+  assert.match(routed.get('other'), /归属待核对.*ambiguous basename/);
+  for (const feedback of routed.values()) {
+    assert.ok(feedback.length <= 3900);
+    assert.ok(feedback.isWellFormed());
+    assert.match(feedback, /shared fix 6/);
+  }
+
+  await assert.rejects(svc.executeRun({ ...args, isResume: true, autoReview: true, maxAutoRounds: 1.5 }), { code: 'EINVALIDARGS' });
+  const coreLock = path.join(locked.runDir, 'lock');
+  await fs.writeFile(coreLock, JSON.stringify({ pid: process.pid }));
+  await assert.rejects(svc.executeRun({ ...args, isResume: true, autoReview: true }), { code: 'ELOCKED' });
+  const rolledBack = (await svc.getDashboardView(args)).run;
+  assert.equal(rolledBack.reviewRepairs, 0);
+  assert.equal(rolledBack.stage, 'REVIEW_BLOCKED');
+  assert.equal(rolledBack.suggestedRepairs.length, 10);
+  await fs.unlink(coreLock);
+
+  const launched = await svc.executeRun({ ...args, isResume: true, autoRoute: true, autoReview: true, async: true });
+  assert.equal(launched.stage, 'RUNNING');
+  const finished = await waitForDashboard(svc, args, (r) => !r.isInflight);
+  assert.equal(finished.stage, 'REVIEW_BLOCKED');
+  assert.equal(finished.reviewRepairs, 1);
+  assert.equal(workerCalls, 20);
+  assert.equal(reviews, 2, 'reordered blocking issues must not trigger another round');
+
+  const gateFile = path.join(locked.runDir, 'review_gate.json');
+  const gate = await readTestJson(gateFile);
+  gate.blocking_issues[0].taskIds = ['job-0'];
+  await fs.writeFile(gateFile, JSON.stringify(gate));
+  await assert.rejects(svc.executeRun({ ...args, isResume: true, autoRoute: true }), { code: 'ETAMPER' });
+});
+
+test('cancelling or closing an in-flight review cannot commit a late PASS', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const fetched = makeMockFetch({ summary: 'ok', files: [{ path: 'norm.py', content: 'def normalize(s): return s\n' }] });
+  let reviews = 0;
+  let entered = Promise.withResolvers();
+  let releaseReview = Promise.withResolvers();
+  let aborted = Promise.withResolvers();
+  const makeService = () => createFormationService({
+    env: testEnv(ws), fetchImpl: fetched.fetchImpl,
+    codexImpl: async ({ signal, onProgress, images }) => {
+      if (++reviews === 1) return reviewReply([{ location: 'impl', issue: 'fix result', fix: 'review again' }]);
+      if (reviews === 2) assert.deepEqual(images, [await fs.realpath(path.join(ws, 'review.png'))]);
+      signal.addEventListener('abort', aborted.resolve, { once: true });
+      onProgress({ at: new Date().toISOString(), action: 'reading files' });
+      entered.resolve();
+      await releaseReview.promise;
+      return reviewReply();
+    },
+  });
+  const svc = makeService();
+  const other = makeService();
+  const locked = await svc.planLock({ workspaceRoot: ws, plan: SAMPLE_PLAN });
+  const args = { workspaceRoot: ws, runId: locked.runId };
+  await fs.writeFile(path.join(ws, 'review.png'), 'mock image bytes');
+  await svc.executeRun(args);
+  await svc.reviewRun(args);
+  const gateFile = path.join(locked.runDir, 'review_gate.json');
+  const original = await hashFile(gateFile);
+  await svc.executeRun({ ...args, isResume: true, autoReview: true, images: ['review.png'], async: true });
+  await entered.promise;
+  const reviewing = (await svc.getDashboardView(args)).run;
+  assert.equal(reviewing.stage, 'REVIEWING');
+  assert.equal(reviewing.reviewProgress.lastAction, 'reading files');
+  assert.equal((await other.getDashboardView(args)).run.stage, 'REVIEWING');
+  await assert.rejects(svc.reviewRun(args), { code: 'ECONCURRENT' });
+  await assert.rejects(other.reviewRun(args), { code: 'ELOCKED' });
+  await assert.rejects(other.closeRun(args), { code: 'ELOCKED' });
+  assert.equal((await svc.cancelRun(args)).cancelled, true);
+  await aborted.promise;
+  releaseReview.resolve();
+  const cancelled = await waitForDashboard(svc, args, (r) => !r.isInflight);
+  assert.equal(cancelled.stage, 'EXECUTED');
+  assert.match(cancelled.lastError, /cancelled/);
+  assert.equal(cancelled.reviewRepairs, 1);
+  assert.equal(await hashFile(gateFile), original);
+  const activeFile = path.join(ws, '.formation/active_run.json');
+  assert.equal((await readTestJson(activeFile)).stage, 'EXECUTED');
+
+  entered = Promise.withResolvers();
+  releaseReview = Promise.withResolvers();
+  aborted = Promise.withResolvers();
+  const reviewingSync = assert.rejects(svc.reviewRun(args), { code: 'ECANCEL' });
+  await entered.promise;
+  assert.equal((await svc.getStatus(args)).stage, 'REVIEWING');
+  const closing = svc.closeRun(args);
+  await aborted.promise;
+  await assert.rejects(svc.executeRun({ ...args, isResume: true }), { code: 'ECONCURRENT' });
+  releaseReview.resolve();
+  await reviewingSync;
+  await closing;
+  assert.equal((await svc.getStatus(args)).stage, 'CLOSED');
+  assert.equal(await hashFile(gateFile), original);
+  await assert.rejects(fs.access(activeFile), { code: 'ENOENT' });
+  await assert.rejects(fs.access(path.join(locked.runDir, '.operation')), { code: 'ENOENT' });
+});
+
+test('Codex CLI parses split JSONL, prefers output file and rejects unsuccessful turns', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const shim = path.join(ws, 'codex.cmd');
+  const script = process.platform === 'win32'
+    ? path.join(ws, 'node_modules/@openai/codex/bin/codex.js') : path.join(ws, 'mock-codex.cjs');
+  await fs.mkdir(path.dirname(script), { recursive: true });
+  if (process.platform === 'win32') await fs.writeFile(shim, '');
+  await fs.writeFile(script, [
+    "const fs = require('node:fs');",
+    "const args = process.argv.slice(2);",
+    "const mode = args[args.indexOf('-m') + 1];",
+    "const out = args[args.indexOf('-o') + 1];",
+    "const line = (type, data = {}) => JSON.stringify({type, ...data});",
+    "const message = (text) => line('item.completed', {item: {type: 'agent_message', text}});",
+    "const run = async () => {",
+    "  if (mode === 'wait') { process.stdout.write(line('turn.started')+'\\n'); setInterval(() => {}, 2000); return; }",
+    "  if (mode === 'file & path') fs.writeFileSync(out, JSON.stringify(args));",
+    "  process.stdout.write('noise\\r\\n'+line('turn.started')+'\\r\\n');",
+    "  process.stdout.write('x'.repeat(2 * 1024 * 1024 + 10)+'\\n');",
+    "  process.stdout.write(message('earlier')+'\\n');",
+    "  if (mode === 'failure') { process.stdout.write(line('turn.failed', {error: {message: 'quota exceeded'}})); return; }",
+    "  process.stdout.write(message('   ')+'\\n');",
+    "  const payload = Buffer.from(message('审查完成'));",
+    "  const cut = payload.indexOf(Buffer.from('审')) + 1;",
+    "  await new Promise((resolve) => process.stdout.write(payload.subarray(0, cut), resolve));",
+    "  await new Promise((resolve) => setTimeout(resolve, 20));",
+    "  process.stdout.write(payload.subarray(cut));",
+    "}; run();",
+  ].join('\n'));
+  const opts = { codexBin: process.platform === 'win32' ? shim : script, cwd: ws, system: 'Read only', prompt: 'check' };
+  const image = path.join(ws, 'image & data.png');
+  const progress = [];
+  const file = await callCodexCli({ ...opts, model: 'file & path', images: [image], onProgress: (event) => {
+    progress.push(event);
+    throw new Error('a progress consumer failed');
+  } });
+  const args = JSON.parse(file.text);
+  assert.equal(args[args.indexOf('-m') + 1], 'file & path');
+  assert.equal(args[args.indexOf('-i') + 1], image);
+  assert.equal(args[args.indexOf('-s') + 1], 'read-only');
+  assert.ok(args.includes('approval_policy="never"'));
+  for (const flag of ['--ignore-user-config', '--ignore-rules', '--json', 'hooks']) assert.ok(args.includes(flag));
+  assert.ok(progress.length >= 2);
+  assert.equal((await callCodexCli({ ...opts, model: 'fallback' })).text, '审查完成');
+  await assert.rejects(callCodexCli({ ...opts, model: 'failure' }), { code: 'ERATE_LIMIT' });
+  const ctrl = new AbortController();
+  const reason = Object.assign(new Error('test cancellation'), { code: 'ECANCEL' });
+  await assert.rejects(callCodexCli({
+    ...opts, model: 'wait', signal: ctrl.signal, onProgress: () => ctrl.abort(reason),
+  }), { code: 'ECANCEL' });
+});
+
+test('dashboard keeps edits only for the current review and renders escaped progress with a live clock', async () => {
+  const source = await fs.readFile(new URL('ui/src/app.js', import.meta.url), 'utf8');
+  const code = source.replace(/^import[\s\S]*?from '@modelcontextprotocol\/ext-apps';/, '')
+    .replace(/^boot\(\)\.catch\([^\n]+$/m, '');
+  let response;
+  let readGate;
+  const clock = { textContent: '' };
+  const document = {
+    getElementById: (id) => id === 'dash-review-elapsed' ? clock : null,
+    addEventListener() {},
+  };
+  let now = Date.parse('2026-11-25T00:00:12Z');
+  class TestDate extends Date { static now() { return now; } }
+  const core = vm.runInNewContext(code + '\n({state, refreshDashboard, renderDashboardHtml, updateReviewElapsed, canPollDashboard, parseToolResult});', {
+    AbortController,
+    Date: TestDate,
+    document,
+    App: class {
+      async callServerTool() {
+        const snapshot = response;
+        await readGate?.promise;
+        return { structuredContent: snapshot };
+      }
+    },
+  });
+  const run = { runId: 'same', stage: 'REVIEW_BLOCKED', isActive: true, name: 'review', budget: {}, limits: {},
+    nodes: [{ id: 'impl', attempts: '<audit-marker>' }],
+    review: { verdict: 'BLOCK', reviewedAt: 'one', blocking_issues: [null] },
+    suggestedRepairs: [{ id: 'impl', feedback: '</textarea><audit-marker>' }] };
+  response = { workspaceRoot: 'C:/one', run };
+  await core.refreshDashboard(false);
+  assert.equal(core.state.dashManualRepair, false);
+  assert.equal(core.state.dashRepairChecked.impl, true);
+  core.state.dashManualRepair = true;
+  assert.doesNotMatch(core.renderDashboardHtml(), /<audit-marker/);
+  core.state.dashRepairFeedback.impl = '';
+  await core.refreshDashboard(true);
+  assert.equal(core.state.dashRepairFeedback.impl, '');
+  assert.equal(core.state.dashManualRepair, true);
+
+  response = { ...response, run: { ...run, review: { ...run.review, reviewedAt: 'two' },
+    suggestedRepairs: [{ id: 'impl', feedback: 'updated suggestion' }] } };
+  await core.refreshDashboard(true);
+  assert.equal(core.state.dashRepairFeedback.impl, 'updated suggestion');
+  assert.equal(core.state.dashManualRepair, false);
+  assert.equal(core.parseToolResult({ content: [{ type: 'text', text: 'null' }] }).ok, false);
+
+  readGate = Promise.withResolvers();
+  const poll = core.refreshDashboard(true);
+  core.state.dashBusy = true;
+  assert.equal(core.canPollDashboard(), false);
+  response = { workspaceRoot: 'C:/two', run: { ...run, stage: 'REVIEWING', review: null,
+    reviewProgress: { startedAt: '2026-11-25T00:00:00Z', events: [null, { action: '<audit-marker>' }] } } };
+  readGate.resolve();
+  await poll;
+  assert.equal(core.state.dashWorkspace, 'C:/one');
+  core.state.dashBusy = false;
+  await core.refreshDashboard(false);
+  const html = core.renderDashboardHtml();
+  assert.match(html, /dash-review-elapsed">00:12/);
+  assert.match(html, /&lt;audit-marker/);
+  assert.doesNotMatch(html, /<audit-marker/);
+  now += 1000;
+  core.updateReviewElapsed();
+  assert.equal(clock.textContent, '00:13');
+  core.state.dashRun.reviewProgress.startedAt = 'invalid';
+  core.updateReviewElapsed();
+  assert.equal(clock.textContent, '');
+});
+
+test('dashboard recovers interrupted execution and review without exposing a partial gate', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const fetched = makeMockFetch({ summary: 'ok', files: [{ path: 'norm.py', content: 'def normalize(s): return s\n' }] });
+  let reply = reviewReply([{ location: 'norm.py', issue: 'review issue' }]);
+  const svc = createFormationService({ env: testEnv(ws), fetchImpl: fetched.fetchImpl, codexImpl: async () => reply });
+  const locked = await svc.planLock({ workspaceRoot: ws, plan: SAMPLE_PLAN });
+  const args = { workspaceRoot: ws, runId: locked.runId };
+  const manifestFile = path.join(locked.runDir, 'manifest.json');
+  const stateFile = path.join(locked.runDir, 'state.json');
+  const activeFile = path.join(ws, '.formation/active_run.json');
+  const gateFile = path.join(locked.runDir, 'review_gate.json');
+  await svc.executeRun(args);
+  const executed = await readTestJson(manifestFile);
+  const state = await readTestJson(stateFile);
+  await fs.writeFile(manifestFile, JSON.stringify({ ...executed, stage: 'RUNNING', executionId: 'new-execution' }));
+  assert.equal((await svc.getDashboardView(args)).run.stage, 'FAILED', 'previous completed state is stale');
+  await fs.writeFile(manifestFile, JSON.stringify({ ...executed, stage: 'RUNNING', artifactsHash: null }));
+  assert.equal((await svc.getDashboardView(args)).run.stage, 'EXECUTED', 'completed state from the same execution is recoverable');
+
+  await svc.reviewRun(args);
+  const blocked = await readTestJson(manifestFile);
+  const gateHash = await hashFile(gateFile);
+  await fs.writeFile(manifestFile, JSON.stringify({ ...blocked, stage: 'REVIEWING', reviewReturnStage: 'REVIEW_BLOCKED' }));
+  const interrupted = (await svc.getDashboardView(args)).run;
+  assert.equal(interrupted.stage, 'REVIEW_BLOCKED');
+  assert.equal(interrupted.suggestedRepairs.length, 1);
+
+  reply = reviewReply(Array.from({ length: 13 }, (_, i) => ({ location: 'norm.py', issue: 'issue ' + i })));
+  await assert.rejects(svc.reviewRun(args), { code: 'EINVALIDREVIEW' });
+  assert.equal((await svc.getStatus(args)).stage, 'REVIEW_BLOCKED');
+  assert.equal((await readTestJson(activeFile)).stage, 'REVIEW_BLOCKED');
+  assert.equal(await hashFile(gateFile), gateHash);
+
+  await fs.writeFile(manifestFile, JSON.stringify({ ...blocked, stage: 'PAUSED' }));
+  await fs.rename(stateFile, stateFile + '.bak');
+  await assert.rejects(svc.executeRun({ ...args, isResume: true }), { code: 'ESTATE' });
+  await assert.rejects(svc.executeRun({ ...args, isResume: true }), { code: 'ESTATE' });
+  assert.equal((await svc.getStatus(args)).stage, 'PAUSED');
+  assert.equal(fetched.calls.length, state.budget.calls);
+  await fs.rename(stateFile + '.bak', stateFile);
+  await fs.writeFile(manifestFile, JSON.stringify(blocked));
+
+  reply = reviewReply();
+  const gateWrite = Promise.withResolvers();
+  const releaseWrite = Promise.withResolvers();
+  const rename = fs.rename;
+  fs.rename = async (from, to) => {
+    if (to === gateFile) {
+      gateWrite.resolve();
+      await releaseWrite.promise;
+    }
+    return rename(from, to);
+  };
+  const reviewing = svc.reviewRun(args);
+  try {
+    assert.equal(await Promise.race([gateWrite.promise.then(() => true), reviewing.then(() => false)]), true);
+    assert.equal((await svc.cancelRun(args)).cancelled, false);
+  } finally {
+    fs.rename = rename;
+    releaseWrite.resolve();
+  }
+  assert.equal((await reviewing).stage, 'REVIEW_PASSED');
+  const active = await readTestJson(activeFile);
+  await fs.writeFile(activeFile, JSON.stringify({ ...active, stage: 'REVIEWING', reviewGateHash: null }));
+  assert.equal((await svc.getStatus(args)).reviewGateUnlocked, false);
+  assert.equal((await svc.getDashboardView(args)).run.stage, 'EXECUTED');
+  assert.equal((await svc.reviewRun(args)).stage, 'REVIEW_PASSED');
+});
+
+test('dashboard artifact preview confines intermediate paths and bounds UTF-8 reads', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const text = 'x'.repeat(24575) + '中' + 'tail';
+  const svc = createFormationService({
+    env: testEnv(ws),
+    fetchImpl: makeMockFetch({ summary: 'ok', files: [{ path: 'doc.txt', content: text }] }).fetchImpl,
+  });
+  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+    version: 1, name: 'preview bounds',
+    tasks: [{ id: 'doc', role: 'write', instruction: 'Write a document', outputs: [{ path: 'doc.txt', format: 'text' }] }],
+  } });
+  const args = { workspaceRoot: ws, runId: locked.runId };
+  await svc.executeRun(args);
+  const opts = { ...args, taskId: 'doc', outputPath: 'doc.txt' };
+  const preview = await svc.readDashboardArtifact(opts);
+  assert.equal(preview.truncated, true);
+  assert.equal(preview.bytes, Buffer.byteLength(text));
+  assert.equal(preview.content, 'x'.repeat(24575));
+  const taskDir = path.join(locked.runDir, 'tasks/doc');
+  await fs.rename(taskDir, taskDir + '-saved');
+  const outside = path.join(ws, '_work');
+  await fs.writeFile(path.join(outside, 'doc.txt'), 'outside the task directory');
+  await fs.symlink(outside, taskDir, process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(svc.readDashboardArtifact(opts), { code: 'EESCAPE' });
 });
