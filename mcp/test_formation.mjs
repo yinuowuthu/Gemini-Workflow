@@ -2252,7 +2252,10 @@ test('Codex CLI parses split JSONL, prefers output file and rejects unsuccessful
   assert.equal(args[args.indexOf('-i') + 1], image);
   assert.equal(args[args.indexOf('-s') + 1], 'read-only');
   assert.ok(args.includes('approval_policy="never"'));
-  for (const flag of ['--ignore-user-config', '--ignore-rules', '--json', 'hooks']) assert.ok(args.includes(flag));
+  for (const flag of ['--json', 'hooks']) assert.ok(args.includes(flag));
+  // Guard against re-introducing flags that break Windows Codex CLI read-only file reads & user provider config
+  assert.ok(!args.includes('--ignore-user-config'));
+  assert.ok(!args.includes('--ignore-rules'));
   assert.ok(progress.length >= 2);
   assert.equal((await callCodexCli({ ...opts, model: 'fallback' })).text, '审查完成');
   await assert.rejects(callCodexCli({ ...opts, model: 'failure' }), { code: 'ERATE_LIMIT' });

@@ -479,8 +479,8 @@ export async function callCodexCli({
       '-s', 'read-only',
       '--ephemeral',
       '--skip-git-repo-check',
-      '--ignore-user-config',
-      '--ignore-rules',
+      // Do NOT pass --ignore-user-config or --ignore-rules: on Windows Codex CLI v0.172.0,
+      // those flags drop the user's configured provider endpoint and cause execpolicy to reject read-only Get-Content.
       '--disable', 'apps',
       '--disable', 'plugins',
       '--disable', 'hooks',
