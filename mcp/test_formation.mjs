@@ -1986,7 +1986,7 @@ test('a paused repair resumes the same round, retains unchanged written outputs 
     if (phase === 'resume') {
       assert.match(prompt, /RESUMED CHECKPOINT:/);
       assert.match(prompt, /REVIEW REPAIR FEEDBACK:[\s\S]*adjust edge/);
-      if (calls === 84) {
+      if (calls === 54) {
         const feedback = messages.at(-1).content;
         assert.match(feedback, /reset\.py: output was not written/);
         assert.doesNotMatch(feedback, /src\/orig\.py: output was not written/);
@@ -2029,7 +2029,7 @@ test('a paused repair resumes the same round, retains unchanged written outputs 
   const before = await readTestJson(stateFile);
   const manifest = await readTestJson(manifestFile);
   assert.equal(manifest.reviewRepairs, 1);
-  assert.equal(before.budget.calls, 84);
+  assert.equal(before.budget.calls, 54);
   assert.equal((await readTestJson(checkpoint)).repairId, manifest.pendingRepair.id);
 
   // Simulate a process exit between persisting the terminal node state and
@@ -2634,7 +2634,7 @@ test('sandbox Python can import builtin plot_kit and docx_kit read-only and gene
       maxTaskArtifactBytes: 512 * 1024,
     };
     const kitScript = [
-      'import warnings, plot_kit, docx_kit',
+      'import warnings, plot_kit, docx_kit, metrics_kit',
       'with warnings.catch_warnings(record=True) as w:',
       '    warnings.simplefilter("always")',
       '    fig, ax = plot_kit.create_figure(width_cm=15.0, height_cm=6.5)',
@@ -2644,14 +2644,18 @@ test('sandbox Python can import builtin plot_kit and docx_kit read-only and gene
       '    png, pdf = plot_kit.save_figure(fig, ".sandbox-tests/out", "fig1")',
       '    bad = [str(x.message) for x in w if "missing from font" in str(x.message).lower() or "bold" in str(x.message).lower()]',
       '    assert not bad, f"font warnings: {bad}"',
+      's = metrics_kit.summarize_series([10.0, 7.5, 6.2], digits=1)',
+      'chk = metrics_kit.check_threshold(6.2, 15.0, op="<=")',
+      'assert chk["passed"] and chk["label"] == "达标" and s["n"] == 3',
       'doc = docx_kit.create_report_doc(header_left="测试报告", header_right="性能对比")',
       'docx_kit.add_title(doc, "性能测试报告")',
       'docx_kit.add_heading_cn(doc, "1 对比结果", level=1)',
-      'docx_kit.add_body(doc, "对比结果如图 1 所示，指标汇总如表 1 所示。")',
+      'docx_kit.add_body(doc, "吞吐量定义见式（1），对比结果如图 1 所示，指标汇总如表 1 所示。")',
+      'docx_kit.add_equation(doc, r"T = \\frac{1000}{t_{f}}", eq_num=1, note_symbols="式中：T 为吞吐量，t 为单帧耗时。")',
       'docx_kit.add_figure(doc, png, "测试图", width_cm=15.0, seq_num=1)',
-      'docx_kit.add_three_line_table(doc, ["批量", "耗时 / ms"], [["1", docx_kit.round_half_up(156.25, 1)]], "测试表", seq_num=1)',
+      'docx_kit.add_three_line_table(doc, ["批量", "耗时 / ms"], [["1", metrics_kit.round_half_up(156.25, 1)]], "测试表", seq_num=1)',
       'doc.save(".sandbox-tests/out/test.docx")',
-      'print("KIT_OK", docx_kit.round_half_up(156.25, 1))',
+      'print("KIT_OK", metrics_kit.round_half_up(156.25, 1), chk["label"])',
     ].join('\n') + '\n';
 
     let step = 0;
