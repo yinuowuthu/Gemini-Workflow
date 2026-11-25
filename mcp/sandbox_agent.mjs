@@ -1,0 +1,494 @@
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { applySearchReplaceEdits, inside, normalizeRelPath, validateOutput } from './core.mjs';
+
+const MAX_ROUNDS = 24;
+const MAX_TOOL_TEXT = 12000;
+const TEST_DIR = '.sandbox-tests';
+const SKIP = new Set(['.git', '.formation', 'node_modules', '__pycache__', '.sandbox_evidence.json']);
+const WIN = process.platform === 'win32';
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+const schema = (name, description, properties, required = []) => ({
+  type: 'function',
+  function: { name, description, parameters: { type: 'object', properties, required, additionalProperties: false } },
+});
+const string = { type: 'string' };
+const line = { type: 'integer', minimum: 1 };
+const TOOLS = [
+  schema('list_files', 'List entries in a sandbox directory.', { dir: string }),
+  schema('read_file', 'Read bounded UTF-8 text, with an optional inclusive line range.', {
+    path: string, start_line: line, end_line: line,
+  }, ['path']),
+  schema('write_file', `Write a declared output or a temporary test file under ${TEST_DIR}/.`, {
+    path: string, content: string,
+  }, ['path', 'content']),
+  schema('edit_file', 'Replace one unique exact match in a declared output.', {
+    path: string, old_text: string, new_text: string,
+  }, ['path', 'old_text', 'new_text']),
+  schema('run_test', 'Run python SCRIPT, python -m MODULE, python -c CODE, or pytest in the sandbox.', {
+    command: { type: 'string', enum: ['python', 'pytest'] },
+    args: { type: 'array', items: string },
+  }, ['command']),
+];
+
+const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const clipped = (text) => text.length <= MAX_TOOL_TEXT ? text : text.slice(0, MAX_TOOL_TEXT) + '\n...[truncated]';
+
+function relPath(raw) {
+  const rel = normalizeRelPath(raw, 'sandbox path');
+  if (rel.split('/').some((part) => SKIP.has(part.toLowerCase()) || /[<>|"*?\x7f]/u.test(part))) {
+    throw new Error(`Unavailable sandbox path: ${rel}`);
+  }
+  return rel;
+}
+
+async function checkedPath(root, rel, { makeDirs = false, kind = 'file', missing = false } = {}) {
+  if (!rel) return root;
+  const segments = rel.split('/');
+  const resolved = path.resolve(root, rel);
+  if (resolved === root || !inside(root, resolved)) throw new Error('Path escapes sandbox');
+  let current = root;
+  for (const [i, seg] of segments.entries()) {
+    current = path.join(current, seg);
+    const expectedDir = i < segments.length - 1 || kind === 'dir';
+    const st = await fs.lstat(current).catch(async (e) => {
+      if (e.code !== 'ENOENT') throw e;
+      if (expectedDir && makeDirs) {
+        await fs.mkdir(current).catch((mkdirError) => {
+          if (mkdirError.code !== 'EEXIST') throw mkdirError;
+        });
+        return fs.lstat(current);
+      }
+      if (missing && i === segments.length - 1) return null;
+      throw e;
+    });
+    if (!st) continue;
+    if (st.isSymbolicLink() || (expectedDir ? !st.isDirectory() : !st.isFile() || st.nlink !== 1)) {
+      throw new Error(`Expected an ordinary ${expectedDir ? 'directory' : 'file'} at ${rel}`);
+    }
+    if (!inside(root, await fs.realpath(current))) throw new Error('Path escapes sandbox');
+  }
+  return resolved;
+}
+
+// Audit normal Python file operations and keep writes in the test scratch area.
+// CPython audit hooks are defense in depth, not an OS sandbox for hostile code.
+const TEST_BOOTSTRAP = String.raw`
+import os, runpy, sys, sysconfig
+
+if os.name == "nt":
+    import _winapi, msvcrt
+    # Windows subprocess and pytest import these modules during startup.
+    # Disable the native entry point as well as the subprocess audit event.
+    def deny_process(*args, **kwargs):
+        raise PermissionError("child processes are disabled in tests")
+    _winapi.CreateProcess = deny_process
+
+root = os.path.normcase(os.path.realpath(os.getcwd()))
+scratch = os.path.normcase(os.path.join(root, ".sandbox-tests"))
+runtime = tuple(set(os.path.realpath(p) for p in sys.path + [
+    sysconfig.get_path("purelib"), sysconfig.get_path("platlib")
+] if p))
+
+def within(base, candidate):
+    try:
+        base = os.path.normcase(base)
+        return os.path.normcase(os.path.commonpath([base, candidate])) == base
+    except ValueError:
+        return False
+
+def require(item, write=False):
+    if isinstance(item, int) and not write:
+        return
+    name = os.fsdecode(item)
+    if name == os.devnull:
+        return
+    candidate = os.path.normcase(os.path.realpath(name))
+    if write and within(scratch, candidate):
+        return
+    if not write and any(within(base, candidate) for base in (root,) + runtime):
+        return
+    raise PermissionError("test path is outside the permitted directories")
+
+def audit(event, args):
+    if event == "open":
+        fd, mode, flags = args
+        write = flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)
+        require(fd, bool(write))
+    elif event in {"os.mkdir", "os.remove", "os.rmdir", "os.chmod", "os.utime", "os.truncate",
+                   "os.chown", "os.setxattr", "os.removexattr", "os.chflags"}:
+        require(args[0], True)
+    elif event == "os.rename":
+        require(args[0], True)
+        require(args[1], True)
+    elif event in {"os.chdir", "os.listdir", "os.scandir"} and args[0] is not None:
+        require(args[0])
+    elif event.startswith(("ctypes.", "socket.", "subprocess.", "winreg.")) or event in {
+        "os.system", "os.exec", "os.spawn", "os.posix_spawn", "os.fork", "os.forkpty",
+        "os.symlink", "os.link", "os.startfile", "os.startfile/2", "os.kill", "os.killpg",
+        "os.fwalk", "os.fchdir", "mmap.__new__"
+    }:
+        raise PermissionError("operation disabled in tests: " + event)
+    elif event == "import":
+        name, filename = args[:2]
+        if name in {"ctypes", "_ctypes", "_winapi", "_overlapped"} or (
+            isinstance(filename, str) and filename.lower().endswith((".pyd", ".so", ".dll"))
+            and not any(within(base, os.path.realpath(filename)) for base in runtime)
+        ):
+            raise ImportError("native module disabled in tests: " + name)
+
+sys.addaudithook(audit)
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stderr.reconfigure(encoding="utf-8")
+sys.path[:0] = [root, sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]
+mode, *argv = sys.argv[1:]
+if mode == "pytest":
+    sys.argv = ["pytest", "-o", "cache_dir=.sandbox-tests/.pytest_cache", *argv]
+    runpy.run_module("pytest", run_name="__main__", alter_sys=True)
+elif argv[0] == "-m":
+    sys.argv = argv[1:]
+    runpy.run_module(argv[1], run_name="__main__", alter_sys=True)
+elif argv[0] == "-c":
+    sys.argv = ["-c", *argv[2:]]
+    exec(compile(argv[1], "<test command>", "exec"), {"__name__": "__main__"})
+else:
+    require(argv[0])
+    sys.argv = argv
+    runpy.run_path(argv[0], run_name="__main__")
+`;
+
+async function findPython(sandboxDir) {
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+    if (!path.isAbsolute(dir) || inside(sandboxDir, dir)) continue;
+    for (const name of WIN ? ['python.exe'] : ['python3', 'python']) {
+      const candidate = path.join(dir, name);
+      const real = await fs.realpath(candidate).catch(() => null);
+      if (real && !inside(sandboxDir, real) && (await fs.stat(real)).isFile()) return candidate;
+    }
+  }
+  throw new Error('Python executable not found on PATH');
+}
+
+async function runTest(sandboxDir, command, args, signal) {
+  if (!['python', 'pytest'].includes(command) || !Array.isArray(args) || args.length > 32 ||
+      args.some((arg) => typeof arg !== 'string' || arg.length > 1024 || arg.includes('\0'))) {
+    throw new Error('Only python and pytest with a bounded string argument array are allowed');
+  }
+  if (command === 'python') {
+    if (args[0] === '-m') {
+      if (!/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(args[1] || '')) throw new Error('Expected python -m MODULE');
+    } else if (args[0] === '-c') {
+      if (!args[1]) throw new Error('Expected python -c CODE');
+    } else {
+      if (!args[0] || !/\.py$/i.test(args[0])) throw new Error('Expected python SCRIPT.py, python -m MODULE, or python -c CODE');
+      await checkedPath(sandboxDir, relPath(args[0]));
+    }
+  }
+  const scratch = await checkedPath(sandboxDir, TEST_DIR, { kind: 'dir', makeDirs: true });
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+    /^(path|systemroot|windir|systemdrive|pathext|lang|lc_all)$/i.test(name)));
+  Object.assign(env, {
+    PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1',
+    TMP: scratch, TEMP: scratch, TMPDIR: scratch,
+  });
+  const python = await findPython(sandboxDir);
+  signal?.throwIfAborted();
+  return new Promise((resolve) => {
+    const child = spawn(python, ['-I', '-B', '-S', '-X', 'utf8', '-c', TEST_BOOTSTRAP, command, ...args], {
+      cwd: sandboxDir, env, shell: false, windowsHide: true, detached: !WIN,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const collect = (stream) => {
+      const chunks = [];
+      let size = 0;
+      let truncated = false;
+      stream.on('data', (chunk) => {
+        const part = chunk.subarray(0, Math.max(0, MAX_TOOL_TEXT - size));
+        if (part.length) chunks.push(part);
+        size += part.length;
+        truncated ||= part.length < chunk.length;
+      });
+      return () => Buffer.concat(chunks, size).toString('utf8') + (truncated ? '\n...[truncated]' : '');
+    };
+    const stdout = collect(child.stdout);
+    const stderr = collect(child.stderr);
+    let failure = '';
+    let treeCleanup;
+    const kill = (reason) => {
+      if (failure) return;
+      failure = reason;
+      if (!child.pid) return;
+      if (WIN) {
+        treeCleanup = new Promise((done) => {
+          const taskkill = path.join(process.env.SystemRoot || 'C:/Windows', 'System32', 'taskkill.exe');
+          const killer = spawn(taskkill, ['/T', '/F', '/PID', String(child.pid)], {
+            shell: false, windowsHide: true, stdio: 'ignore',
+          });
+          killer.once('error', () => { child.kill(); done(); });
+          killer.once('exit', (code) => { if (code !== 0) child.kill(); done(); });
+        });
+      } else {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+      }
+    };
+    const onAbort = () => kill('Test cancelled');
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+    const timer = setTimeout(() => kill('Test timed out after 60 seconds'), 60000);
+    child.on('error', (error) => { failure ||= error.message; });
+    child.on('close', async (exitCode) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      await treeCleanup;
+      resolve({ exitCode, stdout: stdout(), stderr: [stderr(), failure].filter(Boolean).join('\n') });
+    });
+  });
+}
+
+export async function runSandboxTask({
+  task, planName, rootReal, runDir, parts = [], baseTexts, limits, endpoint, signal, onStep, repairFeedback,
+}) {
+  const runReal = await fs.realpath(runDir);
+  if (runReal === rootReal || !inside(rootReal, runReal) || !/^[a-z][a-z0-9-]{0,31}$/.test(task.id)) {
+    throw new Error('Invalid sandbox run directory or task id');
+  }
+  const parent = await checkedPath(runReal, 'sandbox', { kind: 'dir', makeDirs: true });
+  const sandboxDir = path.join(parent, task.id);
+  const previous = await fs.lstat(sandboxDir).catch((e) => {
+    if (e.code !== 'ENOENT') throw e;
+    return null;
+  });
+  if (previous) {
+    await checkedPath(parent, task.id, { kind: 'dir' });
+    await fs.rm(sandboxDir, { recursive: true });
+  }
+  await fs.mkdir(sandboxDir);
+
+  const outputs = new Map(task.outputs.map((o) => {
+    const rel = relPath(o.path);
+    if (rel.split('/')[0].toLowerCase() === TEST_DIR) throw new Error(`${TEST_DIR} is reserved for test files`);
+    return [rel.toLowerCase(), o];
+  }));
+  const copied = new Map();
+  const inputIndex = [];
+  for (const part of parts) {
+    signal?.throwIfAborted();
+    const match = /^(workspace:|task:[a-z][a-z0-9-]*:)(.+)$/s.exec(part.label);
+    if (!match) throw new Error(`Invalid sandbox input label: ${part.label}`);
+    if (match[2].split('/').some((seg) => SKIP.has(seg.toLowerCase()))) continue;
+    const inputRel = relPath(match[2]);
+    if (inputRel.split('/')[0].toLowerCase() === TEST_DIR) throw new Error(`${TEST_DIR} is reserved for test files`);
+    const key = inputRel.toLowerCase();
+    const bytes = part.bytes ?? Buffer.from(part.text, 'utf8');
+    const hash = digest(bytes);
+    const prior = copied.get(key);
+    if (prior && prior.hash !== hash) throw new Error(`Sandbox input collision: ${part.label} and ${prior.label}`);
+    const rel = outputs.get(key)?.path || prior?.rel || inputRel;
+    if (!prior) {
+      const dest = await checkedPath(sandboxDir, rel, { makeDirs: true, missing: true });
+      await fs.writeFile(dest, bytes, { flag: 'wx' });
+      copied.set(key, { hash, bytes: bytes.length, label: part.label, rel });
+    }
+    inputIndex.push(`${part.label} -> ${rel}`);
+  }
+
+  const messages = [
+    { role: 'system', content: `Implement the task using these tools. Edit declared outputs only. Put disposable tests under ${TEST_DIR}/. Run relevant tests, inspect failures and fix them. When finished, return a short summary in plain text.` },
+    { role: 'user', content: [
+      `PLAN: ${planName}\nTASK: ${task.id}\n${task.instruction}`,
+      `COPIED INPUTS:\n${inputIndex.join('\n')}`,
+      `REQUIRED OUTPUTS:\n${JSON.stringify(task.outputs)}`,
+      repairFeedback && `REVIEW REPAIR FEEDBACK:\n${repairFeedback}`,
+    ].filter(Boolean).join('\n\n') },
+  ];
+  const testLogs = [];
+  const calls = [];
+  const touched = new Set();
+  const testOutcomes = new Set();
+  const fetchImpl = endpoint.fetchImpl ?? globalThis.fetch;
+  const url = `${endpoint.baseUrl.replace(/\/+$/, '')}/chat/completions`;
+  let maxTokens = limits.maxOutputTokensPerCall;
+  let inputTotal = 0;
+  let idleRounds = 0;
+  let lastFeedback;
+
+  for (let round = 1; round <= MAX_ROUNDS; round++) {
+    let choice;
+    for (let retry = 0; ; retry++) {
+      signal?.throwIfAborted();
+      const body = JSON.stringify({ model: endpoint.model, messages, tools: TOOLS, tool_choice: 'auto', max_tokens: maxTokens });
+      const inputBytes = Buffer.byteLength(body);
+      if (inputBytes > limits.maxInputBytesPerCall) throw new Error(`Sandbox request exceeds maxInputBytesPerCall (${inputBytes} bytes)`);
+      if (calls.length >= limits.maxCalls || inputTotal + inputBytes > limits.maxTotalInputBytes) {
+        throw new Error('Sandbox request budget exhausted');
+      }
+      await onStep?.({ type: 'call-start', round, inputBytes, maxTokens });
+      signal?.throwIfAborted();
+      inputTotal += inputBytes;
+      const call = { round, inputBytes, maxTokens };
+      calls.push(call);
+      const timeout = AbortSignal.timeout(limits.callTimeoutMs);
+      const callSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      let res, raw;
+      try {
+        res = await fetchImpl(url, {
+          method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${endpoint.apiKey}` },
+          body, signal: callSignal, redirect: 'error',
+        });
+        raw = await res.text();
+      } catch (e) {
+        signal?.throwIfAborted();
+        if (timeout.aborted) {
+          const error = new Error(`Sandbox model call exceeded callTimeoutMs (${limits.callTimeoutMs})`);
+          error.code = 'ETIMEOUT_CALL';
+          throw error;
+        }
+        throw e;
+      }
+      call.httpStatus = res.status;
+      if (res.ok) {
+        const payload = JSON.parse(raw);
+        choice = payload.choices?.[0];
+        if (!choice?.message) throw new Error('Sandbox model response is missing choices[0].message');
+        call.finishReason = choice.finish_reason;
+        call.usage = payload.usage;
+      }
+      await onStep?.({ type: 'call-end', ...call });
+      if (res.ok) break;
+      if (res.status === 400 && /max[ _-]?tokens/i.test(raw) && maxTokens > 1024 && retry < 8) {
+        maxTokens = Math.max(1024, Math.floor(maxTokens / 2));
+        continue;
+      }
+      if ((res.status === 429 || res.status >= 500) && retry < 2) {
+        const seconds = Number(res.headers?.get('retry-after'));
+        await delay(Math.min(2000, Math.max(250 * 2 ** retry, seconds * 1000 || 0)), undefined, { signal });
+        continue;
+      }
+      throw new Error(`Sandbox model HTTP ${res.status}: ${raw.slice(0, 500)}`);
+    }
+
+    const msg = choice.message;
+    const toolCalls = msg.tool_calls || [];
+    const assistant = { role: 'assistant', content: msg.content ?? null };
+    if (typeof msg.reasoning_content === 'string') assistant.reasoning_content = msg.reasoning_content;
+    if (toolCalls.length) assistant.tool_calls = toolCalls;
+    messages.push(assistant);
+    let progress = false;
+    for (const call of toolCalls) {
+      signal?.throwIfAborted();
+      let result;
+      try {
+        const name = call.function.name;
+        const args = JSON.parse(call.function.arguments);
+        if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Expected a tool argument object');
+        if (name === 'list_files') {
+          const dir = args.dir ? relPath(args.dir) : '';
+          const abs = await checkedPath(sandboxDir, dir, { kind: 'dir' });
+          const listing = (await fs.readdir(abs, { withFileTypes: true }))
+            .filter((entry) => !SKIP.has(entry.name.toLowerCase()) && (entry.isFile() || entry.isDirectory()))
+            .map((entry) => entry.name + (entry.isDirectory() ? '/' : ''));
+          result = { entries: clipped(listing.join('\n')) };
+        } else if (name === 'read_file') {
+          const abs = await checkedPath(sandboxDir, relPath(args.path));
+          const start = args.start_line ?? 1;
+          const end = args.end_line ?? start + 199;
+          if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start) {
+            throw new Error('Invalid inclusive line range');
+          }
+          if ((await fs.stat(abs)).size > Math.max(limits.maxArtifactBytes, limits.maxInputBytesPerCall)) {
+            throw new Error('File is too large to read using read_file');
+          }
+          const lines = utf8.decode(await fs.readFile(abs)).split(/\r?\n/);
+          const last = Math.min(end, start + 199, lines.length);
+          result = { start_line: start, end_line: last, total_lines: lines.length, text: clipped(lines.slice(start - 1, last).join('\n')) };
+        } else if (name === 'write_file' || name === 'edit_file') {
+          const requested = relPath(args.path);
+          const key = requested.toLowerCase();
+          const output = outputs.get(key);
+          if (!output && (name !== 'write_file' || !requested.startsWith(TEST_DIR + '/'))) {
+            throw new Error('Path is not a declared output or a permitted temporary test file');
+          }
+          const rel = output?.path || requested;
+          const abs = await checkedPath(sandboxDir, rel, { makeDirs: name === 'write_file', missing: name === 'write_file' });
+          const before = await fs.readFile(abs).catch((e) => {
+            if (e.code !== 'ENOENT') throw e;
+            return null;
+          });
+          const content = name === 'write_file' ? args.content :
+            applySearchReplaceEdits(rel, utf8.decode(before), [args]);
+          if (typeof content !== 'string' || Buffer.byteLength(content) > limits.maxArtifactBytes) {
+            throw new Error('Expected text content within the artifact byte limit');
+          }
+          const updated = Buffer.from(content, 'utf8');
+          const changed = !before || !before.equals(updated);
+          if (changed) await fs.writeFile(abs, updated);
+          if (output) touched.add(key);
+          progress ||= changed;
+          result = { path: rel, bytes: updated.length, changed };
+        } else if (name === 'run_test') {
+          const argsList = args.args ?? [];
+          result = await runTest(sandboxDir, args.command, argsList, signal);
+          testLogs.push({ command: args.command, args: argsList, ...result });
+          const key = JSON.stringify([args.command, argsList, result.exitCode, result.stderr, result.stdout]);
+          progress ||= !testOutcomes.has(key);
+          testOutcomes.add(key);
+        } else {
+          throw new Error(`Unknown sandbox tool: ${name}`);
+        }
+      } catch (e) {
+        signal?.throwIfAborted();
+        result = { error: e.message };
+      }
+      await onStep?.({
+        type: 'tool-end', round, tool: call.function?.name, ok: !result.error,
+        ...(result.exitCode !== undefined && { exitCode: result.exitCode }),
+      });
+      messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
+    }
+    if (!toolCalls.length) {
+      if (choice.finish_reason === 'stop') {
+        const files = new Map();
+        const diffSummary = [];
+        const problems = [];
+        let total = 0;
+        for (const [key, output] of outputs) {
+          try {
+            const abs = await checkedPath(sandboxDir, output.path);
+            if (!touched.has(key)) throw new Error('output was not written or edited');
+            if ((await fs.stat(abs)).size > limits.maxArtifactBytes) throw new Error('output exceeds maxArtifactBytes');
+            const buf = await fs.readFile(abs);
+            const entry = await validateOutput(output, utf8.decode(buf), task.role, limits, true);
+            if (!entry.content.trim()) throw new Error('output is empty');
+            total += entry.bytes;
+            const baseline = copied.get(key) ?? (baseTexts?.has(key)
+              ? { hash: digest(baseTexts.get(key)), bytes: Buffer.byteLength(baseTexts.get(key)) } : null);
+            const sha256 = digest(buf);
+            diffSummary.push({
+              path: output.path, change: !baseline ? 'added' : baseline.hash === sha256 ? 'unchanged' : 'modified',
+              beforeBytes: baseline?.bytes ?? 0, afterBytes: entry.bytes, beforeSha256: baseline?.hash ?? null, sha256,
+            });
+            files.set(key, entry);
+          } catch (e) {
+            problems.push(`${output.path}: ${e.code === 'ENOENT' ? 'missing output' : e.message}`);
+          }
+        }
+        if (total > limits.maxTaskArtifactBytes) problems.push(`Output total ${total} exceeds maxTaskArtifactBytes`);
+        signal?.throwIfAborted();
+        if (!problems.length) return { summary: String(msg.content ?? '').trim().slice(0, 400), files, testLogs, calls, diffSummary };
+        lastFeedback = problems.join('\n');
+      } else {
+        lastFeedback = `Model stopped with finish_reason=${choice.finish_reason}; continue with smaller tool calls.`;
+      }
+      messages.push({ role: 'user', content: `Host validation requires another iteration:\n${lastFeedback}` });
+    }
+    idleRounds = progress ? 0 : idleRounds + 1;
+    if (idleRounds >= 3) break;
+  }
+  const error = new Error(`Sandbox task ${task.id} did not finish within its progress budget${lastFeedback ? ': ' + lastFeedback : ''}`);
+  error.code = 'EACCEPT';
+  throw error;
+}

@@ -5,14 +5,9 @@
 // {"decision": "allow" | "deny", "reason"?: "..."} to stdout.
 //
 // Behavior:
-// - Inactive (no .formation/active_run.json in workspace): immediately returns allow.
-// - Active (.formation/active_run.json exists): fail-closed enforcement:
-//   1. Blocks ANY direct write_file/edit_file or run_command targeting `.formation/`.
-//   2. Always allows `_work/` scratch files and Antigravity's own `artifactDirectoryPath`.
-//   3. Before `REVIEW_PASSED`, denies all workspace writes/edits outside `_work/`.
-//   4. After `REVIEW_PASSED`, cryptographically verifies plan.json hash, review_gate.json hash,
-//      verdict == "PASS", and every artifact SHA256 in state.json; only allows writes/edits
-//      to paths explicitly whitelisted in `manifest.allowedReportOutputs` (plus `_work/`).
+// .formation is protected at all stages. Restricted planners can write scratch
+// files and host artifacts. During a run, direct report writes also require an
+// explicitly recognized model, a verified review gate and a whitelisted path.
 
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -21,6 +16,12 @@ import path from 'node:path';
 const IS_WIN = process.platform === 'win32';
 const FORMATION_CMD_RE = /(?:^|[\s"'/\\=:])\.formation(?:$|[\s"'/\\;:,])/i;
 const RUN_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+// Match the model classification in claude_turn_guard.mjs.
+const SAFE_NON_CLAUDE_RE = /^(?:models\/)?(?:gemini|gpt|deepseek|o1|o3|o4|qwen|llama)(?:[-_. /:]|$)/i;
+const CLAUDE_MODEL_RE = /claude|opus|sonnet|haiku/i;
+const WRITE_TOOLS = new Set([
+  'write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content',
+]);
 
 function emit(decision, reason = '') {
   const payload = reason ? { decision, reason } : { decision };
@@ -40,22 +41,17 @@ function sha256File(filePath) {
 function resolveNonexistentSafe(p) {
   let cur = path.resolve(p);
   const suffix = [];
-  while (!fs.existsSync(cur)) {
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-    suffix.push(path.basename(cur));
-    cur = parent;
+  for (;;) {
+    try {
+      fs.lstatSync(cur);
+      break;
+    } catch (e) {
+      if (e.code !== 'ENOENT' || path.dirname(cur) === cur) throw e;
+      suffix.unshift(path.basename(cur));
+      cur = path.dirname(cur);
+    }
   }
-  let base = cur;
-  try {
-    base = fs.realpathSync(cur);
-  } catch {
-    base = path.resolve(cur);
-  }
-  for (let i = suffix.length - 1; i >= 0; i--) {
-    base = path.join(base, suffix[i]);
-  }
-  return base;
+  return path.join(fs.realpathSync(cur), ...suffix);
 }
 
 function isInside(parent, child) {
@@ -70,7 +66,7 @@ function normRel(relPath) {
   return IS_WIN ? posix.toLowerCase() : posix;
 }
 
-function findActiveWorkspace(payload, targetPath) {
+function workspaceRoots(payload) {
   const candidates = [];
   for (const wp of payload.workspacePaths || []) {
     if (typeof wp === 'string' && wp.trim()) candidates.push(wp);
@@ -95,19 +91,19 @@ function findActiveWorkspace(payload, targetPath) {
     }
   }
 
-  if (targetPath) {
-    for (const r of roots) {
-      if (isInside(r, targetPath) && fs.existsSync(path.join(r, '.formation', 'active_run.json'))) {
-        return r;
-      }
-    }
-  }
-  for (const r of roots) {
-    if (fs.existsSync(path.join(r, '.formation', 'active_run.json'))) {
-      return r;
-    }
-  }
-  return null;
+  return roots.length ? roots : [fs.realpathSync(process.cwd())];
+}
+
+function findActiveWorkspace(roots, target) {
+  const active = roots.filter((r) => fs.existsSync(path.join(r, '.formation', 'active_run.json')));
+  return (target && active.find((r) => isInside(r, target))) || active[0];
+}
+
+function hasFormationSegment(target) {
+  return target.split(path.sep).some((part) => {
+    const name = IS_WIN ? part.split(':')[0].replace(/[ .]+$/g, '') : part;
+    return name.toLowerCase() === '.formation';
+  });
 }
 
 function verifyActiveState(root) {
@@ -223,19 +219,45 @@ function handleHook(payload) {
   const toolName = String(toolCall.name || '').toLowerCase();
   const args = toolCall.args || {};
 
-  if (toolName === 'write_file' || toolName === 'edit_file') {
-    const rawPath = args.Path || args.path || '';
-    if (!rawPath) return ['allow', ''];
-    const target = resolveNonexistentSafe(rawPath);
+  if (WRITE_TOOLS.has(toolName)) {
+    const model = typeof payload.modelName === 'string' ? payload.modelName.trim() : '';
+    const restricted = !SAFE_NON_CLAUDE_RE.test(model) || CLAUDE_MODEL_RE.test(model);
+    const roots = workspaceRoots(payload);
+    const paths = [...new Set([args.Path, args.path, args.TargetFile, args.targetFile].filter((value) => value != null))];
+    if (paths.length !== 1 || typeof paths[0] !== 'string' || !paths[0].trim()) {
+      return ['deny', '写改工具必须提供唯一的目标路径。'];
+    }
+    const rawPath = paths[0];
+    const cwd = typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd : roots[0];
+    const lexical = path.resolve(cwd, rawPath);
+    if (IS_WIN && lexical.slice(path.parse(lexical).root.length).split(path.sep)
+      .some((part) => part.includes(':') || /[ .]$/.test(part))) {
+      return ['deny', '目标路径包含 Windows 路径别名或备用数据流。'];
+    }
+    const target = resolveNonexistentSafe(lexical);
+    if (hasFormationSegment(lexical) || hasFormationSegment(target)) {
+      return ['deny', '禁止直接写入 .formation 内部文件，请使用 formation_* MCP 工具。'];
+    }
+    const targetStat = fs.statSync(target, { throwIfNoEntry: false });
+    if (targetStat?.isFile() && targetStat.nlink > 1) {
+      return ['deny', '禁止直接写入具有多个硬链接的文件。'];
+    }
 
     const artDir = payload.artifactDirectoryPath;
     if (typeof artDir === 'string' && artDir.trim()) {
-      if (isInside(resolveNonexistentSafe(artDir), target)) {
+      const artifactRoot = resolveNonexistentSafe(path.resolve(cwd, artDir));
+      if (artifactRoot !== target && isInside(artifactRoot, target)) {
         return ['allow', ''];
       }
     }
 
-    const root = findActiveWorkspace(payload, target);
+    if (roots.some((r) => {
+      const scratch = path.join(r, '_work');
+      return path.relative(scratch, target) !== '' && isInside(scratch, target);
+    })) return ['allow', ''];
+    if (restricted) return ['deny', '当前模型只能直接写入 _work/ 和宿主产物目录。'];
+
+    const root = findActiveWorkspace(roots, target);
     if (!root) return ['allow', ''];
 
     const stateRes = verifyActiveState(root);
@@ -247,16 +269,6 @@ function handleHook(payload) {
     }
 
     const rel = path.relative(root, target);
-    const parts = rel ? rel.split(path.sep) : [];
-    const top = (parts[0] || '').toLowerCase();
-
-    if (top === '.formation') {
-      return ['deny', '硬权限拦截：禁止直接读写 .formation 内部状态与闸门文件，只能通过 formation_* MCP 工具操作。'];
-    }
-    if (top === '_work') {
-      return ['allow', ''];
-    }
-
     const stage = manifest.stage;
     if (stage !== 'REVIEW_PASSED') {
       return [
@@ -285,15 +297,15 @@ function handleHook(payload) {
 
   if (toolName === 'run_command') {
     const cmd = String(args.CommandLine || args.command || '');
-    const root = findActiveWorkspace(payload, null);
+    if (FORMATION_CMD_RE.test(cmd)) {
+      return ['deny', '禁止通过命令行访问 .formation 内部文件，请使用 formation_* MCP 工具。'];
+    }
+    const root = findActiveWorkspace(workspaceRoots(payload), null);
     if (!root) return ['allow', ''];
 
     const stateRes = verifyActiveState(root);
     if (!stateRes.ok) return ['deny', stateRes.err];
 
-    if (FORMATION_CMD_RE.test(cmd)) {
-      return ['deny', '硬权限拦截：编队激活期间禁止通过命令行访问、修改或删除 .formation 目录中的状态与闸门文件。'];
-    }
     return ['allow', ''];
   }
 

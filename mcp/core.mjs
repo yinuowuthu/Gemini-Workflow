@@ -3,8 +3,7 @@
 //
 // Scope of the first version (stated honestly, also in README):
 // - model submits JSON plans only; no JS, routes, budgets or permissions in the plan
-// - generate() is the only model access; no free agent loop, no tools
-// - python outputs are stored as text and never executed/compiled
+// - code tasks can use an injected tool runner; other tasks use generate()
 // - the SVG check rejects the listed dangerous constructs but is NOT a full sanitizer
 // - input budget is enforced in UTF-8 bytes, not exact provider tokens
 // - output budget is a per-call reservation, not a provider billing hard cap
@@ -84,7 +83,7 @@ function assertNoExtra(obj, allowed, label) {
   }
 }
 
-function normalizeRelPath(p, label) {
+export function normalizeRelPath(p, label) {
   if (typeof p !== 'string' || p.length === 0) throw invalidPlan(`${label} must be a non-empty string`);
   if (p.length > 400) throw invalidPlan(`${label} is too long`);
   if (CONTROL_RE.test(p)) throw invalidPlan(`${label} contains control characters`);
@@ -105,7 +104,7 @@ function normalizeRelPath(p, label) {
 // CON, NUL, COM1... stay device names on Windows even with an extension
 const RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)$/i;
 
-function inside(parent, child) {
+export function inside(parent, child) {
   const rel = path.relative(parent, child);
   return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
 }
@@ -587,10 +586,10 @@ function checkWriteChineseRedlines(filePath, content) {
   }
 }
 
-function checkPythonSyntax(filePath, content) {
+function checkPythonSyntax(filePath, content, strict = false) {
   return new Promise((resolve, reject) => {
     const pyBin = process.platform === 'win32' ? 'python' : 'python3';
-    const child = spawn(pyBin, ['-c', 'import sys, ast; ast.parse(sys.stdin.buffer.read().decode("utf-8"))'], {
+    const child = spawn(pyBin, ['-I', '-S', '-c', 'import sys, ast; ast.parse(sys.stdin.buffer.read().decode("utf-8-sig"))'], {
       stdio: ['pipe', 'ignore', 'pipe'],
       windowsHide: true,
       env: { ...process.env, PYTHONUTF8: '1' },
@@ -602,15 +601,17 @@ function checkPythonSyntax(filePath, content) {
       } catch {
         /* ignore */
       }
-      resolve(); // never block run if python interpreter hangs
+      if (strict) reject(accept(`Python syntax check timed out for "${filePath}"`));
+      else resolve();
     }, 3000);
     child.stderr.on('data', (d) => {
       if (stderr.length < 1000) stderr += d.toString('utf8');
     });
     child.stdin.on('error', () => {});
-    child.on('error', () => {
+    child.on('error', (e) => {
       clearTimeout(timer);
-      resolve(); // python not installed -> skip syntax precheck gracefully
+      if (strict) reject(accept(`Python syntax check unavailable for "${filePath}": ${e.message}`));
+      else resolve();
     });
     child.on('close', (code) => {
       clearTimeout(timer);
@@ -653,7 +654,7 @@ function parseJsonObjectLoose(text) {
   throw new Error('not valid JSON');
 }
 
-function applySearchReplaceEdits(filePath, baseText, edits) {
+export function applySearchReplaceEdits(filePath, baseText, edits) {
   if (typeof baseText !== 'string') {
     throw accept(`reply file "${filePath}" uses "edits" but no existing workspace baseline file was provided in inputs; use "content" for new files`);
   }
@@ -683,6 +684,28 @@ function applySearchReplaceEdits(filePath, baseText, edits) {
     cur = cur.slice(0, first) + newNorm + cur.slice(first + oldNorm.length);
   }
   return usesCrlf ? cur.replace(/\n/g, '\r\n') : cur;
+}
+
+export async function validateOutput(o, content, role, limits, strictPython = false) {
+  if (!content.length) throw accept(`reply file "${o.path}" is empty`);
+  const bytes = Buffer.byteLength(content, 'utf8');
+  if (bytes > limits.maxArtifactBytes) throw accept(`reply file "${o.path}" is ${bytes} bytes, maxArtifactBytes is ${limits.maxArtifactBytes}`);
+  if (o.format === 'json') {
+    try {
+      JSON.parse(content);
+    } catch {
+      throw accept(`output "${o.path}" declares format json but content is not valid JSON`);
+    }
+  } else if (o.format === 'svg') {
+    checkSvg(content);
+  } else if (o.format === 'python' || (strictPython && /\.py$/i.test(o.path))) {
+    await checkPythonSyntax(o.path, content, strictPython);
+  }
+  if (role === 'write') checkWriteChineseRedlines(o.path, content);
+  for (const needle of o.mustContain || []) {
+    if (!content.includes(needle)) throw accept(`output "${o.path}" is missing required text ${JSON.stringify(needle)}`);
+  }
+  return { path: o.path, content, bytes };
 }
 
 async function validateResponse(text, task, limits, baseTexts = null) {
@@ -724,29 +747,10 @@ async function validateResponse(text, task, limits, baseTexts = null) {
       if (typeof f.content !== 'string') throw accept(`reply file "${o.path}" content must be a string`);
       finalContent = f.content;
     }
-    if (finalContent.length === 0) throw accept(`reply file "${o.path}" is empty`);
-    const bytes = Buffer.byteLength(finalContent, 'utf8');
-    if (bytes > limits.maxArtifactBytes) throw accept(`reply file "${o.path}" is ${bytes} bytes, maxArtifactBytes is ${limits.maxArtifactBytes}`);
-    total += bytes;
+    const entry = await validateOutput(o, finalContent, task.role, limits);
+    total += entry.bytes;
     if (total > limits.maxTaskArtifactBytes) throw accept(`task artifacts total ${total} bytes, maxTaskArtifactBytes is ${limits.maxTaskArtifactBytes}`);
-    if (o.format === 'json') {
-      try {
-        JSON.parse(finalContent);
-      } catch {
-        throw accept(`output "${o.path}" declares format json but content is not valid JSON`);
-      }
-    } else if (o.format === 'svg') {
-      checkSvg(finalContent);
-    } else if (o.format === 'python') {
-      await checkPythonSyntax(o.path, finalContent);
-    }
-    if (task.role === 'write') {
-      checkWriteChineseRedlines(o.path, finalContent);
-    }
-    for (const needle of o.mustContain) {
-      if (!finalContent.includes(needle)) throw accept(`output "${o.path}" is missing required text ${JSON.stringify(needle)}`);
-    }
-    files.set(key, { content: finalContent, bytes, path: o.path });
+    files.set(key, entry);
   }
   if (files.size !== task.outputs.length) throw accept('reply is missing declared outputs');
   return { summary: truncate(obj.summary.trim(), 400), files };
@@ -756,12 +760,15 @@ async function validateResponse(text, task, limits, baseTexts = null) {
 
 export async function runPlan(plan, options) {
   if (!isPlainObject(options)) throw err('EINVALIDOPTIONS', 'options must be an object');
-  const { root, runDir, roles, generate, signal, onProgress, systemPrompts, repairNotes } = options;
+  const { root, runDir, roles, generate, signal, onProgress, systemPrompts, repairNotes, sandboxRunner } = options;
   const limits = normalizeLimits(options.limits);
   const normalizedRoles = normalizeRoles(roles);
   if (!normalizedRoles) throw err('EINVALIDROLES', 'options.roles must define all five fixed roles');
   const thePlan = normalizePlan(plan, limits);
   if (typeof generate !== 'function') throw err('EINVALIDOPTIONS', 'options.generate must be a function');
+  if (sandboxRunner !== undefined && typeof sandboxRunner !== 'function') {
+    throw err('EINVALIDOPTIONS', 'options.sandboxRunner must be a function');
+  }
   if (typeof root !== 'string' || root.trim() === '') throw err('EINVALIDOPTIONS', 'options.root must be a directory path');
   if (typeof runDir !== 'string' || runDir.trim() === '') throw err('EINVALIDOPTIONS', 'options.runDir must be a path');
   const systems = normalizeSystemPrompts(systemPrompts);
@@ -917,6 +924,16 @@ export async function runPlan(plan, options) {
         try {
           const buf = await fs.readFile(file);
           if (sha256(buf) !== rec.sha256) ok = false;
+        } catch {
+          ok = false;
+        }
+      }
+      if (ok && n.sandboxEvidenceHash) {
+        try {
+          const evidencePath = path.join(tasksRoot, t.id, '.sandbox_evidence.json');
+          const real = await realFileInside(evidencePath, tasksRoot, 'EHASH', 'sandbox evidence');
+          ok = !(await fs.lstat(evidencePath)).isSymbolicLink() &&
+            sha256(await fs.readFile(real)) === n.sandboxEvidenceHash;
         } catch {
           ok = false;
         }
@@ -1089,7 +1106,7 @@ export async function runPlan(plan, options) {
           if (!st.isFile()) throw err('EINPUTPATH', `workspace input is not a file: ${inp.path}`, 'task');
           if (st.size > limits.maxInputBytesPerCall) throw err('EINPUTTOOBIG', `workspace input ${inp.path} is ${st.size} bytes`, 'task');
           const buf = await fs.readFile(real);
-          parts.push({ label: `workspace:${inp.path}`, text: buf.toString('utf8') });
+          parts.push({ label: `workspace:${inp.path}`, text: buf.toString('utf8'), bytes: buf });
           digestEntries.push({ from: inp.from, task: '', path: inp.path, sha256: sha256(buf) });
         } else {
           const dep = nodeOf(inp.task);
@@ -1100,7 +1117,7 @@ export async function runPlan(plan, options) {
           const buf = await fs.readFile(file);
           const actualHash = sha256(buf);
           if (actualHash !== rec.sha256) throw err('EHASH', `dependency artifact changed on disk: ${inp.task}/${rec.path}`, 'task');
-          parts.push({ label: `task:${inp.task}:${inp.path}`, text: buf.toString('utf8') });
+          parts.push({ label: `task:${inp.task}:${inp.path}`, text: buf.toString('utf8'), bytes: buf });
           digestEntries.push({ from: inp.from, task: inp.task, path: inp.path, sha256: actualHash });
         }
       }
@@ -1182,7 +1199,7 @@ export async function runPlan(plan, options) {
         if (prev && prev.isSymbolicLink()) throw accept(`output "${o.path}" would be written through an existing symlink`);
         if (prev && prev.isDirectory()) throw accept(`output "${o.path}" would overwrite a directory`);
         const buf = Buffer.from(f.content, 'utf8');
-        await fs.writeFile(destFinal, buf);
+        await atomicWriteFile(destFinal, buf);
         if (!(await fs.lstat(destFinal)).isFile()) throw accept(`output "${o.path}" is not a regular file after writing`);
         written.push({ path: o.path, format: o.format, bytes: buf.length, sha256: sha256(buf) });
       }
@@ -1198,6 +1215,7 @@ export async function runPlan(plan, options) {
       node.status = 'running';
       node.startedAt = nowIso();
       delete node.error;
+      delete node.sandboxEvidenceHash;
       emit({ type: 'task-start', taskId: task.id });
       try {
         const { parts, inputDigest } = await buildInputs(task);
@@ -1276,7 +1294,49 @@ export async function runPlan(plan, options) {
 
         // Auto per-file fan-out inside Stage 2 when a code task declares > 2 files,
         // with per-file disk checkpoints so resume reuses already-accepted files.
-        if (task.role === 'code' && task.outputs.length > AUTO_SPLIT_CODE_THRESHOLD) {
+        if (task.role === 'code' && sandboxRunner) {
+          if (task.outputs.some((o) => o.path.split('/')[0].toLowerCase() === '.sandbox_evidence.json')) {
+            throw accept('.sandbox_evidence.json is reserved for host test evidence');
+          }
+          const controller = new AbortController();
+          activeControllers.add(controller);
+          try {
+            if (stopped || signal?.aborted) throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled');
+            const route = normalizedRoles[task.role];
+            const parsed = await sandboxRunner({
+              task, planName: thePlan.name, rootReal, runDir: runReal, parts, baseTexts, limits,
+              repairFeedback: normalizedRepairs?.[task.id],
+              signal: controller.signal,
+              onStep: async (step) => {
+                if (controller.signal.aborted) throw controller.signal.reason;
+                if (step.type === 'call-start') {
+                  reserveCall(step.inputBytes);
+                  node.attempts += 1;
+                  await saveState();
+                } else if (step.type === 'call-end') {
+                  node.calls ??= [];
+                  node.calls.push({
+                    attempt: node.attempts, role: task.role, ...route, at: nowIso(),
+                    inputBytes: step.inputBytes, maxTokens: step.maxTokens,
+                    finishReason: step.finishReason, usage: persistableUsage(step.usage),
+                  });
+                }
+                emit({ ...step, type: `sandbox-${step.type}`, taskId: task.id });
+              },
+            });
+            if (controller.signal.aborted) throw controller.signal.reason;
+            node.outputs = await writeArtifacts(task, parsed.files);
+            const taskDir = path.join(tasksRoot, task.id);
+            const evidence = JSON.stringify({ testLogs: parsed.testLogs, diffSummary: parsed.diffSummary, calls: parsed.calls }, null, 2);
+            await atomicWriteFile(path.join(taskDir, '.sandbox_evidence.json'), evidence);
+            node.sandboxEvidenceHash = sha256(evidence);
+            node.summary = truncate(parsed.summary, 400);
+            delete node.partialOutputs;
+            delete node.partialInputDigest;
+          } finally {
+            activeControllers.delete(controller);
+          }
+        } else if (task.role === 'code' && task.outputs.length > AUTO_SPLIT_CODE_THRESHOLD) {
           const allFiles = new Map();
           const summaries = [];
           const rollingParts = [...parts];

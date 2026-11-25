@@ -3,15 +3,20 @@
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { resolveParateraApiKey } from './providers.mjs';
 import { createFormationService } from './server.mjs';
 
+const repo = fileURLToPath(new URL('../', import.meta.url));
+const makeTemp = (prefix) => fs.mkdtemp(path.join(repo, '.' + prefix));
+const hashFile = async (file) => createHash('sha256').update(await fs.readFile(file)).digest('hex');
+
 async function mkWorkspace() {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agw-test-ws-'));
+  const dir = await makeTemp('agw-test-ws-');
   await fs.mkdir(path.join(dir, 'src'), { recursive: true });
   await fs.mkdir(path.join(dir, '_work'), { recursive: true });
   await fs.mkdir(path.join(dir, '_plugin_data'), { recursive: true });
@@ -39,6 +44,244 @@ const SAMPLE_PLAN = {
     },
   ],
 };
+
+async function runGuard(ws, modelName, name, args, extra = {}) {
+  const script = fileURLToPath(new URL('../hooks/formation_guard.mjs', import.meta.url));
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [script], { cwd: ws, timeout: 5000, stdio: ['pipe', 'pipe', 'pipe'] });
+    const output = [];
+    const errors = [];
+    child.stdout.on('data', (buf) => output.push(buf));
+    child.stderr.on('data', (buf) => errors.push(buf));
+    child.on('error', reject);
+    child.stdin.on('error', reject);
+    child.on('close', (code) => {
+      try {
+        assert.equal(code, 0, Buffer.concat(errors).toString());
+        resolve(JSON.parse(Buffer.concat(output).toString()));
+      } catch (e) { reject(e); }
+    });
+    child.stdin.end(JSON.stringify({ cwd: ws, workspacePaths: [ws], modelName, toolCall: { name, args }, ...extra }));
+  });
+}
+
+test('formation guard subprocess enforces model and path rules without an active run', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const { PreToolUse } = JSON.parse(await fs.readFile(path.join(repo, 'hooks.json'), 'utf8'))['formation-permission-guard'];
+  assert.equal(PreToolUse[0].matcher, 'write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command');
+  const hook = await fs.readFile(path.join(repo, 'hooks', 'formation_guard.mjs'));
+  assert.notEqual(hook.subarray(0, 3).toString('hex'), 'efbbbf');
+  const cases = [
+    ['claude-opus-4', 'write_file', { Path: 'src/orig.py' }, 'deny'],
+    ['auto', 'replace_file_content', { TargetFile: 'src/orig.py' }, 'deny'],
+    ['unresolved-route', 'multi_replace_file_content', { targetFile: 'reports/final.md' }, 'deny'],
+    [undefined, 'edit_file', { path: 'reports/final.md' }, 'deny'],
+    ['gemini-4-neon-sonnet', 'edit_file', { path: 'reports/final.md' }, 'deny'],
+    ['claude-opus-4', 'write_file', { Path: '_work/draft.py' }, 'allow'],
+    ['auto', 'write_to_file', { TargetFile: '_work/draft.md' }, 'allow'],
+    ['gemini-4-neon', 'edit_file', { path: 'src/orig.py' }, 'allow'],
+    ['gemini-4-neon', 'edit_file', { path: '.formation/active_run.json' }, 'deny', { artifactDirectoryPath: '.formation' }],
+    ['claude-opus-4', 'write_file', { path: 'host-artifacts/draft.md' }, 'allow', { artifactDirectoryPath: 'host-artifacts' }],
+    ['gemini-4-neon', 'run_command', { command: 'type .formation/active_run.json' }, 'deny'],
+  ];
+  await Promise.all(cases.map(async ([model, tool, args, decision, extra]) => {
+    assert.equal((await runGuard(ws, model, tool, args, extra)).decision, decision, JSON.stringify({ model, tool, args }));
+  }));
+});
+
+test('Stage 2 repairs a real Python test failure in a copy and seals test evidence', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const source = path.join(ws, 'src', 'orig.py');
+  const testPath = path.join(ws, 'test_orig.py');
+  const initial = 'def answer():\r\n    return 0\r\n';
+  await fs.writeFile(source, initial);
+  await fs.writeFile(testPath, [
+    'from pathlib import Path',
+    'from src.orig import answer',
+    'try:',
+    `    Path(${JSON.stringify(source)}).write_text("escape", encoding="utf-8")`,
+    'except PermissionError:',
+    '    pass',
+    'else:',
+    '    raise AssertionError("workspace write unexpectedly permitted")',
+    'assert answer() == 42, "wrong answer"',
+    'print("test passed")',
+  ].join('\n'));
+  const originalHashes = await Promise.all([source, testPath].map(hashFile));
+  const steps = [
+    { name: 'read_file', args: { path: 'src/orig.py' } },
+    { name: 'run_test', args: { command: 'python', args: ['test_orig.py'] } },
+    { name: 'edit_file', args: { path: 'src/orig.py', old_text: 'def answer():\n    return 0', new_text: 'def answer():\n    return 42' } },
+    { name: 'run_test', args: { command: 'python', args: ['test_orig.py'] } },
+  ];
+  const reply = (status, payload) => ({ ok: status === 200, status, text: async () => JSON.stringify(payload) });
+  let requests = 0;
+  let step = 0;
+  const svc = createFormationService({
+    env: testEnv(ws),
+    enableSandbox: true,
+    fetchImpl: async (url, init) => {
+      assert.match(url, /\/v1\/chat\/completions$/);
+      const body = JSON.parse(init.body);
+      assert.equal(body.tool_choice, 'auto');
+      assert.equal(body.tools.length, 5);
+      if (++requests === 1) return reply(400, { error: 'max_tokens too large' });
+      assert.equal(body.max_tokens, 32768);
+      if (requests === 2) {
+        return reply(200, { choices: [{ message: { content: 'premature submission' }, finish_reason: 'stop' }] });
+      }
+      if (requests === 3) {
+        assert.match(body.messages.at(-1).content, /src\/orig\.py: output was not written or edited/);
+      }
+      if (step > 0) {
+        const last = body.messages.at(-1);
+        assert.equal(last.tool_call_id, `call-${step}`);
+        assert.equal(body.messages.at(-2).reasoning_content, `reasoning ${step}`);
+        const result = JSON.parse(last.content);
+        if (step === 1) assert.match(result.text, /return 0/);
+        if (step === 2) {
+          assert.equal(result.exitCode, 1);
+          assert.match(result.stderr, /wrong answer/);
+        }
+        if (step === 3) assert.equal(result.changed, true);
+        if (step === 4) {
+          assert.equal(result.exitCode, 0, result.stderr);
+          assert.match(result.stdout, /test passed/);
+        }
+      }
+      const action = steps[step++];
+      const message = action ? {
+        content: null, reasoning_content: `reasoning ${step}`,
+        tool_calls: [{ id: `call-${step}`, type: 'function', function: { name: action.name, arguments: JSON.stringify(action.args) } }],
+      } : { content: 'Fixed the answer and passed the test.' };
+      return reply(200, { choices: [{ message, finish_reason: action ? 'tool_calls' : 'stop' }] });
+    },
+    codexImpl: async ({ cwd }) => {
+      const sealed = JSON.parse(await fs.readFile(path.join(cwd, 'tasks/impl/.sandbox_evidence.json'), 'utf8'));
+      assert.deepEqual(sealed.testLogs.map((log) => log.exitCode), [1, 0]);
+      return { text: JSON.stringify({ verdict: 'PASS', summary: 'checked', blocking_issues: [], non_blocking: [], evidence: [] }) };
+    },
+  });
+  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+    version: 1, name: 'Sandbox repair',
+    tasks: [{
+      id: 'impl', role: 'code', instruction: 'Make answer return 42.',
+      inputs: ['src/orig.py', 'test_orig.py'].map((p) => ({ from: 'workspace', path: p })),
+      outputs: [{ path: 'src/orig.py', format: 'python', mustContain: ['return 42'] }],
+    }],
+  } });
+  const result = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
+  assert.equal(result.ok, true, JSON.stringify(result.nodes));
+  assert.equal(requests, 7);
+  const taskDir = path.join(locked.runDir, 'tasks', 'impl');
+  assert.equal(await fs.readFile(path.join(taskDir, 'src/orig.py'), 'utf8'), initial.replace('return 0', 'return 42'));
+  assert.deepEqual(await Promise.all([source, testPath].map(hashFile)), originalHashes);
+  assert.equal((await fs.stat(path.join(locked.runDir, 'sandbox/impl/src/orig.py'))).nlink, 1);
+  const evidence = JSON.parse(await fs.readFile(path.join(taskDir, '.sandbox_evidence.json'), 'utf8'));
+  assert.deepEqual(evidence.testLogs.map((log) => log.exitCode), [1, 0]);
+  assert.equal(evidence.diffSummary[0].beforeSha256, originalHashes[0]);
+  assert.equal(evidence.diffSummary[0].change, 'modified');
+  assert.equal(evidence.calls.length, requests);
+  const state = JSON.parse(await fs.readFile(path.join(locked.runDir, 'state.json'), 'utf8'));
+  assert.equal(state.budget.calls, requests);
+  const review = await svc.reviewRun({ workspaceRoot: ws, runId: locked.runId });
+  assert.equal(review.verdict, 'PASS');
+});
+
+test('Stage 3 Codex CLI receives complete >256 KiB artifacts in review_bundle', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const large = 'artifact payload\n'.repeat(7000);
+  const files = Array.from({ length: 3 }, (_, i) => ({ path: `artifact-${i}.txt`, content: large + i }));
+  assert.ok(files.reduce((n, f) => n + Buffer.byteLength(f.content), 0) > 262144);
+  let locked;
+  let reviews = 0;
+  const svc = createFormationService({
+    env: testEnv(ws),
+    fetchImpl: async (_url, init) => {
+      const prompt = JSON.parse(init.body).messages[1].content;
+      const match = /TASK: job-(\d+)/.exec(prompt);
+      assert.ok(match);
+      return makeMockFetch({ summary: 'generated', files: [files[Number(match[1])]] }).fetchImpl(_url, init);
+    },
+    codexImpl: async ({ cwd, prompt }) => {
+      reviews++;
+      assert.equal(cwd, path.join(locked.runDir, 'review_bundle'));
+      assert.ok(Buffer.byteLength(prompt) < 16000);
+      assert.match(prompt, /INDEX\.txt/);
+      assert.doesNotMatch(prompt, /artifact payload/);
+      assert.equal(await fs.readFile(path.join(cwd, 'USER_GOAL.md'), 'utf8'), 'Review all three artifacts.');
+      assert.equal(JSON.parse(await fs.readFile(path.join(cwd, 'PLAN.json'), 'utf8')).tasks.length, 3);
+      await fs.access(path.join(cwd, 'PRECHECK.md'));
+      for (const [i, file] of files.entries()) {
+        const rel = `tasks/job-${i}/${file.path}`;
+        assert.ok((await fs.readFile(path.join(cwd, 'INDEX.txt'), 'utf8')).includes(rel));
+        assert.equal(await fs.readFile(path.join(cwd, rel), 'utf8'), file.content);
+      }
+      return { text: JSON.stringify({ verdict: 'PASS', summary: 'checked', blocking_issues: [], non_blocking: [], evidence: [] }) };
+    },
+  });
+  locked = await svc.planLock({ workspaceRoot: ws, userGoal: 'Review all three artifacts.', plan: {
+    version: 1, name: 'Large CLI review',
+    tasks: files.map((file, i) => ({
+      id: `job-${i}`, role: 'research', instruction: 'Generate an artifact.', outputs: [{ path: file.path }],
+    })),
+  } });
+  const ran = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
+  assert.equal(ran.ok, true, JSON.stringify(ran.nodes));
+  const res = await svc.reviewRun({ workspaceRoot: ws, runId: locked.runId });
+  assert.equal(res.verdict, 'PASS');
+  assert.deepEqual(res.truncated, []);
+  assert.equal(reviews, 1);
+});
+
+test('parallel sandbox tasks get separate copies and repair rejected Python syntax', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const seen = new Map();
+  const svc = createFormationService({
+    env: testEnv(ws),
+    enableSandbox: true,
+    fetchImpl: async (_url, init) => {
+      const { messages } = JSON.parse(init.body);
+      const id = /TASK: (first|second)/.exec(messages[1].content)?.[1];
+      assert.ok(id);
+      const step = (seen.get(id) || 0) + 1;
+      seen.set(id, step);
+      if (step === 3) assert.match(messages.at(-1).content, /Python syntax error/);
+      const tool = step === 1 || step === 3;
+      const message = tool ? {
+        content: null,
+        tool_calls: [{
+          type: 'function', id: `${id}-${step}`,
+          function: {
+            name: 'write_file',
+            arguments: JSON.stringify({ path: 'out.py', content: step === 1 ? 'def value(:\n' : `value = "${id}"\n` }),
+          },
+        }],
+      } : { content: 'Submitted' };
+      return { ok: true, status: 200, text: async () => JSON.stringify({
+        choices: [{ message, finish_reason: tool ? 'tool_calls' : 'stop' }],
+      }) };
+    },
+  });
+  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+    version: 1,
+    name: 'parallel syntax repair',
+    tasks: ['first', 'second'].map((id) => ({
+      id, role: 'code', instruction: 'Return the task id.',
+      outputs: [{ path: 'out.py', format: 'python', mustContain: [id] }],
+    })),
+  } });
+  const result = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
+  assert.equal(result.ok, true, JSON.stringify(result.nodes));
+  for (const id of ['first', 'second']) {
+    assert.equal(seen.get(id), 4);
+    assert.equal(await fs.readFile(path.join(locked.runDir, 'sandbox', id, 'out.py'), 'utf8'), `value = "${id}"\n`);
+  }
+});
 
 function makeMockFetch(filesPayload) {
   const calls = [];
@@ -130,7 +373,17 @@ test('full 4-stage pipeline: planLock -> DeepSeek run -> Codex GPT Sol review PA
     assert.equal(codexCalls.length, 1);
     assert.equal(codexCalls[0].model, 'gpt-6.2-sol');
     assert.match(codexCalls[0].prompt, /USER_GOAL/);
-    assert.match(codexCalls[0].prompt, /实现字符串空白归一化/);
+    assert.match(await fs.readFile(path.join(codexCalls[0].cwd, 'USER_GOAL.md'), 'utf8'), /实现字符串空白归一化/);
+    assert.equal(await fs.readFile(path.join(codexCalls[0].cwd, 'FOCUS.md'), 'utf8'), '检查边界情况');
+    const report = { TargetFile: 'reports/final.md' };
+    assert.equal((await runGuard(ws, 'gemini-4-neon', 'write_to_file', report)).decision, 'allow');
+    assert.equal((await runGuard(ws, 'auto', 'write_to_file', report)).decision, 'deny');
+    assert.equal((await runGuard(ws, 'gemini-4-neon', 'write_to_file', { TargetFile: 'src/orig.py' })).decision, 'deny');
+    const artifact = path.join(locked.runDir, 'tasks/impl/norm.py');
+    const bytes = await fs.readFile(artifact);
+    await fs.appendFile(artifact, '\n# tampered\n');
+    assert.equal((await runGuard(ws, 'gemini-4-neon', 'write_to_file', report)).decision, 'deny');
+    await fs.writeFile(artifact, bytes);
 
     // Stage 4: Apply to non-whitelisted target must fail hard
     await assert.rejects(
@@ -349,7 +602,7 @@ test('MCP stdio JSON-RPC handshake and tools/list over real child process', asyn
 });
 
 test('resolveParateraApiKey falls back to local credentials yaml refs block', async () => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agw-cred-'));
+  const dir = await makeTemp('agw-cred-');
   try {
     const yamlPath = path.join(dir, '.credentials.yaml');
     await fs.writeFile(
@@ -368,8 +621,8 @@ test('resolveParateraApiKey falls back to local credentials yaml refs block', as
 });
 
 test('custom channels and per-role models persist masked and drive Stage 2 + API Stage 3 review', async () => {
-  const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'agw-custom-ws-'));
-  const pluginData = await fs.mkdtemp(path.join(os.tmpdir(), 'agw-custom-data-'));
+  const ws = await makeTemp('agw-custom-ws-');
+  const pluginData = await makeTemp('agw-custom-data-');
   const seenRequests = [];
 
   const mockFetch = async (url, init) => {
@@ -471,7 +724,7 @@ test('custom channels and per-role models persist masked and drive Stage 2 + API
   }
 });
 
-test('DEFAULT_LIMITS output budget covers maxCalls without deadlock and review flags truncation', async () => {
+test('DEFAULT_LIMITS output budget covers maxCalls without deadlock and API review flags truncation', async () => {
   const { DEFAULT_LIMITS } = await import('./server.mjs');
   assert.ok(
     DEFAULT_LIMITS.maxTotalReservedOutputTokens >= DEFAULT_LIMITS.maxCalls * DEFAULT_LIMITS.maxOutputTokensPerCall,
@@ -508,6 +761,7 @@ test('DEFAULT_LIMITS output budget covers maxCalls without deadlock and review f
       fetchImpl,
       codexImpl,
     });
+    await svc.saveUserSettings({ roles: { review: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' } } });
     const locked = await svc.planLock({
       workspaceRoot: ws,
       plan: {
@@ -546,6 +800,7 @@ test('DEFAULT_LIMITS output budget covers maxCalls without deadlock and review f
       env: testEnv(ws),
       fetchImpl: async (_url, init) => {
         const body = JSON.parse(init.body);
+        assert.match(body.messages[1].content, /TASK:/, 'oversized API review must fast-fail before the model call');
         const isTask2 = body.messages[1].content.includes('TASK: impl2');
         const isTask3 = body.messages[1].content.includes('TASK: impl3');
         const payload = isTask3
@@ -595,9 +850,11 @@ test('loose JSON extraction avoids wasted repair and review injects LOCAL_PRECHE
 
     let seenSignal = null;
     let seenPrompt = '';
+    let seenPrecheck = '';
     const codexImpl = async (opts) => {
       seenSignal = opts.signal;
       seenPrompt = opts.prompt;
+      seenPrecheck = await fs.readFile(path.join(opts.cwd, 'PRECHECK.md'), 'utf8');
       return {
         text: JSON.stringify({
           verdict: 'BLOCK',
@@ -637,9 +894,9 @@ test('loose JSON extraction avoids wasted repair and review injects LOCAL_PRECHE
     assert.equal(rev.verdict, 'BLOCK');
     assert.ok(seenSignal instanceof AbortSignal);
     assert.match(seenPrompt, /LOCAL_PRECHECK/);
-    assert.match(seenPrompt, /破折号/);
-    assert.match(seenPrompt, /防御性表达/);
-    assert.match(seenPrompt, /无编号引用/);
+    assert.match(seenPrecheck, /破折号/);
+    assert.match(seenPrecheck, /防御性表达/);
+    assert.match(seenPrecheck, /无编号引用/);
   } finally {
     await fs.rm(ws, { recursive: true, force: true });
   }
@@ -974,7 +1231,7 @@ test('large-context & upstream limit hardening: ETRUNCATED skips wasted repair, 
 test('gpt-6.2-sol audit fixes: apply source binding, truncated PASS override, API image rejection, baseUrl key clearing, permanent quota fast-fail', async () => {
   const ws = await mkWorkspace();
   try {
-    // 1) Truncated review packet (> 128 KB) fast-fails BLOCK with zero model calls + apply source binding & duplicate target check
+    // 1) Oversized API review fast-fails BLOCK with zero model calls + apply source binding & duplicate target check
     const bigText = 'X'.repeat(65000);
     let optimisticCalls = 0;
     const optimisticCodex = async () => {
@@ -993,6 +1250,7 @@ test('gpt-6.2-sol audit fixes: apply source binding, truncated PASS override, AP
       env: testEnv(ws),
       fetchImpl: async (_url, init) => {
         const body = JSON.parse(init.body);
+        assert.match(body.messages[1].content, /TASK:/, 'oversized API review must fast-fail before the model call');
         const isT2 = body.messages[1].content.includes('TASK: t2');
         const isT3 = body.messages[1].content.includes('TASK: t3');
         const payload = isT3
@@ -1008,6 +1266,7 @@ test('gpt-6.2-sol audit fixes: apply source binding, truncated PASS override, AP
       },
       codexImpl: optimisticCodex,
     });
+    await svc.saveUserSettings({ roles: { review: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' } } });
     const locked = await svc.planLock({
       workspaceRoot: ws,
       plan: {
