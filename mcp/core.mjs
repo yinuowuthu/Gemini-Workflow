@@ -18,7 +18,7 @@ import path from 'node:path';
 const ROLES = ['code', 'write', 'research', 'figure', 'review'];
 const FORMATS = ['text', 'json', 'python', 'svg'];
 
-const MAX_CALLS = 16;
+const MAX_CALLS = 32;
 const MAX_OUTPUT_TOKENS_PER_CALL = 65536;
 const AUTO_SPLIT_CODE_THRESHOLD = 2;
 
@@ -27,14 +27,14 @@ export const DEFAULT_LIMITS = Object.freeze({
   concurrency: 4,
   maxCalls: MAX_CALLS,
   maxInputBytesPerCall: 163840,
-  maxTotalInputBytes: 655360,
+  maxTotalInputBytes: 2097152,
   maxOutputTokensPerCall: MAX_OUTPUT_TOKENS_PER_CALL,
   maxTotalReservedOutputTokens: MAX_CALLS * MAX_OUTPUT_TOKENS_PER_CALL,
-  maxArtifactBytes: 65536,
-  maxTaskArtifactBytes: 131072,
+  maxArtifactBytes: 131072,
+  maxTaskArtifactBytes: 262144,
   callTimeoutMs: 300000,
-  runTimeoutMs: 600000,
-  maxRepairs: 1,
+  runTimeoutMs: 900000,
+  maxRepairs: 3,
   maxSummaryChars: 2000,
 });
 const LIMIT_KEYS = Object.keys(DEFAULT_LIMITS);
@@ -280,7 +280,7 @@ export function normalizeLimits(limits) {
     }
     out[k] = v;
   }
-  if (out.maxRepairs > 1) throw err('EINVALIDLIMITS', 'limits.maxRepairs must be 0 or 1');
+  if (out.maxRepairs > 5) throw err('EINVALIDLIMITS', 'limits.maxRepairs must be between 0 and 5');
   return out;
 }
 
@@ -590,9 +590,10 @@ function checkWriteChineseRedlines(filePath, content) {
 function checkPythonSyntax(filePath, content) {
   return new Promise((resolve, reject) => {
     const pyBin = process.platform === 'win32' ? 'python' : 'python3';
-    const child = spawn(pyBin, ['-c', 'import sys, ast; ast.parse(sys.stdin.read())'], {
+    const child = spawn(pyBin, ['-c', 'import sys, ast; ast.parse(sys.stdin.buffer.read().decode("utf-8"))'], {
       stdio: ['pipe', 'ignore', 'pipe'],
       windowsHide: true,
+      env: { ...process.env, PYTHONUTF8: '1' },
     });
     let stderr = '';
     const timer = setTimeout(() => {

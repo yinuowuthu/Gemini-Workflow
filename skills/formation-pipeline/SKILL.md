@@ -22,7 +22,7 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
 [Stage 1B: 锁定规划]
   用户确认后，主会话调用 formation_plan_lock
     -> 严格校验 JSON DAG 计划 + 输入/输出白名单 + 报告路径白名单
-    -> 按预算拆粒度：节点 <= 12，单次输入 <= 160 KB，总输入 <= 640 KB，单产物 <= 64 KB；支持局部 search/replace 补丁（edits）修改已有大文件，且 code 节点声明 > 2 文件时 Stage 2 自动按文件分步执行，无需人工硬拆
+    -> 按预算拆粒度：节点 <= 12，单次输入 <= 160 KB，总输入 <= 2 MB，单产物 <= 128 KB；支持局部 search/replace 补丁（edits）修改已有大文件，且 code 节点声明 > 2 文件时 Stage 2 自动按文件分步执行，无需人工硬拆
        （锁计划时自动预检工作区输入文件大小；大文档先用 docx_index.py 转薄索引或切片，严禁整份塞进 inputs）
     -> 写入 .formation/runs/<runId>/plan.json 与 .formation/active_run.json (stage=PLANNED)
     -> PreToolUse 钩子立即激活：锁定业务源码与最终报告路径，禁止越权写入
@@ -34,7 +34,7 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
   在 Formation Console 点击「启动 Stage 2 执行」（或主会话调 formation_run）
     -> 默认路由 Paratera / DeepSeek-V4.1-Flash-1017（可在 Settings 面板自定义；零工具，只读白名单输入）
     -> 并发 <= 4，产物仅写 .formation/runs/<runId>/tasks/<id>/；内置 Python AST 语法与中文硬红线零 token 前置快检
-    -> 硬限输入字节、输出预留（1048576 匹配 65536 × 16 次调用）、调用次数与超时；落盘 SHA256
+    -> 硬限输入字节、输出预留（2097152 匹配 65536 × 32 次调用，单节点最多自动修复 3 次）、调用次数与超时；落盘 SHA256
     -> 全部完成 -> stage=EXECUTED（若失败，可用 formation_resume 断点续跑）
           │
           ▼
