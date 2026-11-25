@@ -130,7 +130,7 @@ function icon(name, extraClass = '') {
   return svg.replace('class="ico"', `class="ico ${extraClass}"`);
 }
 
-const app = new App({ name: 'Formation Console', version: '1.4.0' }, {});
+const app = new App({ name: 'Formation Console', version: '1.5.0' }, {});
 
 let state = {
   activeTab: 'dashboard', // 'dashboard' | 'settings'
@@ -164,6 +164,7 @@ let state = {
   dashAutoRefresh: true,
   dashWorkspace: '',
   dashWorkspaceInput: '',
+  dashWsExpanded: false,
   dashRecentWorkspaces: [],
   dashRecentRuns: [],
   dashPinnedRunId: '',
@@ -714,7 +715,15 @@ function renderDashboardHtml() {
     )
     .join('');
 
-  const selectorCard = `
+  const selectorCard = (state.dashWorkspace && !state.dashWsExpanded) ? `
+    <div class="card card-compact ws-bar">
+      <div class="ws-bar-path">${icon('folder')}<span class="mono" title="${esc(state.dashWorkspace)}">${esc(state.dashWorkspace)}</span></div>
+      <div class="actions">
+        ${runOptions ? `<select id="dash-run-select" class="select-sm"><option value="" ${!state.dashPinnedRunId ? 'selected' : ''}>跟随当前运行</option>${runOptions}</select>` : ''}
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-ws-expand" title="更换工作区">${icon('refresh')}<span>更换</span></button>
+      </div>
+    </div>
+  ` : `
     <div class="card card-compact ws-card">
       <div class="ws-grid">
         <div class="field">
@@ -1667,11 +1676,17 @@ function render() {
   });
   document.getElementById('btn-dash-refresh')?.addEventListener('click', () => refreshDashboard(false));
   document.getElementById('btn-dash-pick')?.addEventListener('click', pickFolder);
+  document.getElementById('btn-ws-expand')?.addEventListener('click', () => {
+    state.dashWsExpanded = true;
+    render();
+    document.getElementById('dash-ws-input')?.focus();
+  });
 
   const loadWorkspaceFromInput = () => {
     const val = document.getElementById('dash-ws-input')?.value?.trim() || '';
     state.dashWorkspace = val;
     state.dashWorkspaceInput = val;
+    state.dashWsExpanded = false;
     state.dashPinnedRunId = '';
     state.dashRun = null;
     state.dashShowArchived = false;
