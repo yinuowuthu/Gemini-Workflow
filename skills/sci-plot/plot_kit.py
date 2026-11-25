@@ -63,7 +63,10 @@ def create_figure(width_cm=15.0, height_cm=6.5, nrows=1, ncols=1, **kwargs):
     """按最终排版物理宽度（cm）创建画布并自动应用科研样式。"""
     setup_sci_style()
     figsize = (width_cm / 2.54, height_cm / 2.54)
-    return plt.subplots(nrows=nrows, ncols=ncols, figsize=figsize, **kwargs)
+    fig, axes = plt.subplots(nrows=nrows, ncols=ncols, figsize=figsize, **kwargs)
+    if ncols > 1:
+        fig.subplots_adjust(wspace=0.38)
+    return fig, axes
 
 
 def style_axes(ax, xlabel="", ylabel="", panel_label="", grid=True, top_right_off=True):

@@ -78,7 +78,7 @@ def convert_docx_to_pdf_libreoffice(docx_path: Path, pdf_path: Path) -> bool:
 
 
 def render_pdf_to_pngs(pdf_path: Path, out_dir: Path, dpi: int = 150):
-    import fitz  # PyMuPDF
+    import pymupdf as fitz  # PyMuPDF
 
     pages = []
     doc = fitz.open(str(pdf_path))

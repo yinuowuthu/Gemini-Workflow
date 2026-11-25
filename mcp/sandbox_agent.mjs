@@ -481,7 +481,15 @@ export async function runSandboxTask({
     }
   }
   const messages = [
-    { role: 'system', content: `Implement the task using these tools. Edit declared outputs only. Put disposable tests under ${TEST_DIR}/. Work efficiently in minimal rounds: batch independent reads/writes in one turn, write complete files in a single write_file call rather than piecemeal edits, and run one combined verification test instead of many tiny probes. Run relevant tests, inspect failures and fix them. Be concise and stop immediately once all declared outputs are written and core verification tests pass (exitCode=0): do NOT repeatedly polish formatting, trim line counts, or re-run passing tests; reply directly in plain text to submit.` },
+    { role: 'system', content: [
+      `Implement the task using these tools. Edit declared outputs ONLY via write_file/edit_file. Put disposable tests under ${TEST_DIR}/.`,
+      `SANDBOX RULES (strict): (1) Python executed via run_test may ONLY write files inside ${TEST_DIR}/ (never write declared outputs to "." from Python; use write_file instead). (2) subprocess, os.system, and network calls are disabled in run_test—invoke target scripts directly as run_test(command="python", args=["script.py", "--out-dir", "${TEST_DIR}/out"]).`,
+      `BUILTIN READ-ONLY KITS (already on sys.path, do NOT inspect their source):`,
+      `- metrics_kit: round_half_up(v, digits=1)->str, round_float(v, digits=1)->float, pct_change(base, curr, digits=1)->dict, summarize_series(vals, digits=2)->dict, check_threshold(v, limit, op="<=", pass_label="达标", fail_label="未达标")->dict, save_metrics_json(path, data)->Path`,
+      `- plot_kit: OKABE_ITO, LINE_STYLES, MARKERS, setup_sci_style(base_size=10.5), create_figure(width_cm=15.0, height_cm=6.8, nrows=1, ncols=1), style_axes(ax, xlabel="", ylabel="", panel_label="", grid=True), save_figure(fig, out_dir, stem, dpi=600)->(png, pdf)`,
+      `- docx_kit: open_template_doc(path), create_report_doc(header_left="", header_right="", margin_cm=2.5), add_title(doc, text), add_heading_cn(doc, text, level=1), add_body(doc, text), replace_paragraph_preserve_style(p, text), add_equation(doc, expr, eq_num=1, note_symbols=None), add_figure(doc, img_path, caption, width_cm=15.0, seq_num=1, note=None), add_three_line_table(doc, headers, rows, caption, col_widths_cm=None, total_width_cm=16.0, seq_num=1, note=None, col_aligns=None), add_markdown_body(doc, md, on_fig=None, on_table=None), round_half_up(v, digits=1)`,
+      `Work efficiently in minimal rounds: batch independent reads/writes in one turn, write complete files in one write_file call, and run one combined verification test. Stop immediately once all declared outputs are written and core verification passes (exitCode=0); reply directly in plain text to submit.`,
+    ].join('\n') },
     { role: 'user', content: [
       `PLAN: ${planName}\nTASK: ${task.id}\n${task.instruction}`,
       `COPIED INPUTS:\n${inputIndex.join('\n')}`,
