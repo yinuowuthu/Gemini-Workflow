@@ -78,6 +78,33 @@ function compactMessages(messages, maxBytes) {
     for (; end < next; end++) bytes -= messageBytes[end] + 1;
   }
   messages.splice(2, end - 2);
+  // If still over budget (e.g. a large recent batch), strip older reasoning_content inside the protected tail too.
+  if (bytes > maxBytes) {
+    let tailLast = messages.length - 1;
+    while (tailLast > 2 && messages[tailLast]?.role === 'tool') tailLast--;
+    for (let i = 2; i < tailLast && bytes > maxBytes; i++) {
+      if (messages[i].role === 'assistant' && messages[i].reasoning_content !== undefined) {
+        delete messages[i].reasoning_content;
+        bytes = Buffer.byteLength(JSON.stringify(messages));
+      }
+    }
+    for (let i = 2; i < tailLast && bytes > maxBytes; i++) {
+      if (messages[i].role === 'tool' && typeof messages[i].content === 'string' && messages[i].content.length > 512) {
+        messages[i].content = COMPACTED_TOOL_OUTPUT;
+        bytes = Buffer.byteLength(JSON.stringify(messages));
+      }
+    }
+    // Last-resort drop of older exchanges inside tail (always preserving system, initial user, and the latest exchange).
+    while (bytes > maxBytes) {
+      let latestStart = messages.length - 1;
+      while (latestStart > 2 && messages[latestStart]?.role === 'tool') latestStart--;
+      if (latestStart <= 2) break;
+      let next = 3;
+      while (next < latestStart && messages[next]?.role === 'tool') next++;
+      messages.splice(2, next - 2);
+      bytes = Buffer.byteLength(JSON.stringify(messages));
+    }
+  }
 }
 
 function relPath(raw) {
@@ -120,7 +147,7 @@ async function checkedPath(root, rel, { makeDirs = false, kind = 'file', missing
 // Audit normal Python file operations and keep writes in the test scratch area.
 // CPython audit hooks are defense in depth, not an OS sandbox for hostile code.
 const TEST_BOOTSTRAP = String.raw`
-import os, runpy, sys, sysconfig
+import os, runpy, site, sys, sysconfig
 
 if os.name == "nt":
     import _winapi, msvcrt
@@ -132,8 +159,10 @@ if os.name == "nt":
 
 root = os.path.normcase(os.path.realpath(os.getcwd()))
 scratch = os.path.normcase(os.path.join(root, ".sandbox-tests"))
+user_site = site.getusersitepackages()
+extra_sites = [user_site] if isinstance(user_site, str) and os.path.isdir(user_site) else []
 runtime = tuple(set(os.path.realpath(p) for p in sys.path + [
-    sysconfig.get_path("purelib"), sysconfig.get_path("platlib")
+    sysconfig.get_path("purelib"), sysconfig.get_path("platlib"), *extra_sites
 ] if p))
 
 def within(base, candidate):
@@ -169,15 +198,15 @@ def audit(event, args):
         require(args[1], True)
     elif event in {"os.chdir", "os.listdir", "os.scandir"} and args[0] is not None:
         require(args[0])
-    elif event.startswith(("ctypes.", "socket.", "subprocess.", "winreg.")) or event in {
+    elif event.startswith(("socket.", "subprocess.")) or event in {
         "os.system", "os.exec", "os.spawn", "os.posix_spawn", "os.fork", "os.forkpty",
         "os.symlink", "os.link", "os.startfile", "os.startfile/2", "os.kill", "os.killpg",
-        "os.fwalk", "os.fchdir", "mmap.__new__"
+        "os.fwalk", "os.fchdir"
     }:
         raise PermissionError("operation disabled in tests: " + event)
     elif event == "import":
         name, filename = args[:2]
-        if name in {"ctypes", "_ctypes", "_winapi", "_overlapped"} or (
+        if name in {"_winapi", "_overlapped"} or (
             isinstance(filename, str) and filename.lower().endswith((".pyd", ".so", ".dll"))
             and not any(within(base, os.path.realpath(filename)) for base in runtime)
         ):
@@ -186,7 +215,7 @@ def audit(event, args):
 sys.addaudithook(audit)
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
-sys.path[:0] = [root, sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]
+sys.path[:0] = [root, *extra_sites, sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]
 mode, *argv = sys.argv[1:]
 if mode == "pytest":
     sys.argv = ["pytest", "-o", "cache_dir=.sandbox-tests/.pytest_cache", *argv]
@@ -232,7 +261,7 @@ async function runTest(sandboxDir, command, args, signal) {
   }
   const scratch = await checkedPath(sandboxDir, TEST_DIR, { kind: 'dir', makeDirs: true });
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
-    /^(path|systemroot|windir|systemdrive|pathext|lang|lc_all)$/i.test(name)));
+    /^(path|systemroot|windir|systemdrive|pathext|lang|lc_all|appdata|localappdata|userprofile|homedrive|homepath)$/i.test(name)));
   Object.assign(env, {
     PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1',
     TMP: scratch, TEMP: scratch, TMPDIR: scratch,
@@ -240,7 +269,7 @@ async function runTest(sandboxDir, command, args, signal) {
   const python = await findPython(sandboxDir);
   signal?.throwIfAborted();
   return new Promise((resolve) => {
-    const child = spawn(python, ['-I', '-B', '-S', '-X', 'utf8', '-c', TEST_BOOTSTRAP, command, ...args], {
+    const child = spawn(python, ['-B', '-X', 'utf8', '-c', TEST_BOOTSTRAP, command, ...args], {
       cwd: sandboxDir, env, shell: false, windowsHide: true, detached: !WIN,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -378,7 +407,7 @@ export async function runSandboxTask({
   let maxTokens = limits.maxOutputTokensPerCall;
   const legacyResume = isResume && limits.maxCalls === 32;
   const maxCalls = legacyResume ? Math.max(limits.maxCalls, MAX_ROUNDS) : limits.maxCalls;
-  const maxTotalInputBytes = legacyResume ? Math.max(limits.maxTotalInputBytes, 4 * 1024 * 1024) : limits.maxTotalInputBytes;
+  const maxTotalInputBytes = legacyResume ? Math.max(limits.maxTotalInputBytes, 16 * 1024 * 1024) : limits.maxTotalInputBytes;
   const compactThreshold = Math.floor(limits.maxInputBytesPerCall * 0.85);
   let inputTotal = 0;
   let idleRounds = 0;

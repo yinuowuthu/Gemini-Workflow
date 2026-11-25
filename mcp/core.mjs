@@ -25,7 +25,7 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxNodes: 12,
   concurrency: 4,
   maxCalls: MAX_CALLS,
-  maxInputBytesPerCall: 163840,
+  maxInputBytesPerCall: 393216,
   maxTotalInputBytes: 256 * 1024 * 1024,
   maxOutputTokensPerCall: MAX_OUTPUT_TOKENS_PER_CALL,
   maxTotalReservedOutputTokens: MAX_CALLS * MAX_OUTPUT_TOKENS_PER_CALL,

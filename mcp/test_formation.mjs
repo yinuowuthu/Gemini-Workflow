@@ -333,10 +333,8 @@ test('sandbox compacts old reasoning and tool output through all 24 rounds', asy
       removedReasoning ||= early.some((m) => m.role === 'assistant' && !('reasoning_content' in m));
       compactedRead ||= early.some((m) => m.role === 'tool' && JSON.parse(m.content).compacted);
       removedWriteExchange ||= round > 4 && !toolIds.includes('call-1-0');
-      if (round === 1) return sandboxToolReply(round,
-        ['write_file', { path: 'out.py', content: `# ${'x'.repeat(110000)}\n` }]);
-      if (round <= 3) return sandboxToolReply(round,
-        ['read_file', { ...sandboxReadArgs(round), end_line: round }]);
+      if (round <= 2) return sandboxToolReply(round,
+        ['write_file', { path: 'out.py', content: `# ${round} ${'x'.repeat(110000)}\n` }]);
       if (round <= 22) return sandboxToolReply(round, ['read_file', sandboxReadArgs(round)]);
       if (round === 23) return sandboxToolReply(round, ['write_file', { path: 'out.py', content: 'value = 42\n' }]);
       return sandboxToolReply(round);
