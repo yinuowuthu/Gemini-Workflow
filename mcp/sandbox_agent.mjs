@@ -468,7 +468,7 @@ export async function runSandboxTask({
     }
   }
   const messages = [
-    { role: 'system', content: `Implement the task using these tools. Edit declared outputs only. Put disposable tests under ${TEST_DIR}/. Run relevant tests, inspect failures and fix them. Avoid re-reading files you already read or wrote; once all declared outputs are written and verified, immediately return a short plain-text summary without further tool calls.` },
+    { role: 'system', content: `Implement the task using these tools. Edit declared outputs only. Put disposable tests under ${TEST_DIR}/. Run relevant tests, inspect failures and fix them. Be concise and stop immediately once all declared outputs are written and core verification tests pass (exitCode=0): do NOT repeatedly polish formatting, trim line counts, or re-run passing tests; reply directly in plain text to submit.` },
     { role: 'user', content: [
       `PLAN: ${planName}\nTASK: ${task.id}\n${task.instruction}`,
       `COPIED INPUTS:\n${inputIndex.join('\n')}`,

@@ -879,10 +879,15 @@ function renderDashboardHtml() {
     leftCtrls.push(`<button class="btn btn-sm" data-dash-act="preview" ${(state.dashBusy || run.isInflight) ? 'disabled' : ''}>${icon('export')}<span>导出到 _work/preview</span></button>`);
   }
   if (run.canCancel ?? run.isInflight) {
-    rightCtrls.push(`<button class="btn btn-sm btn-danger" data-dash-act="cancel" ${state.dashBusy ? 'disabled' : ''}>${icon('stop')}<span>紧急取消</span></button>`);
+    rightCtrls.push(`<button class="btn btn-sm" data-dash-act="cancel" ${state.dashBusy ? 'disabled' : ''}>${icon('stop')}<span>暂停（保留进度）</span></button>`);
   }
   if (run.isActive && run.stage !== 'CLOSED') {
-    rightCtrls.push(`<button class="btn btn-sm btn-danger-subtle" data-dash-act="close" ${state.dashBusy ? 'disabled' : ''}>${icon('unlock')}<span>结束并解锁</span></button>`);
+    const armed = state.dashConfirmClose === run.runId;
+    rightCtrls.push(
+      armed
+        ? `<button class="btn btn-sm btn-danger" data-dash-act="close" ${state.dashBusy ? 'disabled' : ''}>${icon('unlock')}<span>确认永久结束并解锁</span></button>`
+        : `<button class="btn btn-sm btn-danger-subtle" id="btn-arm-close" type="button" ${state.dashBusy ? 'disabled' : ''}>${icon('unlock')}<span>结束并解锁</span></button>`
+    );
   }
 
   let nextStepText = '';
@@ -1715,6 +1720,10 @@ function render() {
   });
   document.getElementById('btn-toggle-manual-repair')?.addEventListener('click', () => {
     state.dashManualRepair = !state.dashManualRepair;
+    render();
+  });
+  document.getElementById('btn-arm-close')?.addEventListener('click', () => {
+    state.dashConfirmClose = state.dashRun?.runId || null;
     render();
   });
   document.getElementById('btn-copy-preview')?.addEventListener('click', copyPreviewContent);
