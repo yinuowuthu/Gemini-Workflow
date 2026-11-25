@@ -164,8 +164,32 @@ scratch = os.path.normcase(os.path.join(root, ".sandbox-tests"))
 user_site = site.getusersitepackages()
 extra_sites = [user_site] if isinstance(user_site, str) and os.path.isdir(user_site) else []
 runtime = tuple(set(os.path.realpath(p) for p in sys.path + [
+    sys.prefix, sys.base_prefix,
+    sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib"),
     sysconfig.get_path("purelib"), sysconfig.get_path("platlib"), *extra_sites
-] if p))
+] if p and os.path.exists(p)))
+
+sys_ro_candidates = []
+if os.name == "nt":
+    win_dir = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    local_app = os.environ.get("LOCALAPPDATA") or ""
+    user_prof = os.environ.get("USERPROFILE") or ""
+    sys_ro_candidates.extend([
+        os.path.join(win_dir, "Fonts"),
+        os.path.join(win_dir, "System32"),
+        os.path.join(win_dir, "SysWOW64"),
+        os.path.join(win_dir, "Globalization"),
+        os.path.join(local_app, "Microsoft", "Windows", "Fonts") if local_app else "",
+        os.path.join(user_prof, ".matplotlib") if user_prof else "",
+    ])
+else:
+    sys_ro_candidates.extend([
+        "/usr/share/fonts", "/usr/local/share/fonts",
+        "/Library/Fonts", "/System/Library/Fonts",
+        "/usr/share/zoneinfo", "/etc/fonts",
+    ])
+sys_readonly = tuple(set(os.path.realpath(p) for p in sys_ro_candidates if p and os.path.exists(p)))
+read_roots = (root,) + runtime + sys_readonly
 
 def within(base, candidate):
     try:
@@ -183,9 +207,9 @@ def require(item, write=False):
     candidate = os.path.normcase(os.path.realpath(name))
     if write and within(scratch, candidate):
         return
-    if not write and any(within(base, candidate) for base in (root,) + runtime):
+    if not write and any(within(base, candidate) for base in read_roots):
         return
-    raise PermissionError("test path is outside the permitted directories")
+    raise PermissionError(f"sandbox {'write' if write else 'read'} denied for path outside permitted directories: {candidate}")
 
 def audit(event, args):
     if event == "open":
@@ -266,6 +290,7 @@ async function runTest(sandboxDir, command, args, signal) {
     /^(path|systemroot|windir|systemdrive|pathext|lang|lc_all|appdata|localappdata|userprofile|homedrive|homepath)$/i.test(name)));
   Object.assign(env, {
     PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1',
+    MPLBACKEND: 'Agg', MPLCONFIGDIR: scratch, XDG_CACHE_HOME: scratch, FONTCONFIG_CACHE: scratch,
     TMP: scratch, TEMP: scratch, TMPDIR: scratch,
   });
   const python = await findPython(sandboxDir);

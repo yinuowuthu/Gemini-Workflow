@@ -2432,3 +2432,107 @@ test('dashboard artifact preview confines intermediate paths and bounds UTF-8 re
   await fs.symlink(outside, taskDir, process.platform === 'win32' ? 'junction' : 'dir');
   await assert.rejects(svc.readDashboardArtifact(opts), { code: 'EESCAPE' });
 });
+
+test('sandbox run_test allows read-only system fonts and matplotlib cache in scratch while denying writes outside scratch', async (t) => {
+  const { runSandboxTask } = await import('./sandbox_agent.mjs');
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, '.formation', 'runs', 'run-mpl-fonts');
+  await fs.mkdir(runDir, { recursive: true });
+  const limits = {
+    maxInputBytesPerCall: 393216,
+    maxOutputTokensPerCall: 4096,
+    maxTotalInputBytes: 16 * 1024 * 1024,
+    maxCalls: 16,
+    callTimeoutMs: 15000,
+    maxArtifactBytes: 256 * 1024,
+    maxTaskArtifactBytes: 512 * 1024,
+  };
+  const plotScript = [
+    'import os, sys, warnings',
+    'try:',
+    '    import matplotlib',
+    '    matplotlib.use("Agg")',
+    '    import matplotlib.pyplot as plt',
+    'except ImportError:',
+    '    print("NO_MPL")',
+    '    sys.exit(0)',
+    'plt.rcParams["font.sans-serif"] = ["SimSun", "DejaVu Sans"]',
+    'plt.rcParams["axes.unicode_minus"] = False',
+    'with warnings.catch_warnings(record=True) as w:',
+    '    warnings.simplefilter("always")',
+    '    fig, ax = plt.subplots(figsize=(4, 3), dpi=150)',
+    '    ax.bar(["常态", "突发"], [12.3, 45.6])',
+    '    ax.set_ylabel("端到端时延 (ms)")',
+    '    out = ".sandbox-tests/test_zh.png"',
+    '    fig.savefig(out)',
+    '    plt.close(fig)',
+    '    missing = [str(x.message) for x in w if "missing from font" in str(x.message).lower()]',
+    '    assert os.path.getsize(out) > 1000',
+    '    assert not missing, f"missing glyphs: {missing}"',
+    'print("MPL_ZH_OK")',
+  ].join('\n') + '\n';
+
+  let step = 0;
+  const res = await runSandboxTask({
+    task: {
+      id: 'mpl-font',
+      role: 'code',
+      instruction: 'write plot.py and verify Chinese font rendering',
+      outputs: [{ path: 'plot.py', format: 'python' }],
+    },
+    planName: 'mpl-font-test',
+    rootReal: ws,
+    runDir,
+    parts: [],
+    limits,
+    endpoint: {
+      baseUrl: 'https://mock.local/v1',
+      apiKey: 'k',
+      model: 'mock',
+      fetchImpl: async () => {
+        step += 1;
+        if (step === 1) {
+          return {
+            ok: true, status: 200,
+            text: async () => JSON.stringify({
+              choices: [{
+                finish_reason: 'tool_calls',
+                message: {
+                  role: 'assistant', content: null,
+                  tool_calls: [{ id: 'c1', type: 'function', function: { name: 'write_file', arguments: JSON.stringify({ path: 'plot.py', content: plotScript }) } }],
+                },
+              }],
+            }),
+          };
+        }
+        if (step === 2) {
+          return {
+            ok: true, status: 200,
+            text: async () => JSON.stringify({
+              choices: [{
+                finish_reason: 'tool_calls',
+                message: {
+                  role: 'assistant', content: null,
+                  tool_calls: [
+                    { id: 'c2', type: 'function', function: { name: 'run_test', arguments: JSON.stringify({ command: 'python', args: ['plot.py'] }) } },
+                    { id: 'c3', type: 'function', function: { name: 'run_test', arguments: JSON.stringify({ command: 'python', args: ['-c', 'open("../escape.txt","w").write("x")'] }) } },
+                  ],
+                },
+              }],
+            }),
+          };
+        }
+        return {
+          ok: true, status: 200,
+          text: async () => JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Verified.' } }] }),
+        };
+      },
+    },
+  });
+  const [mplLog, escapeLog] = res.testLogs;
+  assert.equal(mplLog.exitCode, 0, `matplotlib Chinese render failed: ${mplLog.stderr}`);
+  assert.match(mplLog.stdout, /MPL_ZH_OK|NO_MPL/);
+  assert.notEqual(escapeLog.exitCode, 0, 'writing outside .sandbox-tests must still be denied');
+  assert.match(escapeLog.stderr, /sandbox write denied/);
+});
