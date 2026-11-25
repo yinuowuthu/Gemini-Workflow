@@ -309,6 +309,7 @@ export async function runSandboxTask({
   const calls = [];
   const touched = new Set();
   const testOutcomes = new Set();
+  const seenReads = new Set();
   const fetchImpl = endpoint.fetchImpl ?? globalThis.fetch;
   const url = `${endpoint.baseUrl.replace(/\/+$/, '')}/chat/completions`;
   let maxTokens = limits.maxOutputTokensPerCall;
@@ -392,10 +393,16 @@ export async function runSandboxTask({
             .filter((entry) => !SKIP.has(entry.name.toLowerCase()) && (entry.isFile() || entry.isDirectory()))
             .map((entry) => entry.name + (entry.isDirectory() ? '/' : ''));
           result = { entries: clipped(listing.join('\n')) };
+          const readKey = `list:${dir}`;
+          if (!seenReads.has(readKey)) {
+            seenReads.add(readKey);
+            progress = true;
+          }
         } else if (name === 'read_file') {
-          const abs = await checkedPath(sandboxDir, relPath(args.path));
+          const relRead = relPath(args.path);
+          const abs = await checkedPath(sandboxDir, relRead);
           const start = args.start_line ?? 1;
-          const end = args.end_line ?? start + 199;
+          const end = args.end_line ?? start + 399;
           if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start) {
             throw new Error('Invalid inclusive line range');
           }
@@ -403,8 +410,13 @@ export async function runSandboxTask({
             throw new Error('File is too large to read using read_file');
           }
           const lines = utf8.decode(await fs.readFile(abs)).split(/\r?\n/);
-          const last = Math.min(end, start + 199, lines.length);
+          const last = Math.min(end, start + 399, lines.length);
           result = { start_line: start, end_line: last, total_lines: lines.length, text: clipped(lines.slice(start - 1, last).join('\n')) };
+          const readKey = `read:${relRead.toLowerCase()}:${start}-${last}`;
+          if (!seenReads.has(readKey)) {
+            seenReads.add(readKey);
+            progress = true;
+          }
         } else if (name === 'write_file' || name === 'edit_file') {
           const requested = relPath(args.path);
           const key = requested.toLowerCase();
@@ -486,7 +498,7 @@ export async function runSandboxTask({
       messages.push({ role: 'user', content: `Host validation requires another iteration:\n${lastFeedback}` });
     }
     idleRounds = progress ? 0 : idleRounds + 1;
-    if (idleRounds >= 3) break;
+    if (idleRounds >= 5) break;
   }
   const error = new Error(`Sandbox task ${task.id} did not finish within its progress budget${lastFeedback ? ': ' + lastFeedback : ''}`);
   error.code = 'EACCEPT';
