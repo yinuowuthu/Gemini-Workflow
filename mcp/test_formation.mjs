@@ -1721,7 +1721,7 @@ test('sandbox agent stops re-read loops with diagnostics and nudges wrap-up afte
             },
           },
         }),
-      (e) => e.code === 'EACCEPT' && /rounds=\d+\/50/.test(e.message) && /recent=\[/.test(e.message)
+      (e) => e.code === 'EACCEPT' && /rounds=\d+\/80/.test(e.message) && /recent=\[/.test(e.message)
     );
     assert.ok(readRound <= 10, `re-read loop should stop quickly, ran ${readRound} rounds`);
 
@@ -1786,6 +1786,114 @@ test('sandbox agent stops re-read loops with diagnostics and nudges wrap-up afte
     });
     assert.equal(sawWrapUpNudge, true, 'expected wrap-up nudge after passing test');
     assert.equal(res.summary, 'Done.');
+  } finally {
+    await fs.rm(ws, { recursive: true, force: true });
+  }
+});
+
+test('auto-route + auto-review closed loop repairs blocked node and reaches REVIEW_PASSED in one call', async () => {
+  const ws = await mkWorkspace();
+  try {
+    let t2Calls = 0;
+    const fetchImpl = async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const userPrompt = body.messages[1].content;
+      const m = userPrompt.match(/^TASK:\s*(\S+)/m);
+      const taskId = m ? m[1] : 'unknown';
+      if (taskId === 't2') t2Calls += 1;
+      const payload =
+        taskId === 't1'
+          ? { summary: 't1 ok', files: [{ path: 'base.json', content: '{"k":1}' }] }
+          : {
+              summary: 't2 ok',
+              files: [
+                {
+                  path: 'calc.py',
+                  content: userPrompt.includes('REVIEW_REPAIR_FEEDBACK')
+                    ? 'def calc(x): return max(0, x)\n'
+                    : 'def calc(x): return x\n',
+                },
+              ],
+            };
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(payload) } }] }),
+      };
+    };
+
+    let reviewCalls = 0;
+    const codexImpl = async () => {
+      reviewCalls += 1;
+      return reviewCalls === 1
+        ? {
+            text: JSON.stringify({
+              verdict: 'BLOCK',
+              summary: 't2 缺少负数边界处理',
+              blocking_issues: [
+                {
+                  location: 't2/calc.py:1',
+                  issue: '未钳位负数',
+                  impact: '越界',
+                  fix: '使用 max(0, x)',
+                  taskIds: ['t2'],
+                  kind: 'logic',
+                },
+              ],
+              non_blocking: [],
+              evidence: ['checked calc.py'],
+            }),
+          }
+        : {
+            text: JSON.stringify({
+              verdict: 'PASS',
+              summary: '自动修复后全部通过',
+              blocking_issues: [],
+              non_blocking: [],
+              evidence: ['calc.py fixed'],
+            }),
+          };
+    };
+
+    const svc = createFormationService({ env: testEnv(ws), fetchImpl, codexImpl });
+    const locked = await svc.planLock({
+      workspaceRoot: ws,
+      plan: {
+        version: 1,
+        name: 'auto-repair-loop',
+        tasks: [
+          { id: 't1', role: 'write', instruction: 'write base.json', outputs: [{ path: 'base.json', format: 'json' }] },
+          { id: 't2', role: 'code', instruction: 'write calc.py', outputs: [{ path: 'calc.py', format: 'python' }] },
+        ],
+      },
+    });
+    const ran = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(ran.ok, true);
+
+    const rev1 = await svc.reviewRun({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(rev1.verdict, 'BLOCK');
+
+    const st = await svc.getStatus({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(st.reviewVerdict, 'BLOCK');
+    assert.equal(st.blockingIssues.length, 1);
+
+    const dash = await svc.getDashboardView({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(dash.run.maxReviewRepairs, 3);
+    assert.deepEqual(dash.run.suggestedRepairs.map((r) => r.id), ['t2']);
+
+    const looped = await svc.executeRun({
+      workspaceRoot: ws,
+      runId: locked.runId,
+      isResume: true,
+      autoRoute: true,
+      autoReview: true,
+      maxAutoRounds: 2,
+    });
+    assert.equal(looped.stage, 'REVIEW_PASSED');
+    assert.equal(looped.review.verdict, 'PASS');
+    assert.equal(t2Calls, 2);
+    assert.equal(reviewCalls, 2);
+    await svc.closeRun({ workspaceRoot: ws, runId: locked.runId });
   } finally {
     await fs.rm(ws, { recursive: true, force: true });
   }

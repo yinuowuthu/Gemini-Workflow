@@ -76,12 +76,14 @@ export const REVIEW_OUTPUT_SCHEMA = Object.freeze({
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['location', 'issue', 'impact', 'fix'],
+        required: ['location', 'issue', 'impact', 'fix', 'taskIds', 'kind'],
         properties: {
           location: { type: 'string' },
           issue: { type: 'string' },
           impact: { type: 'string' },
           fix: { type: 'string' },
+          taskIds: { type: 'array', items: { type: 'string' } },
+          kind: { type: 'string', enum: ['logic', 'contract', 'format', 'redline', 'test', 'plan', 'other'] },
         },
       },
     },
@@ -449,6 +451,7 @@ export async function callCodexCli({
   signal,
   codexBin,
   outputSchema = null,
+  onProgress = null,
 }) {
   const effort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(reasoningEffort) ? reasoningEffort : 'high';
   const bin = resolveCodexBin(codexBin);
@@ -464,11 +467,11 @@ export async function callCodexCli({
       '-s', 'read-only',
       '--ephemeral',
       '--skip-git-repo-check',
-      '--ignore-user-config',
-      '--ignore-rules',
       '--disable', 'apps',
       '--disable', 'plugins',
       '--color', 'never',
+      '--json',
+      '-c', 'approval_policy="never"',
       '-c', `model_reasoning_effort="${effort}"`,
       '-o', outFile,
     ];
@@ -548,12 +551,45 @@ export async function callCodexCli({
       const MAX_STDIO_CHARS = 2 * 1024 * 1024;
       const outDecoder = new StringDecoder('utf8');
       const errDecoder = new StringDecoder('utf8');
+      let jsonlBuf = '';
+      let lastAgentText = '';
       const appendTail = (cur, text) => {
         const next = cur + text;
         return next.length > MAX_STDIO_CHARS ? next.slice(-MAX_STDIO_CHARS) : next;
       };
+      const handleJsonLine = (line) => {
+        const trimmed = line.trim();
+        if (!trimmed || !trimmed.startsWith('{')) return;
+        let ev;
+        try {
+          ev = JSON.parse(trimmed);
+        } catch {
+          return;
+        }
+        const at = new Date().toISOString();
+        const item = ev?.item;
+        if (ev?.type === 'turn.started') {
+          onProgress?.({ at, action: '已连接审查模型，开始分析审查包…' });
+        } else if (ev?.type === 'item.started' && item?.type === 'command_execution') {
+          const cmd = String(item.command || '').replace(/\s+/g, ' ').trim();
+          const shortCmd = cmd.length > 90 ? cmd.slice(0, 87) + '…' : cmd;
+          onProgress?.({ at, action: shortCmd ? `正在读取/检查：${shortCmd}` : '正在执行只读检查命令…' });
+        } else if (ev?.type === 'item.completed' && item?.type === 'command_execution') {
+          onProgress?.({ at, action: `已完成只读检查（exit=${item.exit_code ?? 0}）` });
+        } else if (ev?.type === 'item.completed' && item?.type === 'agent_message' && typeof item.text === 'string') {
+          lastAgentText = item.text.trim();
+          onProgress?.({ at, action: '已生成审查意见，正在整理最终结论…' });
+        }
+      };
       child.stdout.on('data', (chunk) => {
-        stdout = appendTail(stdout, outDecoder.write(chunk));
+        const text = outDecoder.write(chunk);
+        stdout = appendTail(stdout, text);
+        jsonlBuf += text;
+        let nl;
+        while ((nl = jsonlBuf.indexOf('\n')) >= 0) {
+          handleJsonLine(jsonlBuf.slice(0, nl));
+          jsonlBuf = jsonlBuf.slice(nl + 1);
+        }
       });
       child.stderr.on('data', (chunk) => {
         stderr = appendTail(stderr, errDecoder.write(chunk));
@@ -565,9 +601,12 @@ export async function callCodexCli({
         finish(providerErr('EAUTH', `failed to launch official Codex CLI (${bin}): ${e.message}`));
       });
       child.on('close', (code) => {
-        stdout = appendTail(stdout, outDecoder.end());
+        const remOut = outDecoder.end();
+        stdout = appendTail(stdout, remOut);
+        jsonlBuf += remOut;
+        if (jsonlBuf.trim()) handleJsonLine(jsonlBuf);
         stderr = appendTail(stderr, errDecoder.end());
-        finish(null, { code, stdout, stderr });
+        finish(null, { code, stdout, stderr, lastAgentText });
       });
 
       try {
@@ -596,7 +635,7 @@ export async function callCodexCli({
       throw providerErr('EPROVIDER', `Codex CLI exited with code ${result.code}: ${detail}`);
     }
 
-    const text = lastMsg || result.stdout.trim();
+    const text = lastMsg || result.lastAgentText || '';
     if (!text) {
       throw providerErr('EPROVIDER', 'Codex CLI returned empty response');
     }

@@ -5,14 +5,15 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { applySearchReplaceEdits, atomicWriteFile, inside, normalizeRelPath, validateOutput } from './core.mjs';
 
-const MAX_ROUNDS = 50;
+const MAX_ROUNDS = 80;
 const MAX_TOOL_TEXT = 12000;
 const COMPACTED_TOOL_OUTPUT = JSON.stringify({
   compacted: true,
   note: 'Earlier tool output omitted to save context. Do NOT re-read files you already read or edited unless a specific test/error line requires it.',
 });
 const TEST_DIR = '.sandbox-tests';
-const SKIP = new Set(['.git', '.formation', 'node_modules', '__pycache__', '.sandbox_evidence.json']);
+const CHECKPOINT_FILE = '.sandbox_checkpoint.json';
+const SKIP = new Set(['.git', '.formation', 'node_modules', '__pycache__', '.sandbox_evidence.json', CHECKPOINT_FILE]);
 const WIN = process.platform === 'win32';
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -360,9 +361,17 @@ export async function runSandboxTask({
     const rel = outputs.get(key)?.path || prior?.rel || inputRel;
     if (!prior) {
       const dest = await checkedPath(sandboxDir, rel, { makeDirs: true, missing: true });
-      await fs.writeFile(dest, bytes, { flag: 'wx' }).catch((e) => {
-        if (!reuseSandbox || e.code !== 'EEXIST') throw e;
-      });
+      const isUpstreamTask = match[1].startsWith('task:');
+      const isDeclaredOutput = outputs.has(key);
+      if (reuseSandbox && isDeclaredOutput && !isUpstreamTask) {
+        // Preserve previously edited declared output in sandbox across resume/repair
+        await fs.writeFile(dest, bytes, { flag: 'wx' }).catch((e) => {
+          if (e.code !== 'EEXIST') throw e;
+        });
+      } else {
+        // Always refresh non-output workspace inputs and upstream task artifacts
+        await atomicWriteFile(dest, bytes);
+      }
       copied.set(key, { hash, bytes: bytes.length, label: part.label, rel });
     }
     inputIndex.push(`${part.label} -> ${rel}`);
@@ -374,6 +383,7 @@ export async function runSandboxTask({
   };
   const touched = new Set();
   const preserved = [];
+  let checkpointNote = '';
   if (previous && reuseSandbox) {
     for (const [key, output] of outputs) {
       signal?.throwIfAborted();
@@ -387,6 +397,19 @@ export async function runSandboxTask({
         if (e.code !== 'ENOENT') throw e;
       }
     }
+    try {
+      const cpRaw = await fs.readFile(path.join(sandboxDir, CHECKPOINT_FILE), 'utf8');
+      const cp = JSON.parse(cpRaw);
+      const cpLines = [
+        `上次执行已推进 ${cp.roundsUsed ?? '?'} 轮，已写入 ${Array.isArray(cp.touchedOutputs) ? cp.touchedOutputs.length : preserved.length}/${outputs.size} 份声明产物。`,
+        cp.lastTestSummary ? `最近一次测试结果：${cp.lastTestSummary}` : '',
+        Array.isArray(cp.recentActions) && cp.recentActions.length ? `最近步骤：${cp.recentActions.slice(-5).join(', ')}` : '',
+        cp.lastFeedback ? `上次校验提示：${cp.lastFeedback}` : '',
+      ].filter(Boolean);
+      if (cpLines.length) checkpointNote = `RESUMED CHECKPOINT:\n${cpLines.join('\n')}`;
+    } catch {
+      /* no prior checkpoint */
+    }
   }
   const messages = [
     { role: 'system', content: `Implement the task using these tools. Edit declared outputs only. Put disposable tests under ${TEST_DIR}/. Run relevant tests, inspect failures and fix them. Avoid re-reading files you already read or wrote; once all declared outputs are written and verified, immediately return a short plain-text summary without further tool calls.` },
@@ -395,6 +418,7 @@ export async function runSandboxTask({
       `COPIED INPUTS:\n${inputIndex.join('\n')}`,
       `REQUIRED OUTPUTS:\n${JSON.stringify(task.outputs)}`,
       preserved.length && `RESUMED SANDBOX PROGRESS: 以下输出文件已保留上次写入内容，请直接在此基础上继续检查、补全与测试，不要推倒重写。\n${preserved.join('\n')}`,
+      checkpointNote,
       repairFeedback && `REVIEW REPAIR FEEDBACK:\n${repairFeedback}`,
     ].filter(Boolean).join('\n\n') },
   ];
@@ -648,6 +672,31 @@ export async function runSandboxTask({
     }
     idleRounds = progress ? 0 : idleRounds + 1;
     if (idleRounds >= 6) break;
+  }
+  const lastTest = testLogs.length ? testLogs[testLogs.length - 1] : null;
+  const lastTestSummary = lastTest
+    ? `${lastTest.command} ${(lastTest.args || []).join(' ')} -> exitCode=${lastTest.exitCode}`
+    : '';
+  await atomicWriteFile(
+    path.join(sandboxDir, CHECKPOINT_FILE),
+    JSON.stringify({
+      savedAt: new Date().toISOString(),
+      roundsUsed: calls.length,
+      idleRounds,
+      touchedOutputs: [...touched],
+      lastTestPassed,
+      lastTestSummary,
+      recentActions: recentActions.slice(-8),
+      lastFeedback: lastFeedback || null,
+    }, null, 2) + '\n',
+  ).catch(() => undefined);
+
+  if (idleRounds < 6 && touched.size > 0) {
+    const pauseErr = new Error(
+      `这一步工作量稍大，本轮已稳步推进 ${calls.length}/${MAX_ROUNDS} 轮，已写好的 ${touched.size}/${outputs.size} 份文件与进度检查点已完整保存；直接点「继续执行」即可接着收尾，前面完成的节点不会重跑。`
+    );
+    pauseErr.code = 'EPAUSED';
+    throw pauseErr;
   }
   const diag = `rounds=${calls.length}/${MAX_ROUNDS}, idleRounds=${idleRounds}, touched=${touched.size}/${outputs.size}, recent=[${recentActions.slice(-5).join(', ')}]`;
   const error = new Error(`Sandbox task ${task.id} did not finish within its progress budget (${diag})${lastFeedback ? ': ' + lastFeedback : ''}`);

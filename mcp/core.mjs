@@ -191,7 +191,7 @@ function nonNegInt(v) {
   return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 }
 
-const NODE_STATUSES = ['pending', 'running', 'completed', 'failed', 'blocked', 'cancelled'];
+const NODE_STATUSES = ['pending', 'running', 'completed', 'paused', 'failed', 'blocked', 'cancelled'];
 
 // A resumed state is never repaired, only refused: a wrong budget or attempt count
 // would silently change what the run is allowed to spend.
@@ -1225,7 +1225,7 @@ export async function runPlan(plan, options) {
       emit({ type: 'task-start', taskId: task.id });
       try {
         const { parts, inputDigest } = await buildInputs(task);
-        const reuseSandbox = resumed && !rerun.has(task.id) && node.inputDigest === inputDigest;
+        const reuseSandbox = resumed;
         const baseTexts = new Map();
         for (const p of parts) {
           if (p.label.startsWith('workspace:')) {
@@ -1435,7 +1435,7 @@ export async function runPlan(plan, options) {
         return;
       } catch (e) {
         const code = typeof e.code === 'string' && e.code ? e.code : 'EUNKNOWN';
-        node.status = code === 'ECANCEL' ? 'cancelled' : 'failed';
+        node.status = code === 'ECANCEL' ? 'cancelled' : code === 'EPAUSED' ? 'paused' : 'failed';
         node.error = { code, message: String(e.message || e) };
         node.endedAt = nowIso();
         if (code === 'EMAXCALLS' || code === 'EINPUTTOTAL' || code === 'EOUTPUTTOTAL') {
@@ -1479,7 +1479,7 @@ export async function runPlan(plan, options) {
     // settle nodes that never ran
     for (const t of thePlan.tasks) {
       const n = nodeOf(t.id);
-      if (n.status === 'completed' || n.status === 'failed' || n.status === 'cancelled') continue;
+      if (n.status === 'completed' || n.status === 'paused' || n.status === 'failed' || n.status === 'cancelled') continue;
       const badDep = t.dependsOn.find((d) => nodeOf(d).status !== 'completed');
       n.status = stopped && stopped.code === 'ECANCEL' ? 'cancelled' : 'blocked';
       n.error = {

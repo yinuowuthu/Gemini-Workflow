@@ -46,6 +46,7 @@ const RESERVED_WIN_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)
 const MAX_REVIEW_BYTES = 262144;
 const REVIEW_TIMEOUT_MS = 240000;
 const REVIEW_TIMEOUT_HIGH_MS = 600000;
+const MAX_REVIEW_REPAIRS = 3;
 
 const PRECHECK_DASH_RE = /——|--(?![a-zA-Z0-9-])/;
 const PRECHECK_DEFENSIVE_RE =
@@ -325,12 +326,70 @@ function validateReviewResult(obj) {
             issue: clipStr(b.issue, 280),
             impact: clipStr(b.impact, 240),
             fix: clipStr(b.fix, 280),
+            ...(Array.isArray(b.taskIds) ? { taskIds: b.taskIds.map((x) => clipStr(x, 40)).filter(Boolean) } : {}),
+            ...(typeof b.kind === 'string' && b.kind ? { kind: clipStr(b.kind, 24) } : {}),
           }
         : { location: '', issue: clipStr(b, 280), impact: '', fix: '' }
     ),
     non_blocking: obj.non_blocking.slice(0, 10).map((x) => clipStr(x, 220)),
     evidence: obj.evidence.slice(0, 15).map((x) => clipStr(x, 220)),
   };
+}
+
+function routeBlockingIssuesToTasks(plan, review) {
+  const tasks = Array.isArray(plan?.tasks) ? plan.tasks : [];
+  const issues = Array.isArray(review?.blocking_issues) ? review.blocking_issues : [];
+  if (!tasks.length || !issues.length) return [];
+  const validIds = new Set(tasks.map((t) => t.id));
+  const byTask = new Map(tasks.map((t) => [t.id, []]));
+  const sharedIssues = [];
+
+  for (const issue of issues) {
+    const matched = new Set();
+    if (Array.isArray(issue.taskIds)) {
+      for (const tid of issue.taskIds) {
+        if (validIds.has(tid)) matched.add(tid);
+      }
+    }
+    const hay = `${issue.location || ''}\n${issue.issue || ''}\n${issue.fix || ''}`.toLowerCase();
+    for (const t of tasks) {
+      if (hay.includes(t.id.toLowerCase())) {
+        matched.add(t.id);
+        continue;
+      }
+      for (const o of t.outputs || []) {
+        const rel = String(o.path || '').toLowerCase();
+        const base = path.posix.basename(rel);
+        if ((rel && hay.includes(rel)) || (base && base.length >= 5 && hay.includes(base))) {
+          matched.add(t.id);
+          break;
+        }
+      }
+    }
+    if (matched.size === 0) {
+      sharedIssues.push(issue);
+    } else {
+      const isCross = matched.size > 1 || issue.kind === 'contract';
+      for (const tid of matched) {
+        byTask.get(tid).push({ issue, isCross, peers: [...matched].filter((x) => x !== tid) });
+      }
+    }
+  }
+
+  const activeTaskIds = tasks.map((t) => t.id).filter((id) => (byTask.get(id)?.length || 0) > 0);
+  const targets = activeTaskIds.length > 0 ? activeTaskIds : tasks.map((t) => t.id);
+  const fmtIssue = (item, idx) => {
+    const tag = item.isCross && item.peers?.length ? `[跨节点对齐: 关联 ${item.peers.join(', ')}] ` : '';
+    const loc = item.issue.location ? `(${item.issue.location}) ` : '';
+    return `${idx + 1}. ${tag}${loc}${item.issue.issue}\n   修复要求：${item.issue.fix || '按审查意见修正'}`;
+  };
+
+  return targets.map((id) => {
+    const items = [...(byTask.get(id) || []), ...sharedIssues.map((issue) => ({ issue, isCross: false, peers: [] }))];
+    const header = '请仅针对以下独立审查阻断项在现有沙箱产物上增量修复并跑通测试，不要推倒重写：';
+    const body = items.map(fmtIssue).join('\n');
+    return { id, feedback: `${header}\n${body}`.slice(0, 3900) };
+  });
 }
 
 // ---------------------------------------------------------------- core operations (testable without stdio)
@@ -491,6 +550,8 @@ export function createFormationService({
   async function executeRun({
     workspaceRoot, runId, isResume = false, repairTasks = null, async: runAsync = false,
     enableSandbox: sandboxEnabled = enableSandbox,
+    autoRoute = false, autoReview = false, maxAutoRounds = 2,
+    focus = '', images = [], reasoningEffort = '',
   }) {
     const rootReal = await resolveWorkspaceRoot(workspaceRoot);
     await recordRecentWorkspace(rootReal);
@@ -502,9 +563,17 @@ export function createFormationService({
 
     const operationId = `op-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`;
     const controller = new AbortController();
-    inflight.set(lockKey, { controller, operationId, kind: 'run' });
+    const boundedAutoRounds = autoReview ? Math.max(1, Math.min(MAX_REVIEW_REPAIRS, Number(maxAutoRounds) || 2)) : 1;
+    const inflightEntry = {
+      controller,
+      operationId,
+      kind: autoReview ? 'auto-repair' : 'run',
+      reviewProgress: null,
+      autoRepair: autoReview ? { active: true, round: 1, maxRounds: boundedAutoRounds, phase: 'repairing', targetTasks: [] } : null,
+    };
+    inflight.set(lockKey, inflightEntry);
 
-    let plan, manifest, repairNotes = null, prevStage, prevReviewGateHash;
+    let plan, manifest, repairNotes = null, prevStage, prevReviewGateHash, initialIssueFingerprint = null;
     try {
       const planRes = await readJsonSafe(paths.planFile, 'ERUNNOTFOUND');
       plan = planRes.data;
@@ -517,7 +586,19 @@ export function createFormationService({
         throw fail('ECLOSED', `run "${runId}" is already closed`);
       }
 
-      if (repairTasks !== null && repairTasks !== undefined) {
+      let effectiveRepairTasks = repairTasks;
+      if ((autoRoute || autoReview) && (!effectiveRepairTasks || effectiveRepairTasks.length === 0) && manifest.stage === 'REVIEW_BLOCKED') {
+        const gateRes = await readJsonSafe(paths.reviewGateFile, 'ENOTFOUND');
+        effectiveRepairTasks = routeBlockingIssuesToTasks(plan, gateRes.data);
+        initialIssueFingerprint = sha256(
+          JSON.stringify((gateRes.data?.blocking_issues || []).map((i) => [i.location || '', i.issue || '']))
+        );
+        if (!effectiveRepairTasks.length) {
+          throw fail('EINVALIDARGS', 'no blocking issues found to auto-route for repair');
+        }
+      }
+
+      if (effectiveRepairTasks !== null && effectiveRepairTasks !== undefined) {
         if (!isResume) {
           throw fail('EINVALIDARGS', 'repairTasks is only allowed with formation_resume');
         }
@@ -525,15 +606,15 @@ export function createFormationService({
           throw fail('ESTAGE', `repairTasks requires stage REVIEW_BLOCKED, got "${manifest.stage}"`);
         }
         const prevReviewRepairs = Number(manifest.reviewRepairs || 0);
-        if (prevReviewRepairs >= 1) {
-          throw fail('EMAXREPAIRS', 'this run has already used its 1 allowed post-review repair');
+        if (prevReviewRepairs >= MAX_REVIEW_REPAIRS) {
+          throw fail('EMAXREPAIRS', `this run has already used its ${MAX_REVIEW_REPAIRS} allowed post-review repairs`);
         }
-        if (!Array.isArray(repairTasks) || repairTasks.length === 0 || repairTasks.length > 8) {
+        if (!Array.isArray(effectiveRepairTasks) || effectiveRepairTasks.length === 0 || effectiveRepairTasks.length > 8) {
           throw fail('EINVALIDARGS', 'repairTasks must be a non-empty array (1-8 items)');
         }
         const validIds = new Set((plan.tasks || []).map((t) => t.id));
         repairNotes = {};
-        for (const item of repairTasks) {
+        for (const item of effectiveRepairTasks) {
           const id = String(item?.id || '').trim();
           const fb = String(item?.feedback || '').trim();
           if (!id || !validIds.has(id)) {
@@ -545,6 +626,9 @@ export function createFormationService({
           repairNotes[id] = fb.slice(0, 4000);
         }
         manifest.reviewRepairs = prevReviewRepairs + 1;
+        if (inflightEntry.autoRepair) {
+          inflightEntry.autoRepair.targetTasks = Object.keys(repairNotes);
+        }
       }
 
       prevStage = manifest.stage;
@@ -599,32 +683,64 @@ export function createFormationService({
             } });
           };
         }
-        const result = await runPlan(plan, {
-          root: rootReal,
-          runDir: paths.runDir,
-          roles: lockedRoles,
-          limits: manifest.limits || DEFAULT_LIMITS,
-          systemPrompts: WORKER_SYSTEM,
-          repairNotes,
-          generate,
-          sandboxRunner,
-          signal: controller.signal,
-        });
+        let currentRepairNotes = repairNotes;
+        let prevIssueFp = initialIssueFingerprint;
+        let lastResult = null;
+        let lastReview = null;
 
-        if (await isStillOwner()) {
-          if (result.ok) {
-            const { data: state } = await readJsonSafe(paths.stateFile);
-            const { artifactsHash } = await computeArtifactsDigest(paths.runDir, state);
-            manifest.stage = 'EXECUTED';
-            manifest.artifactsHash = artifactsHash;
-            manifest.reviewGateHash = null;
-            manifest.lastError = null;
-          } else {
-            manifest.stage = result.status === 'cancelled' ? 'CANCELLED' : 'FAILED';
+        for (let loopRound = 1; loopRound <= boundedAutoRounds; loopRound++) {
+          if (inflightEntry.autoRepair) {
+            inflightEntry.autoRepair = {
+              active: true,
+              round: loopRound,
+              maxRounds: boundedAutoRounds,
+              phase: 'repairing',
+              targetTasks: Object.keys(currentRepairNotes || {}),
+            };
+          }
+          const result = await runPlan(plan, {
+            root: rootReal,
+            runDir: paths.runDir,
+            roles: lockedRoles,
+            limits: manifest.limits || DEFAULT_LIMITS,
+            systemPrompts: WORKER_SYSTEM,
+            repairNotes: currentRepairNotes,
+            generate,
+            sandboxRunner,
+            signal: controller.signal,
+          });
+          lastResult = result;
+
+          if (!(await isStillOwner())) {
+            return { ...result, runId, stage: manifest.stage, resumed: isResume || result.resumed };
+          }
+
+          if (!result.ok) {
+            const hasPaused = (result.nodes || []).some((n) => n.status === 'paused');
+            const hasHardFail = (result.nodes || []).some((n) => n.status === 'failed');
+            manifest.stage = result.status === 'cancelled' ? 'CANCELLED' : (hasPaused && !hasHardFail ? 'PAUSED' : 'FAILED');
             manifest.artifactsHash = null;
             manifest.reviewGateHash = null;
             manifest.lastError = result.error?.message || null;
+            manifest.updatedAt = nowIso();
+            await atomicWriteJson(paths.manifestFile, manifest);
+            await atomicWriteJson(paths.activeFile, {
+              version: 1,
+              runId,
+              stage: manifest.stage,
+              planHash: manifest.planHash,
+              reviewGateHash: manifest.reviewGateHash,
+              updatedAt: manifest.updatedAt,
+            });
+            return { ...result, runId, stage: manifest.stage, resumed: isResume || result.resumed };
           }
+
+          const { data: state } = await readJsonSafe(paths.stateFile);
+          const digest = await computeArtifactsDigest(paths.runDir, state, plan);
+          manifest.stage = autoReview ? 'REVIEWING' : 'EXECUTED';
+          manifest.artifactsHash = digest.artifactsHash;
+          manifest.reviewGateHash = null;
+          manifest.lastError = null;
           manifest.updatedAt = nowIso();
           await atomicWriteJson(paths.manifestFile, manifest);
           await atomicWriteJson(paths.activeFile, {
@@ -635,9 +751,83 @@ export function createFormationService({
             reviewGateHash: manifest.reviewGateHash,
             updatedAt: manifest.updatedAt,
           });
+
+          if (!autoReview) {
+            return { ...result, runId, stage: manifest.stage, resumed: isResume || result.resumed };
+          }
+
+          // Automatic Stage 3 re-review inside the same closed-loop operation
+          if (inflightEntry.autoRepair) {
+            inflightEntry.autoRepair = {
+              active: true,
+              round: loopRound,
+              maxRounds: boundedAutoRounds,
+              phase: 'reviewing',
+              targetTasks: Object.keys(currentRepairNotes || {}),
+            };
+          }
+          inflightEntry.reviewProgress = { startedAt: nowIso(), lastAction: '正在打包审查材料…', events: [] };
+          const onReviewProgress = (ev) => {
+            if (!inflightEntry.reviewProgress) return;
+            inflightEntry.reviewProgress.lastAction = ev.action;
+            inflightEntry.reviewProgress.events.push(ev);
+            if (inflightEntry.reviewProgress.events.length > 10) inflightEntry.reviewProgress.events.shift();
+          };
+          const rev = await runReviewCore({
+            rootReal,
+            paths,
+            runId,
+            plan,
+            manifest,
+            entries: digest.entries,
+            snapshotMap: digest.snapshotMap,
+            state,
+            artifactsHash: digest.artifactsHash,
+            validatedImages: [],
+            focus,
+            reasoningEffort,
+            reviewCtrl: controller,
+            isStillOwner,
+            onProgress: onReviewProgress,
+          });
+          inflightEntry.reviewProgress = null;
+          lastReview = rev;
+
+          if (rev.verdict === 'PASS') {
+            return { ...lastResult, runId, stage: manifest.stage, resumed: true, autoRepairRounds: loopRound, review: rev };
+          }
+
+          const nextIssueFp = sha256(
+            JSON.stringify((rev.blocking_issues || []).map((i) => [i.location || '', i.issue || '']))
+          );
+          if (
+            loopRound >= boundedAutoRounds ||
+            Number(manifest.reviewRepairs || 0) >= MAX_REVIEW_REPAIRS ||
+            (prevIssueFp && nextIssueFp === prevIssueFp)
+          ) {
+            return { ...lastResult, runId, stage: manifest.stage, resumed: true, autoRepairRounds: loopRound, review: rev };
+          }
+          prevIssueFp = nextIssueFp;
+          const nextRoute = routeBlockingIssuesToTasks(plan, rev);
+          if (!nextRoute.length) {
+            return { ...lastResult, runId, stage: manifest.stage, resumed: true, autoRepairRounds: loopRound, review: rev };
+          }
+          currentRepairNotes = Object.fromEntries(nextRoute.map((item) => [item.id, item.feedback]));
+          manifest.reviewRepairs = Number(manifest.reviewRepairs || 0) + 1;
+          manifest.stage = 'RUNNING';
+          manifest.updatedAt = nowIso();
+          await atomicWriteJson(paths.manifestFile, manifest);
+          await atomicWriteJson(paths.activeFile, {
+            version: 1,
+            runId,
+            stage: manifest.stage,
+            planHash: manifest.planHash,
+            reviewGateHash: null,
+            updatedAt: manifest.updatedAt,
+          });
         }
 
-        return { ...result, runId, stage: manifest.stage, resumed: isResume || result.resumed };
+        return { ...lastResult, runId, stage: manifest.stage, resumed: isResume || lastResult?.resumed, review: lastReview };
       } catch (e) {
         if (await isStillOwner()) {
           manifest.stage = e?.code === 'ELOCKED' ? prevStage : 'FAILED';
@@ -678,7 +868,8 @@ export function createFormationService({
     }
     const operationId = `rev-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`;
     const reviewCtrl = new AbortController();
-    inflight.set(lockKey, { controller: reviewCtrl, operationId, kind: 'review' });
+    const reviewProgress = { startedAt: nowIso(), lastAction: '正在打包审查材料…', events: [] };
+    inflight.set(lockKey, { controller: reviewCtrl, operationId, kind: 'review', reviewProgress, autoRepair: null });
 
     let plan, manifest, prevStage, entries, snapshotMap, artifactsHash, validatedImages, state;
     try {
@@ -748,6 +939,11 @@ export function createFormationService({
 
     const reviewBody = async () => {
       try {
+        const onProgress = (ev) => {
+          reviewProgress.lastAction = ev.action;
+          reviewProgress.events.push(ev);
+          if (reviewProgress.events.length > 10) reviewProgress.events.shift();
+        };
         return await runReviewCore({
           rootReal,
           paths,
@@ -763,6 +959,7 @@ export function createFormationService({
           reasoningEffort,
           reviewCtrl,
           isStillOwner,
+          onProgress,
         });
       } catch (e) {
         if (await isStillOwner()) {
@@ -888,6 +1085,7 @@ export function createFormationService({
     reasoningEffort,
     reviewCtrl,
     isStillOwner,
+    onProgress = null,
   }) {
     const activeSettings = await loadSettings(env);
     const reviewRole = activeSettings.roles.review;
@@ -1080,6 +1278,7 @@ export function createFormationService({
           outputSchema: REVIEW_OUTPUT_SCHEMA,
           signal: reviewCtrl.signal,
           codexBin: reviewChannel.codexPath || env.CODEX_CLI_PATH,
+          onProgress,
         });
       } else if (isApiReview) {
         if (validatedImages.length > 0) {
@@ -1353,6 +1552,8 @@ export function createFormationService({
           }))
         : [],
       reviewVerdict: review?.verdict || null,
+      reviewSummary: review?.summary || null,
+      blockingIssues: review?.blocking_issues || [],
     };
   }
 
@@ -1661,13 +1862,18 @@ export function createFormationService({
     });
 
     const lockKey = `${rootReal}::${selectedRunId}`;
-    const isInflight = inflight.has(lockKey);
+    const inflightEntry = inflight.get(lockKey) || null;
+    const isInflight = Boolean(inflightEntry);
     const effectiveStage =
       manifest.stage === 'REVIEWING' && !isInflight
         ? 'EXECUTED'
         : manifest.stage === 'RUNNING' && !isInflight
           ? 'FAILED'
           : manifest.stage;
+    const suggestedRepairs =
+      effectiveStage === 'REVIEW_BLOCKED' && plan && review
+        ? routeBlockingIssuesToTasks(plan, review)
+        : [];
     return {
       ok: true,
       workspaceRoot: rootReal,
@@ -1684,6 +1890,10 @@ export function createFormationService({
         updatedAt: manifest.updatedAt,
         specPath: manifest.specPath || null,
         reviewRepairs: Number(manifest.reviewRepairs || 0),
+        maxReviewRepairs: MAX_REVIEW_REPAIRS,
+        reviewProgress: inflightEntry?.reviewProgress || null,
+        autoRepair: inflightEntry?.autoRepair || null,
+        suggestedRepairs,
         allowedReportOutputs: manifest.allowedReportOutputs || [],
         allowedApplyTargets: manifest.allowedApplyTargets || [],
         budget: state?.budget || { calls: 0, inputBytes: 0, outputTokensReserved: 0 },
@@ -2014,6 +2224,9 @@ const TOOL_DEFINITIONS = [
         runId: { type: 'string' },
         enableSandbox: { type: 'boolean', description: 'Enable the tool loop for an OpenAI-compatible code route. Defaults to enabled for live API calls.' },
         async: { type: 'boolean', default: false, description: 'If true, start resume/repair in background and return immediately.' },
+        autoRoute: { type: 'boolean', default: false, description: 'In REVIEW_BLOCKED, automatically route blocking_issues to affected nodes.' },
+        autoReview: { type: 'boolean', default: false, description: 'After repair completes, automatically trigger Stage 3 re-review (closed loop up to maxAutoRounds).' },
+        maxAutoRounds: { type: 'integer', minimum: 1, maximum: 3, default: 2, description: 'Max automatic repair+review rounds when autoReview is true.' },
         repairTasks: {
           type: 'array',
           description: 'Optional (REVIEW_BLOCKED only, max once per run): targeted nodes to re-run with review feedback.',
