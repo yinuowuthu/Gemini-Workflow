@@ -698,10 +698,12 @@ export async function runSandboxTask({
   const currentCheckpoint = savedCheckpoint?.version === CHECKPOINT_VERSION;
   const sameGeneration = currentCheckpoint && savedCheckpoint.generation === generation;
   const oldGeneration = currentCheckpoint && savedCheckpoint.generation === digest(JSON.stringify(generationParts));
+  const handoffCheckpoint = currentCheckpoint && savedCheckpoint.handoffInherited === true &&
+    savedCheckpoint.contractDigest === contractDigest && savedCheckpoint.inputDigest === inputs;
   const legacyCheckpoint = savedCheckpoint && savedCheckpoint.version === undefined && !inputsChanged &&
     savedCheckpoint.repairId === repairId && (!repairFeedback || repairId);
-  const checkpoint = sameGeneration || oldGeneration || legacyCheckpoint ? savedCheckpoint : null;
-  if (previous && reuseSandbox && !sameGeneration && !oldGeneration && (inputsChanged || currentCheckpoint)) {
+  const checkpoint = sameGeneration || oldGeneration || handoffCheckpoint || legacyCheckpoint ? savedCheckpoint : null;
+  if (previous && reuseSandbox && !sameGeneration && !oldGeneration && !handoffCheckpoint && (inputsChanged || currentCheckpoint)) {
     const scratch = await checkedPath(sandboxDir, TEST_DIR, { kind: 'dir' }).catch((error) => {
       if (error.code !== 'ENOENT') throw error;
       return null;
@@ -751,7 +753,7 @@ export async function runSandboxTask({
               savedCheckpoint.testBinding?.mappedHashes?.[key] !== hash ||
               savedCheckpoint.verified?.[key]?.sha256 !== hash ||
               recorded !== hash) continue;
-        } else if (sameGeneration || oldGeneration) {
+        } else if (sameGeneration || oldGeneration || handoffCheckpoint) {
           if (recorded !== hash) continue;
         } else {
           if (requiresTest) continue;

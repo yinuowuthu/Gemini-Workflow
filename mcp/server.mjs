@@ -23,8 +23,9 @@ import {
   sanitizeSettingsForUi,
   saveSettings,
 } from './config.mjs';
-import { assertResumeAllowed, atomicWriteFile, blockReasonFor, BUDGET_EXHAUSTED, DEFAULT_LIMITS,
+import { assertResumeAllowed, atomicWriteFile, blockReasonFor, BUDGET_EXHAUSTED, computeStateFingerprint, DEFAULT_LIMITS,
   exhaustedRunBudget, getPlanWarnings, normalizeLimits, preflightPlanInputs, runPlan, validatePlan } from './core.mjs';
+import { collectTreeFiles, packHandoffBundle, unpackHandoffBundle } from './handoff.mjs';
 import { runSandboxTask } from './sandbox_agent.mjs';
 export { DEFAULT_LIMITS };
 import {
@@ -2106,6 +2107,7 @@ export function createFormationService({
         autoRepair: inflightEntry?.autoRepair || null,
         budgetExhausted: Boolean(exhaustedCode),
         canSealBudget,
+        handoffHistory: Array.isArray(manifest.handoffHistory) ? manifest.handoffHistory : [],
         suggestedRepairs,
         allowedReportOutputs: manifest.allowedReportOutputs || [],
         allowedApplyTargets: manifest.allowedApplyTargets || [],
@@ -2378,6 +2380,365 @@ export function createFormationService({
     };
   }
 
+  async function writeSafeTreeFile(rootDir, rel, buffer) {
+    const safeRel = normalizeRelPath(rel, 'handoff target path');
+    const abs = path.resolve(rootDir, safeRel);
+    if (abs === rootDir || !inside(rootDir, abs)) {
+      throw fail('EPATH', `Handoff path escapes target root: ${safeRel}`);
+    }
+    const segments = safeRel.split('/');
+    let cur = rootDir;
+    for (let i = 0; i < segments.length - 1; i++) {
+      cur = path.join(cur, segments[i]);
+      const st = await fs.lstat(cur).catch((e) => (e.code === 'ENOENT' ? null : Promise.reject(e)));
+      if (!st) {
+        await fs.mkdir(cur, { recursive: true });
+      } else if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw fail('EPATH', `Expected directory while restoring handoff: ${safeRel}`);
+      }
+      if (!inside(rootDir, await fs.realpath(cur))) {
+        throw fail('EPATH', `Symlink escape while restoring handoff: ${safeRel}`);
+      }
+    }
+    const existing = await fs.lstat(abs).catch((e) => (e.code === 'ENOENT' ? null : Promise.reject(e)));
+    if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
+      throw fail('EPATH', `Expected ordinary file while restoring handoff: ${safeRel}`);
+    }
+    await atomicWriteFile(abs, buffer);
+    return abs;
+  }
+
+  async function exportHandoff({
+    workspaceRoot, runId, outPath = '', note = '', includeWorkspaceInputs = true,
+  }) {
+    const rootReal = await resolveWorkspaceRoot(workspaceRoot);
+    const paths = getRunPaths(rootReal, runId);
+    const lockKey = runLockKey(rootReal, runId);
+    const activeOp = inflight.get(lockKey) || (await readOperationLock(paths.runDir))?.alive || null;
+    if (activeOp) {
+      throw fail('EINFLIGHT', 'Cannot export handoff bundle while the run is actively executing; pause or wait first.');
+    }
+    const planRes = await readJsonSafe(paths.planFile, 'ERUNNOTFOUND');
+    const { data: manifest } = await readJsonSafe(paths.manifestFile, 'ERUNNOTFOUND');
+    if (sha256(planRes.raw) !== manifest.planHash) {
+      throw fail('ETAMPER', 'plan.json hash does not match locked manifest.planHash');
+    }
+    const state = (await readJsonSafe(paths.stateFile).catch(() => null))?.data || null;
+    const reviewGate = (await readJsonSafe(paths.reviewGateFile).catch(() => null))?.data || null;
+    const tasksDir = path.join(paths.runDir, 'tasks');
+    const taskFiles = await collectTreeFiles(tasksDir);
+    const sandboxFiles = await collectTreeFiles(path.join(paths.runDir, 'sandbox'));
+
+    const workspaceInputs = [];
+    if (includeWorkspaceInputs) {
+      const wanted = new Set();
+      for (const t of planRes.data.tasks || []) {
+        for (const inp of t.inputs || []) {
+          if (inp.from === 'workspace' && typeof inp.path === 'string') {
+            wanted.add(normalizeRelPath(inp.path, 'workspace input'));
+          }
+        }
+      }
+      if (typeof manifest.specPath === 'string' && manifest.specPath.trim()) {
+        wanted.add(normalizeRelPath(manifest.specPath, 'specPath'));
+      }
+      for (const rel of [...wanted].sort()) {
+        const abs = path.resolve(rootReal, rel);
+        if (!inside(rootReal, abs)) continue;
+        const st = await fs.lstat(abs).catch(() => null);
+        if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+        const real = await fs.realpath(abs).catch(() => null);
+        if (!real || !inside(rootReal, real)) continue;
+        const buf = await fs.readFile(real);
+        workspaceInputs.push({ path: rel, bytes: buf.length, sha256: sha256(buf), data: buf.toString('base64') });
+      }
+    }
+
+    const portableManifest = {
+      version: manifest.version ?? 1,
+      runId: manifest.runId,
+      name: manifest.name,
+      userGoal: manifest.userGoal || '',
+      planHash: manifest.planHash,
+      stage: effectiveRunStage(manifest, state, null, null, enableSandbox && (planRes.data.tasks || []).some((t) => t.role === 'code')),
+      roles: manifest.roles || null,
+      limits: manifest.limits || DEFAULT_LIMITS,
+      allowedReportOutputs: manifest.allowedReportOutputs || [],
+      allowedApplyTargets: manifest.allowedApplyTargets || [],
+      specPath: manifest.specPath || null,
+      reviewRepairs: Number(manifest.reviewRepairs || 0),
+      artifactsHash: manifest.artifactsHash || null,
+      reviewGateHash: manifest.reviewGateHash || null,
+      reviewBlockedHash: manifest.reviewBlockedHash || null,
+      reviewReturnStage: manifest.reviewReturnStage || null,
+      pendingRepair: manifest.pendingRepair || null,
+      handoffHistory: Array.isArray(manifest.handoffHistory) ? manifest.handoffHistory : [],
+      createdAt: manifest.createdAt,
+      updatedAt: manifest.updatedAt,
+    };
+
+    const nodeProgress = (planRes.data.tasks || []).map((t) => {
+      const sn = state?.nodes?.[t.id] || {};
+      return {
+        id: t.id,
+        role: t.role,
+        status: sn.status || 'pending',
+        verifiedCount: sn.verification?.verifiedCount ?? (sn.status === 'completed' ? (t.outputs || []).length : 0),
+        totalOutputs: (t.outputs || []).length,
+      };
+    });
+
+    const meta = {
+      exportedAt: nowIso(),
+      sourceRunId: runId,
+      planName: manifest.name,
+      planHash: manifest.planHash,
+      stage: portableManifest.stage,
+      note: clipText(String(note || '').trim(), 2000),
+      priorBudget: state?.budget || { calls: 0, inputBytes: 0, outputTokensReserved: 0 },
+      nodeProgress,
+    };
+
+    const { gz, bundleSha256, rawBytes } = packHandoffBundle({
+      meta,
+      plan: planRes.data,
+      manifest: portableManifest,
+      state,
+      reviewGate,
+      taskFiles,
+      sandboxFiles,
+      workspaceInputs,
+    });
+
+    let targetAbs;
+    if (typeof outPath === 'string' && outPath.trim()) {
+      const rawOut = outPath.trim();
+      targetAbs = path.isAbsolute(rawOut) ? path.resolve(rawOut) : path.resolve(rootReal, normalizeRelPath(rawOut, 'outPath'));
+      if (!path.isAbsolute(rawOut) && !inside(rootReal, targetAbs)) {
+        throw fail('EPATH', 'Relative outPath must stay inside workspaceRoot');
+      }
+    } else {
+      targetAbs = path.join(rootReal, '_work', 'handoff', `${runId}.formation-handoff.json.gz`);
+    }
+    await fs.mkdir(path.dirname(targetAbs), { recursive: true });
+    await atomicWriteFile(targetAbs, gz);
+
+    return {
+      ok: true,
+      runId,
+      bundlePath: targetAbs,
+      bytes: gz.length,
+      rawBytes,
+      bundleSha256,
+      stage: portableManifest.stage,
+      counts: {
+        taskFiles: taskFiles.length,
+        sandboxFiles: sandboxFiles.length,
+        workspaceInputs: workspaceInputs.length,
+      },
+      nodeProgress,
+    };
+  }
+
+  async function importHandoff({
+    workspaceRoot, bundlePath, resetBudget = true, overwriteInputs = false, note = '',
+  }) {
+    const rootReal = await resolveWorkspaceRoot(workspaceRoot);
+    await recordRecentWorkspace(rootReal);
+    if (typeof bundlePath !== 'string' || !bundlePath.trim()) {
+      throw fail('EINVALIDARGS', 'bundlePath is required');
+    }
+    const rawBundle = bundlePath.trim();
+    const resolvedBundle = path.isAbsolute(rawBundle)
+      ? path.resolve(rawBundle)
+      : path.resolve(rootReal, normalizeRelPath(rawBundle, 'bundlePath'));
+    const bStat = await fs.lstat(resolvedBundle).catch((e) => {
+      if (e.code === 'ENOENT') throw fail('ENOTFOUND', `Handoff bundle not found: ${resolvedBundle}`);
+      throw e;
+    });
+    if (bStat.isSymbolicLink() || !bStat.isFile()) {
+      throw fail('EINVALIDARGS', 'bundlePath must point to an ordinary file');
+    }
+    const gzBuf = await fs.readFile(resolvedBundle);
+    let bundle;
+    try {
+      bundle = unpackHandoffBundle(gzBuf);
+    } catch (e) {
+      throw fail('ECORRUPT', e.message);
+    }
+
+    const active = (await readJsonSafe(path.join(rootReal, '.formation', 'active_run.json')).catch(() => null))?.data || null;
+    if (active && active.stage !== 'CLOSED') {
+      throw fail('EACTIVE', `Workspace already has an active run (${active.runId}, stage=${active.stage}). Close it before importing a handoff bundle.`);
+    }
+
+    const activeSettings = await loadSettings(env);
+    const newRoles = buildRoleRoutes(activeSettings);
+    const newLimits = normalizeLimits(DEFAULT_LIMITS);
+    const newRunId = `run-${Date.now().toString(36)}-ho-${randomUUID().slice(0, 6)}`;
+    const paths = getRunPaths(rootReal, newRunId);
+    const tasksDir = path.join(paths.runDir, 'tasks');
+    const sandboxRoot = path.join(paths.runDir, 'sandbox');
+    await fs.mkdir(paths.runDir, { recursive: true });
+    await fs.mkdir(tasksDir, { recursive: true });
+    await fs.mkdir(sandboxRoot, { recursive: true });
+
+    const inputDiffs = [];
+    let restoredInputs = 0;
+    for (const item of bundle.workspaceInputs) {
+      const destAbs = path.resolve(rootReal, item.path);
+      if (!inside(rootReal, destAbs)) continue;
+      const st = await fs.lstat(destAbs).catch((e) => (e.code === 'ENOENT' ? null : Promise.reject(e)));
+      if (!st) {
+        await writeSafeTreeFile(rootReal, item.path, item.buffer);
+        restoredInputs += 1;
+      } else if (st.isFile() && !st.isSymbolicLink()) {
+        const curHash = sha256(await fs.readFile(destAbs));
+        if (curHash !== item.sha256) {
+          if (overwriteInputs) {
+            await writeSafeTreeFile(rootReal, item.path, item.buffer);
+            restoredInputs += 1;
+          } else {
+            inputDiffs.push({ path: item.path, workspaceSha256: curHash, bundleSha256: item.sha256 });
+          }
+        }
+      } else {
+        inputDiffs.push({ path: item.path, workspaceSha256: null, bundleSha256: item.sha256 });
+      }
+    }
+
+    for (const tf of bundle.taskFiles) {
+      await writeSafeTreeFile(tasksDir, tf.path, tf.buffer);
+    }
+    for (const sf of bundle.sandboxFiles) {
+      if (sf.path.endsWith('/.sandbox_checkpoint.json')) {
+        try {
+          const cp = JSON.parse(sf.buffer.toString('utf8'));
+          if (cp && typeof cp === 'object' && !Array.isArray(cp)) {
+            cp.handoffInherited = true;
+            cp.handoffFromRunId = bundle.manifest?.runId || bundle.meta?.sourceRunId || 'unknown';
+            // Require a fresh test pass on the receiver's environment if tests are required.
+            cp.testBinding = null;
+            cp.lastTestPassed = false;
+            await writeSafeTreeFile(sandboxRoot, sf.path, Buffer.from(JSON.stringify(cp, null, 2) + '\n', 'utf8'));
+            continue;
+          }
+        } catch {
+          /* fall through to raw copy */
+        }
+      }
+      await writeSafeTreeFile(sandboxRoot, sf.path, sf.buffer);
+    }
+
+    const planRaw = JSON.stringify(bundle.plan, null, 2) + '\n';
+    const planHash = sha256(planRaw);
+    await atomicWriteFile(paths.planFile, planRaw);
+
+    const oldManifest = bundle.manifest;
+    const oldState = bundle.state ? structuredClone(bundle.state) : null;
+    const preservedCompleted = [];
+    let nextStage = oldManifest.stage || 'PLANNED';
+
+    if (oldState) {
+      const effectiveLimits = resetBudget ? newLimits : normalizeLimits(oldState.limits || oldManifest.limits || DEFAULT_LIMITS);
+      const newFingerprint = computeStateFingerprint({
+        plan: bundle.plan,
+        roles: newRoles,
+        limits: effectiveLimits,
+        system: WORKER_SYSTEM,
+      });
+      oldState.fingerprint = newFingerprint;
+      oldState.roles = newRoles;
+      oldState.limits = effectiveLimits;
+      oldState.system = WORKER_SYSTEM;
+      oldState.updatedAt = nowIso();
+      if (resetBudget) {
+        oldState.budget = { calls: 0, inputBytes: 0, outputTokensReserved: 0 };
+        delete oldState.budgetExhaustion;
+        delete oldState.expandedBudget;
+      }
+      for (const [tid, node] of Object.entries(oldState.nodes || {})) {
+        if (node.status === 'completed') {
+          preservedCompleted.push(tid);
+          continue;
+        }
+        if (resetBudget && (node.blockReason === BUDGET_EXHAUSTED || ['EMAXCALLS', 'EINPUTTOTAL', 'EOUTPUTTOTAL'].includes(node.error?.code))) {
+          node.status = 'paused';
+          node.blockReason = 'PAUSED_BUDGET';
+          node.error = {
+            code: 'EPAUSED',
+            message: '已通过交接包继承进度并重置新一棒预算，可直接继续执行。',
+          };
+        } else if (node.status === 'running') {
+          node.status = 'paused';
+          node.blockReason = 'PAUSED_BUDGET';
+        }
+      }
+      if (nextStage === BUDGET_EXHAUSTED || (resetBudget && ['FAILED', 'CANCELLED'].includes(nextStage))) {
+        nextStage = 'PAUSED';
+        oldState.status = 'paused';
+      } else if (oldState.status === BUDGET_EXHAUSTED || oldState.status === 'running') {
+        oldState.status = 'paused';
+      }
+      await atomicWriteFile(paths.stateFile, JSON.stringify(oldState, null, 2) + '\n');
+    }
+
+    if (bundle.reviewGate) {
+      await atomicWriteFile(paths.reviewGateFile, JSON.stringify(bundle.reviewGate, null, 2) + '\n');
+    }
+
+    const handoffEntry = {
+      importedAt: nowIso(),
+      fromRunId: oldManifest.runId || bundle.meta?.sourceRunId || 'unknown',
+      bundleSha256: bundle.bundleSha256,
+      fromRoles: oldManifest.roles || null,
+      toRoles: newRoles,
+      priorBudget: bundle.meta?.priorBudget || oldState?.budget || null,
+      budgetReset: Boolean(resetBudget),
+      exportNote: bundle.meta?.note || '',
+      importNote: clipText(String(note || '').trim(), 2000),
+    };
+
+    const newManifest = {
+      version: 1,
+      runId: newRunId,
+      name: oldManifest.name || bundle.plan.name || '继承任务',
+      userGoal: oldManifest.userGoal || '',
+      planHash,
+      stage: nextStage,
+      roles: newRoles,
+      limits: resetBudget ? newLimits : normalizeLimits(oldManifest.limits || DEFAULT_LIMITS),
+      allowedReportOutputs: oldManifest.allowedReportOutputs || [],
+      allowedApplyTargets: oldManifest.allowedApplyTargets || [],
+      specPath: oldManifest.specPath || null,
+      reviewRepairs: Number(oldManifest.reviewRepairs || 0),
+      artifactsHash: oldManifest.artifactsHash || null,
+      reviewGateHash: oldManifest.reviewGateHash || null,
+      reviewBlockedHash: oldManifest.reviewBlockedHash || null,
+      reviewReturnStage: oldManifest.reviewReturnStage || null,
+      pendingRepair: oldManifest.pendingRepair || null,
+      handoffHistory: [...(Array.isArray(oldManifest.handoffHistory) ? oldManifest.handoffHistory : []), handoffEntry],
+      lastError: null,
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+    };
+    await persistRun(paths, newManifest);
+
+    return {
+      ok: true,
+      runId: newRunId,
+      fromRunId: handoffEntry.fromRunId,
+      stage: newManifest.stage,
+      roles: newRoles,
+      budgetReset: Boolean(resetBudget),
+      restoredCompletedNodes: preservedCompleted,
+      restoredInputs,
+      inputDiffs,
+      exportNote: handoffEntry.exportNote,
+      bundleSha256: bundle.bundleSha256,
+    };
+  }
+
   return {
     planLock,
     executeRun,
@@ -2386,6 +2747,8 @@ export function createFormationService({
     getStatus,
     cancelRun,
     closeRun,
+    exportHandoff,
+    importHandoff,
     getSettingsView,
     saveUserSettings,
     testChannel,
@@ -2617,6 +2980,38 @@ const TOOL_DEFINITIONS = [
     _meta: { ui: { visibility: ['app'] } },
   },
   {
+    name: 'formation_handoff_export',
+    description:
+      'Export a credential-free, integrity-signed handoff bundle (.formation-handoff.json.gz) containing the locked plan, completed task artifacts, sandbox checkpoints, and workspace input snapshots so another machine or account can seamlessly continue the run.',
+    inputSchema: {
+      type: 'object',
+      required: ['workspaceRoot', 'runId'],
+      properties: {
+        workspaceRoot: { type: 'string' },
+        runId: { type: 'string' },
+        outPath: { type: 'string', description: 'Optional output path (defaults to _work/handoff/<runId>.formation-handoff.json.gz).' },
+        note: { type: 'string', description: 'Optional handoff note for the receiver.' },
+        includeWorkspaceInputs: { type: 'boolean', default: true, description: 'Include declared workspace input files in the bundle.' },
+      },
+    },
+  },
+  {
+    name: 'formation_handoff_import',
+    description:
+      'Import a handoff bundle into a workspace, re-sign roles/fingerprint to local channel settings, preserve all completed nodes and sandbox checkpoints, optionally reset budget for the new relay leg, and activate the run for seamless resume.',
+    inputSchema: {
+      type: 'object',
+      required: ['workspaceRoot', 'bundlePath'],
+      properties: {
+        workspaceRoot: { type: 'string' },
+        bundlePath: { type: 'string', description: 'Path to the .formation-handoff.json.gz bundle.' },
+        resetBudget: { type: 'boolean', default: true, description: 'Archive prior budget to handoffHistory and start a fresh budget leg.' },
+        overwriteInputs: { type: 'boolean', default: false, description: 'Overwrite differing local workspace inputs with bundle snapshots.' },
+        note: { type: 'string', description: 'Optional receiver note recorded in handoffHistory.' },
+      },
+    },
+  },
+  {
     name: 'formation_dashboard_pick_dir',
     description: 'App-only: open a native folder picker dialog to select a workspace directory.',
     inputSchema: { type: 'object', properties: {} },
@@ -2786,6 +3181,8 @@ export function startStdioServer({ svc = createFormationService(), input = proce
         else if (name === 'formation_status') out = await svc.getStatus(args);
         else if (name === 'formation_cancel') out = await svc.cancelRun(args);
         else if (name === 'formation_close') out = await svc.closeRun(args);
+        else if (name === 'formation_handoff_export') out = await svc.exportHandoff(args);
+        else if (name === 'formation_handoff_import') out = await svc.importHandoff(args);
         else if (name === 'formation_settings' || name === 'formation_settings_get') out = await svc.getSettingsView();
         else if (name === 'formation_settings_save') out = await svc.saveUserSettings(args);
         else if (name === 'formation_settings_test') out = await svc.testChannel(args);

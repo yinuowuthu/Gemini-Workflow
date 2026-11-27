@@ -960,6 +960,15 @@ async function validateResponse(text, task, limits, baseTexts = null) {
 
 // ---------------------------------------------------------------- runPlan
 
+export function computeStateFingerprint({ plan, roles, limits, system }) {
+  const normLimits = normalizeLimits(limits);
+  const normRoles = normalizeRoles(roles);
+  if (!normRoles) throw err('EINVALIDROLES', 'roles must define all five fixed roles');
+  const normPlan = normalizePlan(plan, normLimits);
+  const normSystem = normalizeSystemPrompts(system) || {};
+  return sha256(JSON.stringify({ plan: normPlan, roles: normRoles, limits: normLimits, system: normSystem }));
+}
+
 export async function runPlan(plan, options) {
   if (!isPlainObject(options)) throw err('EINVALIDOPTIONS', 'options must be an object');
   const { root, runDir, roles, generate, signal, onProgress, systemPrompts, sealOnly, runId,

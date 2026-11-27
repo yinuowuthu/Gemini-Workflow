@@ -178,6 +178,7 @@ let state = {
   dashRepairFeedback: Object.create(null),
   dashResumeGuidance: '',
   dashResumeConfirmed: false,
+  dashHandoffPath: '',
   dashArtifactPreview: null, // { taskId, outputPath, bytes, truncated, content }
   copiedPreview: false,
   copiedStage4: false,
@@ -489,6 +490,10 @@ async function runIntervention(action) {
       args.dryRun = false;
       args.mappings = mappings;
       okMsg = `已安全导出 ${mappings.length} 个产物到 _work/preview/${run.runId}/。`;
+    } else if (action === 'export-handoff') {
+      toolName = 'formation_handoff_export';
+      args.includeWorkspaceInputs = true;
+      okMsg = '交接包已导出。';
     } else if (action === 'close') {
       toolName = 'formation_close';
       args.reason = 'closed from Formation Console';
@@ -500,6 +505,8 @@ async function runIntervention(action) {
     const data = parseToolResult(res);
     if (data.ok === false && data.verdict !== 'BLOCK') {
       setBanner('error', data.error?.message || `操作 ${toolName} 失败`);
+    } else if (action === 'export-handoff' && data.bundlePath) {
+      setBanner('success', `已导出交接包（${(data.bytes / 1024).toFixed(1)} KB）：${data.bundlePath}`);
     } else if (action === 'cancel' && data.cancelled === false) {
       setBanner('info', data.message || '当前没有正在执行的任务。');
     } else if (data.async && data.stage) {
@@ -548,6 +555,43 @@ async function pickFolder() {
     }
   } catch (e) {
     setBanner('error', `选择文件夹失败：${e.message}`);
+  } finally {
+    state.dashBusy = false;
+    render();
+  }
+}
+
+async function importHandoffBundle() {
+  const workspaceRoot = state.dashWorkspace || state.dashWorkspaceInput.trim();
+  const bundlePath = String(state.dashHandoffPath || '').trim();
+  if (!workspaceRoot) {
+    setBanner('error', '请先选择或填写目标工作区目录。');
+    return;
+  }
+  if (!bundlePath) {
+    setBanner('error', '请填写要导入的交接包路径（.formation-handoff.json.gz）。');
+    return;
+  }
+  state.dashBusy = true;
+  state.banner = null;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: 'formation_handoff_import',
+      arguments: { workspaceRoot, bundlePath, resetBudget: true },
+    }, { timeout: 30_000 });
+    const data = parseToolResult(res);
+    if (data.ok === false) {
+      setBanner('error', data.error?.message || '导入交接包失败');
+    } else {
+      state.dashHandoffPath = '';
+      state.dashPinnedRunId = data.runId || '';
+      const diffNote = data.inputDiffs?.length ? `（注意：${data.inputDiffs.length} 个工作区输入与交接包存在差异，已保留本地文件）` : '';
+      setBanner('success', `已无缝接棒 ${data.fromRunId} -> ${data.runId}（复用 ${data.restoredCompletedNodes?.length || 0} 个已完成节点）${diffNote}`);
+      await refreshDashboard(false);
+    }
+  } catch (e) {
+    setBanner('error', `导入交接包异常：${e.message}`);
   } finally {
     state.dashBusy = false;
     render();
@@ -816,9 +860,23 @@ function renderDashboardHtml() {
     </div>
   `;
 
+  const importHandoffCard = `
+    <div class="card card-compact" style="margin-top:10px">
+      <div class="sec-head" style="margin-bottom:6px">
+        <strong style="font-size:13px">跨机 / 跨额度无缝接棒</strong>
+        <span class="meta-text">导入对方导出的 .formation-handoff.json.gz，保留已完成节点与检查点并切换为你的模型与新预算</span>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <input id="dash-handoff-path" type="text" style="flex:1" value="${esc(state.dashHandoffPath || '')}" placeholder="粘贴交接包路径（如 _work/handoff/run-xxx.formation-handoff.json.gz）" />
+        <button type="button" class="btn btn-sm btn-primary" id="btn-import-handoff" ${state.dashBusy ? 'disabled' : ''}>${icon('rotate')}<span>导入接棒</span></button>
+      </div>
+    </div>
+  `;
+
   if (!run) {
     return `
       ${selectorCard}
+      ${importHandoffCard}
       ${guideCard}
     `;
   }
@@ -828,6 +886,7 @@ function renderDashboardHtml() {
     const totalRuns = state.dashRecentRuns.length || 1;
     return `
       ${selectorCard}
+      ${importHandoffCard}
       ${guideCard}
       <div class="card card-compact archive-bar">
         <div class="head-left">
@@ -923,6 +982,9 @@ function renderDashboardHtml() {
   }
   if (run.stage === 'REVIEW_PASSED') {
     leftCtrls.push(`<button class="btn btn-sm" data-dash-act="preview" ${(state.dashBusy || run.isInflight) ? 'disabled' : ''}>${icon('export')}<span>导出到 _work/preview</span></button>`);
+  }
+  if (!run.isInflight && run.stage !== 'CLOSED') {
+    rightCtrls.push(`<button type="button" class="btn btn-sm" data-dash-act="export-handoff" ${state.dashBusy ? 'disabled' : ''}>${icon('export')}<span>导出交接包</span></button>`);
   }
   if (run.canCancel ?? run.isInflight) {
     rightCtrls.push(`<button class="btn btn-sm" data-dash-act="cancel" ${state.dashBusy ? 'disabled' : ''}>${icon('stop')}<span>暂停（保留进度）</span></button>`);
@@ -1838,6 +1900,10 @@ function render() {
   const syncResumeButton = () => {
     if (resumeButton && state.dashRun) resumeButton.disabled = resumeDisabled(state.dashRun);
   };
+  document.getElementById('dash-handoff-path')?.addEventListener('input', (e) => {
+    state.dashHandoffPath = e.target.value;
+  });
+  document.getElementById('btn-import-handoff')?.addEventListener('click', importHandoffBundle);
   document.getElementById('dash-resume-guidance')?.addEventListener('input', (e) => {
     state.dashResumeGuidance = e.target.value;
     syncResumeButton();

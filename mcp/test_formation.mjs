@@ -954,6 +954,8 @@ test('MCP stdio JSON-RPC handshake and tools/list over real child process', asyn
         'formation_settings',
         'formation_dashboard_get',
         'formation_dashboard_artifact',
+        'formation_handoff_export',
+        'formation_handoff_import',
         'formation_dashboard_pick_dir',
         'formation_dashboard_draft_plan',
         'formation_settings_get',
@@ -4056,4 +4058,152 @@ test('exhaustedRunBudget preserves persisted BLOCKED_BUDGET_EXHAUSTED even under
     nodes: { t1: { status: 'failed', blockReason: BUDGET_EXHAUSTED, error: { code: 'EMAXCALLS', message: 'exhausted' } } },
   };
   assert.equal(exhaustedRunBudget(persisted, legacyLimits, true), 'EMAXCALLS');
+});
+
+test('cross-user handoff bundle transfers completed nodes, sandbox checkpoints and workspace inputs across channels and resets exhausted budget', async (t) => {
+  const wsA = await mkWorkspace();
+  const wsB = await mkWorkspace();
+  t.after(async () => {
+    await fs.rm(wsA, { recursive: true, force: true });
+    await fs.rm(wsB, { recursive: true, force: true });
+  });
+  // Put a custom input file only in wsA (not in wsB) to verify workspaceInputs snapshot transfer
+  await fs.writeFile(path.join(wsA, 'src', 'params.txt'), 'alpha=0.42\n', 'utf8');
+
+  const plan = {
+    version: 1,
+    name: 'cross-machine-relay',
+    tasks: [
+      {
+        id: 'prep',
+        role: 'write',
+        instruction: 'Write config summary from params.txt',
+        inputs: [{ from: 'workspace', path: 'src/params.txt' }],
+        outputs: [{ path: 'prep.json', format: 'json' }],
+      },
+      {
+        id: 'impl',
+        role: 'code',
+        dependsOn: ['prep'],
+        instruction: 'Produce a.py and b.py using prep.json and params.txt',
+        inputs: [
+          { from: 'workspace', path: 'src/params.txt' },
+          { from: 'task', task: 'prep', path: 'prep.json' },
+        ],
+        outputs: [
+          { path: 'a.py', format: 'python' },
+          { path: 'b.py', format: 'python' },
+        ],
+      },
+    ],
+  };
+
+  // Machine A: runs with tight budget (maxCalls=3), finishes `prep` (1 call) and writes `a.py` in `impl` (1 call), then exhausts budget on call 3
+  let callsA = 0;
+  const svcA = createFormationService({
+    env: testEnv(wsA),
+    enableSandbox: true,
+    fetchImpl: async (_url, { body }) => {
+      const parsed = JSON.parse(body);
+      const userPrompt = parsed.messages[1]?.content || '';
+      callsA += 1;
+      if (/TASK:\s*prep\b/.test(userPrompt)) {
+        return Response.json({
+          choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ summary: 'prep ok', files: [{ path: 'prep.json', content: '{"alpha":0.42}' }] }) } }],
+        });
+      }
+      if (callsA === 2) {
+        return sandboxToolReply(1, ['write_file', { path: 'a.py', content: 'A = 42\n' }]);
+      }
+      return sandboxToolReply(2, ['read_file', { path: 'src/params.txt' }]);
+    },
+  });
+
+  const lockedA = await svcA.planLock({ workspaceRoot: wsA, plan });
+  const manifestFileA = path.join(lockedA.runDir, 'manifest.json');
+  const mA = await readTestJson(manifestFileA);
+  await fs.writeFile(manifestFileA, JSON.stringify({ ...mA, limits: { ...mA.limits, maxCalls: 2 } }));
+
+  const runA = await svcA.executeRun({ workspaceRoot: wsA, runId: lockedA.runId });
+  assert.equal(runA.ok, false);
+  assert.equal(runA.stage, BUDGET_EXHAUSTED);
+
+  // Export handoff bundle on Machine A
+  const exported = await svcA.exportHandoff({
+    workspaceRoot: wsA,
+    runId: lockedA.runId,
+    note: 'A 额度用完了，prep 已完，impl 已写好 a.py，请接手补 b.py',
+  });
+  assert.equal(exported.ok, true);
+  assert.ok(exported.bytes > 0);
+  assert.equal(exported.counts.workspaceInputs, 1);
+
+  // Machine B: configure a completely different custom channel & model
+  const svcBInit = createFormationService({ env: testEnv(wsB), enableSandbox: true });
+  const curSettingsB = await svcBInit.getSettingsView();
+  await svcBInit.saveUserSettings({
+    channels: {
+      ...curSettingsB.channels,
+      relaych: { type: 'openai-compatible', label: 'Relay Channel', baseUrl: 'https://relay.example/v1', apiKey: 'relay-key' },
+    },
+    roles: {
+      ...curSettingsB.roles,
+      code: { channel: 'relaych', model: 'relay-coder-v2' },
+      write: { channel: 'relaych', model: 'relay-writer-v2' },
+    },
+  });
+
+  let prepCallsB = 0;
+  let implCallsB = 0;
+  let sawPreservedA = false;
+  const svcB = createFormationService({
+    env: testEnv(wsB),
+    enableSandbox: true,
+    fetchImpl: async (url, { body }) => {
+      assert.match(url, /^https:\/\/relay\.example\/v1\/chat\/completions$/);
+      const parsed = JSON.parse(body);
+      assert.equal(parsed.model, 'relay-coder-v2');
+      const userPrompt = parsed.messages[1]?.content || '';
+      if (/TASK:\s*prep\b/.test(userPrompt)) {
+        prepCallsB += 1;
+        throw new Error('completed prep node must NOT be re-executed after handoff import');
+      }
+      implCallsB += 1;
+      if (userPrompt.includes('a.py')) sawPreservedA = true;
+      if (implCallsB === 1) {
+        return sandboxToolReply(1, ['write_file', { path: 'b.py', content: 'B = 99\n' }]);
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Finished b.py on machine B.' } }] }),
+      };
+    },
+  });
+
+  const imported = await svcB.importHandoff({
+    workspaceRoot: wsB,
+    bundlePath: exported.bundlePath,
+    resetBudget: true,
+    note: 'B 接棒继续',
+  });
+  assert.equal(imported.ok, true);
+  assert.equal(imported.stage, 'PAUSED');
+  assert.deepEqual(imported.restoredCompletedNodes, ['prep']);
+  assert.equal(imported.restoredInputs, 1);
+  assert.equal(await fs.readFile(path.join(wsB, 'src', 'params.txt'), 'utf8'), 'alpha=0.42\n');
+
+  const dashB = await svcB.getDashboardView({ workspaceRoot: wsB, runId: imported.runId });
+  assert.equal(dashB.run.handoffHistory.length, 1);
+  assert.equal(dashB.run.handoffHistory[0].fromRunId, lockedA.runId);
+  assert.equal(dashB.run.handoffHistory[0].budgetReset, true);
+
+  // Resume on Machine B: prep is reused with 0 calls, impl inherits a.py and completes with b.py
+  const resumedB = await svcB.executeRun({ workspaceRoot: wsB, runId: imported.runId, isResume: true });
+  assert.equal(resumedB.ok, true, JSON.stringify(resumedB.nodes));
+  assert.equal(resumedB.stage, 'EXECUTED');
+  assert.equal(prepCallsB, 0);
+  assert.equal(implCallsB, 2);
+  assert.equal(sawPreservedA, true);
+  await svcB.closeRun({ workspaceRoot: wsB, runId: imported.runId });
 });
