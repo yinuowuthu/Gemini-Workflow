@@ -9,6 +9,7 @@
 
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,7 +23,8 @@ import {
   sanitizeSettingsForUi,
   saveSettings,
 } from './config.mjs';
-import { atomicWriteFile, DEFAULT_LIMITS, preflightPlanInputs, runPlan, validatePlan } from './core.mjs';
+import { assertResumeAllowed, atomicWriteFile, blockReasonFor, BUDGET_EXHAUSTED, DEFAULT_LIMITS,
+  exhaustedRunBudget, getPlanWarnings, normalizeLimits, preflightPlanInputs, runPlan, validatePlan } from './core.mjs';
 import { runSandboxTask } from './sandbox_agent.mjs';
 export { DEFAULT_LIMITS };
 import {
@@ -44,6 +46,7 @@ const SETTINGS_HTML_PATH = path.join(__dirname, 'ui', 'settings.html');
 const RUN_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const RESERVED_WIN_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)$/i;
 const MAX_REVIEW_BYTES = 262144;
+const MAX_SPEC_BYTES = MAX_REVIEW_BYTES;
 const REVIEW_TIMEOUT_MS = 240000;
 const REVIEW_TIMEOUT_HIGH_MS = 600000;
 const MAX_REVIEW_REPAIRS = 3;
@@ -89,6 +92,51 @@ function fail(code, message) {
   const e = new Error(message);
   e.code = code;
   return e;
+}
+
+async function inspectSpec(root, rel, signal) {
+  const segments = normalizeRelPath(rel, 'specPath').split('/');
+  let abs = root;
+  let stat;
+  for (const [index, segment] of segments.entries()) {
+    signal?.throwIfAborted();
+    abs = path.join(abs, segment);
+    stat = await fs.lstat(abs).catch((error) => {
+      if (error.code === 'ENOENT') throw fail('ESPECMISSING', `specPath "${rel}" is missing`);
+      throw error;
+    });
+    if (stat.isSymbolicLink() || (index === segments.length - 1 ? !stat.isFile() : !stat.isDirectory())) {
+      throw fail('ESPECPATH', `specPath "${rel}" must be an ordinary file in the workspace`);
+    }
+  }
+  if (!inside(root, await fs.realpath(abs))) throw fail('EESCAPE', `specPath "${rel}" escapes workspaceRoot`);
+  if (stat.size > MAX_SPEC_BYTES) throw fail('ESPECTOOBIG', `specPath "${rel}" exceeds ${MAX_SPEC_BYTES} bytes`);
+  return { abs, stat };
+}
+
+async function readSpec(root, rel, signal) {
+  const { abs, stat } = await inspectSpec(root, rel, signal);
+  signal.throwIfAborted();
+  const handle = await fs.open(abs, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino) {
+      throw fail('ESPECPATH', `specPath "${rel}" changed while opening`);
+    }
+    if (opened.size > MAX_SPEC_BYTES) throw fail('ESPECTOOBIG', `specPath "${rel}" exceeds ${MAX_SPEC_BYTES} bytes`);
+    const buffer = Buffer.alloc(MAX_SPEC_BYTES + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      signal.throwIfAborted();
+      const { bytesRead } = await handle.read(buffer, size, buffer.length - size, size);
+      if (!bytesRead) break;
+      size += bytesRead;
+    }
+    if (size > MAX_SPEC_BYTES) throw fail('ESPECTOOBIG', `specPath "${rel}" exceeds ${MAX_SPEC_BYTES} bytes`);
+    return buffer.toString('utf8', 0, size);
+  } finally {
+    await handle.close();
+  }
 }
 
 function inside(parent, child) {
@@ -376,6 +424,7 @@ function routeBlockingIssuesToTasks(plan, review) {
 
   for (const issue of issues) {
     if (!issue) continue;
+    if (issue.location === 'review_packet' && (issue.kind === 'plan' || review.sandbox === 'preflight')) continue;
     const explicit = Array.isArray(issue.taskIds) ? issue.taskIds : [];
     let owners = [...new Set(explicit.filter((id) => byTask.has(id)))];
     if (!owners.length) owners = infer(issue.location, true);
@@ -410,7 +459,8 @@ function blockingIssueFingerprint(review) {
 }
 
 function hasPlanLevelBlockingIssues(review) {
-  return (review?.blocking_issues || []).some((i) => i && String(i.kind || '').toLowerCase() === 'plan');
+  return (review?.blocking_issues || []).some((i) => i && (String(i.kind || '').toLowerCase() === 'plan' ||
+    (i.location === 'review_packet' && review.sandbox === 'preflight')));
 }
 
 function clipText(value, max) {
@@ -418,7 +468,7 @@ function clipText(value, max) {
   return text.length <= max ? text : text.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
 }
 
-function effectiveRunStage(manifest, state, inflightEntry, active) {
+function effectiveRunStage(manifest, state, inflightEntry, active, sandbox = false) {
   if (!inflightEntry && manifest.stage === 'REVIEW_PASSED' && active?.runId === manifest.runId &&
       (active.stage !== manifest.stage || active.reviewGateHash !== manifest.reviewGateHash)) {
     return 'EXECUTED';
@@ -426,10 +476,17 @@ function effectiveRunStage(manifest, state, inflightEntry, active) {
   if (manifest.stage === 'REVIEWING') {
     return inflightEntry ? 'REVIEWING' : manifest.reviewReturnStage || 'EXECUTED';
   }
+  if (!inflightEntry && ['PAUSED', 'FAILED', 'CANCELLED', 'RUNNING'].includes(manifest.stage) &&
+      state?.status !== 'completed' && exhaustedRunBudget(state, manifest.limits || DEFAULT_LIMITS, sandbox)) {
+    return BUDGET_EXHAUSTED;
+  }
+  if (!inflightEntry && manifest.stage === BUDGET_EXHAUSTED && sandbox &&
+      !exhaustedRunBudget(state, manifest.limits || DEFAULT_LIMITS, sandbox)) return 'FAILED';
   if (manifest.stage !== 'RUNNING' || inflightEntry) return manifest.stage;
   if (!state || (manifest.executionId ? state.executionId !== manifest.executionId : state.updatedAt < manifest.updatedAt) ||
       (manifest.pendingRepair && state.repairId !== manifest.pendingRepair.id)) return 'FAILED';
   if (state.status === 'paused') return 'PAUSED';
+  if (state.status === BUDGET_EXHAUSTED) return BUDGET_EXHAUSTED;
   if (state.status === 'cancelled') return 'CANCELLED';
   if (state.status === 'completed') return manifest.pendingRepair ? 'PAUSED' : 'EXECUTED';
   if (!manifest.executionId && state.status === 'failed') {
@@ -513,6 +570,25 @@ async function acquireOperationLock(paths) {
   }
 }
 
+async function hasSealableCheckpoint(runDir, task) {
+  if (task.role !== 'code') return false;
+  const file = path.join(runDir, 'sandbox', task.id, '.sandbox_checkpoint.json');
+  try {
+    const stat = await fs.lstat(file);
+    if (!stat.isFile() || stat.size > 256 * 1024 || !inside(runDir, await fs.realpath(file))) return false;
+    const checkpoint = JSON.parse(await fs.readFile(file, 'utf8'));
+    const requiresTest = task.requireTest || task.testCommand || task.outputs.some((output) => output.fromScratch !== undefined);
+    return (!requiresTest || checkpoint.lastTestPassed && Boolean(checkpoint.testBinding)) &&
+      task.outputs.every(({ path: output }) => {
+        const key = output.toLowerCase();
+        const hash = checkpoint.outputHashes?.[key];
+        return typeof hash === 'string' && checkpoint.verified?.[key]?.sha256 === hash;
+      });
+  } catch {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------- core operations (testable without stdio)
 
 export function createFormationService({
@@ -520,7 +596,10 @@ export function createFormationService({
   fetchImpl = globalThis.fetch,
   codexImpl = callCodexCli,
   enableSandbox = fetchImpl === globalThis.fetch,
+  reviewTimeoutMsOverride,
+  limits,
 } = {}) {
+  const limitsForNewRuns = normalizeLimits(limits);
   const inflight = new Map();
   let lastWorkspaceRoot = '';
 
@@ -588,7 +667,8 @@ export function createFormationService({
     await recordRecentWorkspace(rootReal);
     const activeSettings = await loadSettings(env);
     const activeRoles = buildRoleRoutes(activeSettings);
-    const validatedPlan = validatePlan(plan, DEFAULT_LIMITS, activeRoles);
+    const validatedPlan = validatePlan(plan, limitsForNewRuns, activeRoles);
+    const planWarnings = getPlanWarnings(validatedPlan);
 
     if (!Array.isArray(allowedReportOutputs) || !Array.isArray(allowedApplyTargets)) {
       throw fail('EINVALIDPLAN', 'allowedReportOutputs and allowedApplyTargets must be string arrays');
@@ -596,12 +676,15 @@ export function createFormationService({
     const reportWhitelist = [...new Set(allowedReportOutputs.map((p, i) => normalizeRelPath(p, `allowedReportOutputs[${i}]`)))];
     const applyWhitelist = [...new Set(allowedApplyTargets.map((p, i) => normalizeRelPath(p, `allowedApplyTargets[${i}]`)))];
     const cleanSpec = specPath ? normalizeRelPath(specPath, 'specPath') : null;
+    if (cleanSpec) await inspectSpec(rootReal, cleanSpec);
 
     // Preflight workspace input path confinement (realpath inside root) & exact byte-budget check before locking.
     await preflightPlanInputs(validatedPlan, {
       root: rootReal,
-      limits: DEFAULT_LIMITS,
+      limits: limitsForNewRuns,
       systemPrompts: WORKER_SYSTEM,
+      sandboxModel: enableSandbox && activeSettings.channels[activeRoles.code.provider]?.type === 'openai-compatible'
+        ? activeRoles.code.model : undefined,
     });
 
     const runId = requestedRunId || `run-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`;
@@ -642,7 +725,7 @@ export function createFormationService({
       allowedReportOutputs: reportWhitelist,
       allowedApplyTargets: applyWhitelist,
       roles: activeRoles,
-      limits: DEFAULT_LIMITS,
+      limits: limitsForNewRuns,
       artifactsHash: null,
       reviewGateHash: null,
     };
@@ -663,6 +746,7 @@ export function createFormationService({
       planHash,
       runDir: paths.runDir,
       tasks: validatedPlan.tasks.map((t) => ({ id: t.id, role: t.role, route: activeRoles[t.role] })),
+      ...(planWarnings.length && { planWarnings }),
       allowedReportOutputs: reportWhitelist,
       allowedApplyTargets: applyWhitelist,
     };
@@ -750,7 +834,7 @@ export function createFormationService({
   }
 
   async function executeRun({
-    workspaceRoot, runId, isResume = false, repairTasks = null, async: runAsync = false,
+    workspaceRoot, runId, isResume = false, repairTasks = null, guidance = null, approveBlocked = false, async: runAsync = false,
     enableSandbox: sandboxEnabled = enableSandbox,
     autoRoute = false, autoReview = false, maxAutoRounds = 2,
     focus = '', images = [], reasoningEffort = '',
@@ -762,7 +846,13 @@ export function createFormationService({
     const { entry, finish, isStillOwner } = beginOperation(lockKey, 'run');
     const { controller, operationId } = entry;
     const isOwner = () => isStillOwner(paths);
-    let plan, manifest, rollback, pending, validatedImages;
+    const normalizedGuidance = !isResume ? undefined : typeof guidance === 'string'
+      ? clipText(guidance.trim(), 4000)
+      : guidance && typeof guidance === 'object' && !Array.isArray(guidance)
+        ? Object.fromEntries(Object.entries(guidance).filter(([, value]) => typeof value === 'string')
+          .map(([id, value]) => [id.trim(), clipText(value.trim(), 4000)]))
+        : undefined;
+    let plan, manifest, rollback, pending, validatedImages, activeSettings, sealOnly;
     try {
       entry.releaseLock = await acquireOperationLock(paths);
       const planRes = await readJsonSafe(paths.planFile, 'ERUNNOTFOUND');
@@ -772,6 +862,32 @@ export function createFormationService({
         throw fail('ETAMPER', 'plan.json hash does not match locked manifest.planHash');
       }
       if (manifest.stage === 'CLOSED') throw fail('ECLOSED', 'run is already closed');
+      const stateStat = await fs.lstat(paths.stateFile).catch((e) => {
+        if (e.code !== 'ENOENT') throw e;
+        return null;
+      });
+      if (stateStat?.isSymbolicLink()) throw fail('ESTATE', 'state.json is a symlink');
+      const saved = await readJsonSafe(paths.stateFile).catch((e) => {
+        if (e.code !== 'ENOTFOUND') throw e;
+        return null;
+      });
+      if (!saved && manifest.stage === BUDGET_EXHAUSTED) {
+        throw fail('ESTATE', 'state.json is missing; refusing to reset the exhausted run budget');
+      }
+      activeSettings = await loadSettings(env);
+      const codeProvider = (manifest.roles || buildRoleRoutes(activeSettings)).code?.provider;
+      const canSandbox = sandboxEnabled && activeSettings.channels[codeProvider]?.type === 'openai-compatible';
+      const exhausted = exhaustedRunBudget(saved?.data, manifest.limits || DEFAULT_LIMITS,
+        canSandbox && plan.tasks.some((task) => task.role === 'code'));
+      const requestsRepair = repairTasks !== null || autoRoute || autoReview;
+      if (exhausted && (saved.data.status !== 'completed' || requestsRepair)) {
+        const unfinished = plan.tasks.filter((task) => saved.data.nodes?.[task.id]?.status !== 'completed');
+        const canSeal = canSandbox && !requestsRepair && !manifest.budgetSealRejected && unfinished.length > 0 &&
+          (await Promise.all(unfinished.map((task) => hasSealableCheckpoint(paths.runDir, task)))).every(Boolean);
+        if (!canSeal) throw fail(exhausted, 'Total run budget is exhausted. Close and start a new run with sufficient limits.');
+        sealOnly = exhausted;
+      }
+      if (!sealOnly) assertResumeAllowed(saved?.data, normalizedGuidance, isResume && approveBlocked);
 
       rollback = structuredClone(manifest);
       pending = manifest.pendingRepair;
@@ -848,7 +964,6 @@ export function createFormationService({
 
     const runBody = async () => {
       try {
-        const activeSettings = await loadSettings(env);
         const lockedRoles = manifest.roles || buildRoleRoutes(activeSettings);
         const generate = createGenerate({ cwd: paths.runDir, env, settings: activeSettings, fetchImpl, codexImpl });
         const codeRoute = lockedRoles.code;
@@ -863,10 +978,9 @@ export function createFormationService({
             }
             keyPromise ??= resolveChannelApiKey(codeRoute.provider, codeChannel, env);
             const { key } = await keyPromise;
-            if (!key) throw fail('EAPIKEY', 'Missing API key for channel "' + codeRoute.provider + '"');
-            return runSandboxTask({ ...opts, endpoint: {
-              baseUrl: codeChannel.baseUrl, model: codeRoute.model, apiKey: key, fetchImpl,
-            } });
+            if (!key && !opts.sealOnly) throw fail('EAPIKEY', 'Missing API key for channel "' + codeRoute.provider + '"');
+            const codeEndpoint = { baseUrl: codeChannel.baseUrl, model: codeRoute.model, apiKey: key, fetchImpl };
+            return runSandboxTask({ ...opts, endpoint: codeEndpoint });
           };
         }
         for (;;) {
@@ -884,8 +998,11 @@ export function createFormationService({
             systemPrompts: WORKER_SYSTEM,
             repairNotes: pending?.notes,
             repairId: pending?.id,
+            humanGuidance: normalizedGuidance,
+            approveBlocked: isResume && approveBlocked,
             executionId: operationId,
-            requireState: rollback.stage === 'PAUSED',
+            runId, sealOnly,
+            requireState: rollback.stage === 'PAUSED' || Boolean(sealOnly),
             generate,
             sandboxRunner,
             signal: controller.signal,
@@ -896,7 +1013,8 @@ export function createFormationService({
           if (!result.ok || controller.signal.aborted) {
             entry.committing = true;
             manifest.stage = controller.signal.aborted || result.status === 'cancelled' ? 'CANCELLED'
-              : result.status === 'paused' ? 'PAUSED' : 'FAILED';
+              : result.status === BUDGET_EXHAUSTED ? BUDGET_EXHAUSTED : result.status === 'paused' ? 'PAUSED' : 'FAILED';
+            if (sealOnly && manifest.stage === BUDGET_EXHAUSTED) manifest.budgetSealRejected = true;
             const nodes = Array.isArray(result.nodes) ? result.nodes : [];
             manifest.lastError = result.stop?.message || nodes.find((n) => n.status === result.status)?.error?.message || null;
             await persistRun(paths, manifest);
@@ -907,6 +1025,7 @@ export function createFormationService({
           const digest = await computeArtifactsDigest(paths.runDir, state, plan);
           controller.signal.throwIfAborted();
           manifest.stage = pending?.autoReview ? 'REVIEWING' : 'EXECUTED';
+          delete manifest.budgetSealRejected;
           entry.committing = !pending?.autoReview;
           manifest.artifactsHash = digest.artifactsHash;
           delete manifest.pendingRepair;
@@ -983,7 +1102,7 @@ export function createFormationService({
     const { entry, finish, isStillOwner } = beginOperation(runLockKey(rootReal, runId), 'review');
     const { controller: reviewCtrl, operationId } = entry;
     const isOwner = () => isStillOwner(paths);
-    let plan, manifest, prevStage, digest, validatedImages, state, onProgress;
+    let plan, manifest, prevStage, state, onProgress;
     try {
       entry.releaseLock = await acquireOperationLock(paths);
       const planRes = await readJsonSafe(paths.planFile, 'ERUNNOTFOUND');
@@ -1003,16 +1122,10 @@ export function createFormationService({
       if (prevStage !== 'EXECUTED' && prevStage !== 'REVIEW_BLOCKED') {
         throw fail('ESTAGE', 'formation_review requires stage EXECUTED or REVIEW_BLOCKED, got "' + prevStage + '"');
       }
-      digest = await computeArtifactsDigest(paths.runDir, state, plan);
-      if (manifest.artifactsHash && manifest.artifactsHash !== digest.artifactsHash) {
-        throw fail('ETAMPER', 'artifacts hash changed after execution');
-      }
-      validatedImages = await validateReviewImages(rootReal, images);
       reviewCtrl.signal.throwIfAborted();
       onProgress = startReviewProgress(entry);
       manifest.stage = 'REVIEWING';
       manifest.reviewReturnStage = prevStage;
-      manifest.artifactsHash = digest.artifactsHash;
       manifest.lastError = null;
       await persistRun(paths, manifest);
     } catch (e) {
@@ -1023,7 +1136,7 @@ export function createFormationService({
     const reviewBody = async () => {
       try {
         return await runReviewCore({
-          rootReal, paths, runId, plan, manifest, state, ...digest, validatedImages, focus, reasoningEffort,
+          rootReal, paths, runId, plan, manifest, state, images, focus, reasoningEffort,
           reviewCtrl, isStillOwner: isOwner, onProgress, onCommit: () => { entry.committing = true; },
         });
       } catch (e) {
@@ -1115,9 +1228,11 @@ export function createFormationService({
       });
       if (current) {
         await ensureSafeDir(bundle, runDir);
+        signal.throwIfAborted();
         await renameWithRetry(bundle, backup);
         hasBackup = true;
       }
+      signal.throwIfAborted();
       await renameWithRetry(pending, bundle);
     } catch (e) {
       if (hasBackup) await fs.rename(backup, bundle).catch(() => undefined);
@@ -1128,7 +1243,45 @@ export function createFormationService({
     return bundle;
   }
 
-  async function runReviewCore({
+  async function runReviewCore(options) {
+    const { reviewCtrl, onCommit, onProgress } = options;
+    const signal = reviewCtrl.signal;
+    const started = Date.now();
+    let timer;
+    let committing = false;
+    const setDeadline = (duration) => {
+      const timeout = reviewTimeoutMsOverride ?? duration;
+      clearTimeout(timer);
+      const abort = () => reviewCtrl.abort(fail('ETIMEOUT', `formation_review exceeded ${timeout}ms`));
+      const remaining = timeout - (Date.now() - started);
+      if (remaining <= 0) abort();
+      else timer = setTimeout(abort, remaining);
+    };
+    let onAbort;
+    const aborted = new Promise((_, reject) => {
+      onAbort = () => { if (!committing) reject(signal.reason); };
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    });
+    setDeadline(REVIEW_TIMEOUT_MS);
+    try {
+      return await Promise.race([prepareAndCommitReview({
+        ...options, setDeadline,
+        onProgress: onProgress && ((progress) => { if (!signal.aborted) onProgress(progress); }),
+        onCommit: () => {
+          signal.throwIfAborted();
+          committing = true;
+          clearTimeout(timer);
+          onCommit();
+        },
+      }), aborted]);
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  async function prepareAndCommitReview({
     rootReal,
     paths,
     runId,
@@ -1139,12 +1292,14 @@ export function createFormationService({
     state,
     artifactsHash,
     validatedImages,
+    images,
     focus,
     reasoningEffort,
     reviewCtrl,
     isStillOwner,
     onProgress = null,
     onCommit,
+    setDeadline,
   }) {
     const checkReviewOwner = async () => {
       if (!(await isStillOwner())) throw fail('ECANCEL', 'run was closed during review');
@@ -1164,6 +1319,17 @@ export function createFormationService({
     }
     const isApiReview = reviewChannel.type === 'openai-compatible';
     const isCliReview = reviewChannel.type === 'openai-codex-cli';
+    const effectiveEffort = reasoningEffort || reviewChannel.reasoningEffort || env.CODEX_REVIEW_EFFORT || 'high';
+    if (isCliReview && ['xhigh', 'max'].includes(effectiveEffort)) setDeadline(REVIEW_TIMEOUT_HIGH_MS);
+    reviewCtrl.signal.throwIfAborted();
+    if (!entries) {
+      ({ entries, snapshotMap, artifactsHash } = await computeArtifactsDigest(paths.runDir, state, plan));
+      if (manifest.artifactsHash && manifest.artifactsHash !== artifactsHash) {
+        throw fail('ETAMPER', 'artifacts hash changed after execution');
+      }
+    }
+    validatedImages ??= await validateReviewImages(rootReal, images);
+    reviewCtrl.signal.throwIfAborted();
 
     // Build bounded read-only review packet (UTF-8 byte accurate; high-priority blocks first)
     const chunks = [];
@@ -1217,16 +1383,7 @@ export function createFormationService({
     }
     let spec = null;
     if ((isApiReview || isCliReview) && manifest.specPath) {
-      let specAbs;
-      try {
-        specAbs = await fs.realpath(path.join(rootReal, ...manifest.specPath.split('/')));
-      } catch {
-        throw fail('ESPECMISSING', `locked specPath "${manifest.specPath}" is missing or unreadable`);
-      }
-      if (!inside(rootReal, specAbs)) {
-        throw fail('EESCAPE', `locked specPath "${manifest.specPath}" escapes workspaceRoot`);
-      }
-      spec = await fs.readFile(specAbs, 'utf8');
+      spec = await readSpec(rootReal, manifest.specPath, reviewCtrl.signal);
       if (isApiReview) appendChunk(`SPEC: ${manifest.specPath}`, spec);
     }
     if (isApiReview) appendChunk('PLAN', JSON.stringify(plan, null, 2));
@@ -1245,11 +1402,6 @@ export function createFormationService({
     if (validatedImages.length > 0) {
       reviewLines.push(
         '4. 附图视觉审查：已附带图片文件，请重点核查框图（字占图宽约 4.8%、标题大于正文、四边留白对称、无文字裁切或偏心）与数据图（坐标轴物理量与单位齐全、图例不遮挡曲线、字体清晰无重叠）；'
-      );
-    }
-    if (truncatedItems.length > 0) {
-      reviewLines.push(
-        `[截断警告] 以下内容超出 ${MAX_REVIEW_BYTES} 字节审查上限而被截断：${truncatedItems.join('；')}。若被截断产物包含未核查的关键代码或正文，请判 BLOCK 并建议拆分节点后复审。`
       );
     }
     reviewLines.push(
@@ -1283,9 +1435,10 @@ export function createFormationService({
         blocking_issues: [
           {
             location: 'review_packet',
+            kind: 'plan',
             issue: `以下内容超出 ${MAX_REVIEW_BYTES} 字节审查上限而被截断：${truncatedItems.slice(0, 6).join('；')}`,
             impact: '存在未完整送审的内容，服务端硬门禁禁止签发 PASS',
-            fix: '请将大产物拆分为更小的任务节点或精简冗余内容后重跑复审',
+            fix: '请切换到支持完整材料的 Codex CLI 审查渠道后重新审查，或调整计划中的总送审体量',
           },
         ],
         non_blocking: [],
@@ -1318,69 +1471,57 @@ export function createFormationService({
       };
     }
 
-    const effectiveEffort = reasoningEffort || reviewChannel.reasoningEffort || env.CODEX_REVIEW_EFFORT || 'high';
-    const reviewTimeoutMs =
-      reviewChannel.type === 'openai-codex-cli' && (effectiveEffort === 'xhigh' || effectiveEffort === 'max')
-        ? REVIEW_TIMEOUT_HIGH_MS
-        : REVIEW_TIMEOUT_MS;
-
     let res;
     let sandboxMode = 'read-only';
-    const reviewTimer = setTimeout(() => {
-      reviewCtrl.abort(fail('ETIMEOUT', `formation_review exceeded ${reviewTimeoutMs}ms`));
-    }, reviewTimeoutMs);
-    try {
-      if (isCliReview) {
-        const bundle = await buildReviewBundle({
-          rootReal, paths, plan, manifest, entries, snapshotMap, state, precheckHits, spec, focus: reviewFocus,
-          signal: reviewCtrl.signal,
-        });
-        res = await codexImpl({
-          model: reviewRole.model,
-          system: WORKER_SYSTEM.review,
-          prompt: reviewPrompt,
-          cwd: bundle,
-          images: validatedImages,
-          reasoningEffort: effectiveEffort,
-          outputSchema: REVIEW_OUTPUT_SCHEMA,
-          signal: reviewCtrl.signal,
-          codexBin: reviewChannel.codexPath || env.CODEX_CLI_PATH,
-          onProgress,
-        });
-      } else if (isApiReview) {
-        if (validatedImages.length > 0) {
-          throw fail(
-            'EUNSUPPORTED',
-            `当前 Review 渠道 "${reviewRole.channel}" 为纯文本 OpenAI 兼容 API，不支持审图（images）；请切换为 openai-codex-cli 渠道或移除 images 参数。`
-          );
-        }
-        sandboxMode = 'zero-tool-api';
-        const { key } = await resolveChannelApiKey(reviewRole.channel, reviewChannel, env);
-        const schemaHint = `\n\n必须严格输出符合以下 JSON Schema 的单个 JSON 对象，不要附加 markdown 或说明：\n${JSON.stringify(REVIEW_OUTPUT_SCHEMA)}`;
-        res = await callOpenAICompatible({
-          channelId: reviewRole.channel,
-          model: reviewRole.model,
-          system: WORKER_SYSTEM.review,
-          prompt: reviewPrompt + schemaHint,
-          maxTokens: 8192,
-          signal: reviewCtrl.signal,
-          apiKey: key,
-          baseUrl: reviewChannel.baseUrl,
-          fetchImpl,
-        });
-        if (res.finishReason === 'length') {
-          throw fail('ETRUNCATED', 'API Review 输出达到 max_tokens (8192) 被截断，请精简审查包或拆分子任务后重试。');
-        }
-      } else if (reviewChannel.type === 'antigravity-native') {
+    reviewCtrl.signal.throwIfAborted();
+    if (isCliReview) {
+      const bundle = await buildReviewBundle({
+        rootReal, paths, plan, manifest, entries, snapshotMap, state, precheckHits, spec, focus: reviewFocus,
+        signal: reviewCtrl.signal,
+      });
+      res = await codexImpl({
+        model: reviewRole.model,
+        system: WORKER_SYSTEM.review,
+        prompt: reviewPrompt,
+        cwd: bundle,
+        images: validatedImages,
+        reasoningEffort: effectiveEffort,
+        outputSchema: REVIEW_OUTPUT_SCHEMA,
+        signal: reviewCtrl.signal,
+        codexBin: reviewChannel.codexPath || env.CODEX_CLI_PATH,
+        onProgress,
+      });
+    } else if (isApiReview) {
+      if (validatedImages.length > 0) {
         throw fail(
-          'ENATIVEHOST',
-          `Review 角色当前路由到 Antigravity 原生模型（${reviewRole.model}），无法由外部 MCP 进程直接调用；请在 Formation Settings 中将 Review 切换为 openai-codex-cli 或任意 OpenAI 兼容 API 渠道。`
+          'EUNSUPPORTED',
+          `当前 Review 渠道 "${reviewRole.channel}" 为纯文本 OpenAI 兼容 API，不支持审图（images）；请切换为 openai-codex-cli 渠道或移除 images 参数。`
         );
-      } else {
-        throw fail('EPROVIDER', `unsupported review channel type "${reviewChannel.type}"`);
       }
-    } finally {
-      clearTimeout(reviewTimer);
+      sandboxMode = 'zero-tool-api';
+      const { key } = await resolveChannelApiKey(reviewRole.channel, reviewChannel, env);
+      const schemaHint = `\n\n必须严格输出符合以下 JSON Schema 的单个 JSON 对象，不要附加 markdown 或说明：\n${JSON.stringify(REVIEW_OUTPUT_SCHEMA)}`;
+      res = await callOpenAICompatible({
+        channelId: reviewRole.channel,
+        model: reviewRole.model,
+        system: WORKER_SYSTEM.review,
+        prompt: reviewPrompt + schemaHint,
+        maxTokens: 8192,
+        signal: reviewCtrl.signal,
+        apiKey: key,
+        baseUrl: reviewChannel.baseUrl,
+        fetchImpl,
+      });
+      if (res.finishReason === 'length') {
+        throw fail('ETRUNCATED', 'API Review 输出达到 max_tokens (8192) 被截断，请切换审查渠道或调整总送审体量后重新审查。');
+      }
+    } else if (reviewChannel.type === 'antigravity-native') {
+      throw fail(
+        'ENATIVEHOST',
+        `Review 角色当前路由到 Antigravity 原生模型（${reviewRole.model}），无法由外部 MCP 进程直接调用；请在 Formation Settings 中将 Review 切换为 openai-codex-cli 或任意 OpenAI 兼容 API 渠道。`
+      );
+    } else {
+      throw fail('EPROVIDER', `unsupported review channel type "${reviewChannel.type}"`);
     }
 
     reviewCtrl.signal.throwIfAborted();
@@ -1579,7 +1720,8 @@ export function createFormationService({
     const lockKey = runLockKey(rootReal, targetRunId);
     const localOperation = inflight.get(lockKey);
     const inflightEntry = localOperation || (await readOperationLock(paths.runDir))?.alive || null;
-    const effectiveStage = effectiveRunStage(manifest, state, inflightEntry, active);
+    const effectiveStage = effectiveRunStage(manifest, state, inflightEntry, active,
+      enableSandbox && state?.plan?.tasks?.some((task) => task.role === 'code'));
     let review = null;
     if (['REVIEW_PASSED', 'REVIEW_BLOCKED', 'CLOSED'].includes(effectiveStage)) {
       review = await readBoundReview(paths, manifest, effectiveStage).catch(() => null);
@@ -1602,6 +1744,8 @@ export function createFormationService({
             role: roleById.get(id) || null,
             status: n.status,
             attempts: n.attempts,
+            blockReason: blockReasonFor(n),
+            verification: n.verification || null,
             outputs: (n.outputs || []).map((o) => o.path),
           }))
         : [],
@@ -1898,13 +2042,21 @@ export function createFormationService({
     const lockKey = runLockKey(rootReal, selectedRunId);
     const localOperation = inflight.get(lockKey);
     const inflightEntry = localOperation || (await readOperationLock(paths.runDir))?.alive || null;
-    const effectiveStage = effectiveRunStage(manifest, state, inflightEntry, active);
+    const effectiveStage = effectiveRunStage(manifest, state, inflightEntry, active,
+      enableSandbox && state?.plan?.tasks?.some((task) => task.role === 'code'));
     let review = null;
     if (['REVIEW_PASSED', 'REVIEW_BLOCKED', 'CLOSED'].includes(effectiveStage)) {
       review = await readBoundReview(paths, manifest, effectiveStage).catch(() => null);
     }
 
     const planTasks = Array.isArray(plan?.tasks) ? plan.tasks : [];
+    const hasCodeTask = planTasks.some((task) => task.role === 'code');
+    const exhaustedCode = exhaustedRunBudget(state, manifest.limits || DEFAULT_LIMITS, enableSandbox && hasCodeTask);
+    const unfinishedTasks = planTasks.filter((task) => state?.nodes?.[task.id]?.status !== 'completed');
+    const canSealBudget = Boolean(
+      exhaustedCode && enableSandbox && hasCodeTask && !manifest.budgetSealRejected && unfinishedTasks.length > 0 &&
+      (await Promise.all(unfinishedTasks.map((task) => hasSealableCheckpoint(paths.runDir, task)))).every(Boolean)
+    );
     const nodes = planTasks.map((t) => {
       const sn = state?.nodes?.[t.id] || {};
       const interrupted = sn.status === 'running' && !inflightEntry && effectiveStage === 'FAILED';
@@ -1918,6 +2070,10 @@ export function createFormationService({
         repairs: sn.repairs || 0,
         summary: sn.summary || '',
         error: interrupted ? { code: 'EINTERRUPTED', message: '执行进程中断，可继续执行。' } : sn.error || null,
+        diagnostics: sn.diagnostics || null,
+        blockReason: blockReasonFor(sn),
+        verification: sn.verification || null,
+        sandboxStats: sn.sandboxStats || null,
         outputs: (sn.outputs || []).map((o) => ({ path: o.path, bytes: o.bytes, sha256: o.sha256 })),
         declaredOutputs: (t.outputs || []).map((o) => o.path),
       };
@@ -1948,6 +2104,8 @@ export function createFormationService({
         maxReviewRepairs: MAX_REVIEW_REPAIRS,
         reviewProgress: inflightEntry?.reviewProgress || null,
         autoRepair: inflightEntry?.autoRepair || null,
+        budgetExhausted: Boolean(exhaustedCode),
+        canSealBudget,
         suggestedRepairs,
         allowedReportOutputs: manifest.allowedReportOutputs || [],
         allowedApplyTargets: manifest.allowedApplyTargets || [],
@@ -1967,8 +2125,12 @@ export function createFormationService({
       throw fail('EINVALIDARGS', `invalid taskId "${tid}"`);
     }
     const rel = normalizeRelPath(outputPath, 'outputPath');
+    const { data: state } = await readJsonSafe(paths.stateFile);
+    const node = state.nodes?.[tid];
+    const record = node?.status === 'completed' && node.outputs?.find((o) => o.path.toLowerCase() === rel.toLowerCase());
+    if (!record) throw fail('ENOTFOUND', 'artifact is not registered in a completed task');
     const taskRoot = path.join(paths.runDir, 'tasks', tid);
-    const target = path.join(taskRoot, ...rel.split('/'));
+    const target = path.join(taskRoot, normalizeRelPath(record.path, 'registered output path'));
     if (!inside(taskRoot, target)) {
       throw fail('EESCAPE', 'artifact path escapes task directory');
     }
@@ -2145,10 +2307,11 @@ export function createFormationService({
     const system = [
       '你是四阶段硬权限编队的任务规划助手。根据用户需求和工作区文件列表，生成一个严格合法的 JSON 计划草案。',
       '规则：',
-      '1. 只输出一个 JSON 对象，格式：{"plan":{"version":1,"name":string,"tasks":[{"id":string,"role":"code"|"write"|"research"|"figure","instruction":string,"dependsOn":[...],"inputs":[{"from":"workspace","path":string}|{"from":"task","task":string,"path":string}],"outputs":[{"path":string,"format":"text"|"json"|"python"|"svg","mustContain":[...]}]}]},"allowedReportOutputs":[string],"allowedApplyTargets":[string]}',
+      '1. 只输出一个 JSON 对象，格式：{"plan":{"version":1,"name":string,"tasks":[{"id":string,"role":"code"|"write"|"research"|"figure","instruction":string,"dependsOn":[...],"inputs":[{"from":"workspace","path":string}|{"from":"task","task":string,"path":string}],"outputs":[{"path":string,"format":"text"|"json"|"python"|"svg","mustContain":[...],"fromScratch":string,"presentationOnly":true}],"requireTest":boolean,"testCommand":{"command":"python"|"pytest","args":[string]}}]},"allowedReportOutputs":[string],"allowedApplyTargets":[string]}',
       '2. tasks 数量 1~6 个，id 仅小写字母开头含 a-z/0-9/-，不能包含 provider/model/limits 字段；plan.name 必须使用清晰可读的中文任务名（禁止纯英文缩写代号）。',
       '3. inputs 中 from="workspace" 的 path 必须是工作区里真实存在的文件；如工作区为空则 inputs 留空数组 []。',
-      '4. 不要解释，只输出合法 JSON。',
+      '4. 仿真、数据处理和代码验收任务可用 requireTest: true。已知验收入口时用 testCommand 锁定命令和参数。验收命令应在一次测试内生成并校验所有 fromScratch 文件，生成路径相对于 FORMATION_TEST_OUTPUT_DIR。',
+      '5. fromScratch、requireTest、testCommand、presentationOnly 均可省略。只有完全不参与本节点测试的展示性 Markdown 才标记 presentationOnly: true。运行参数、断言和配置须在验收前写好。只输出合法 JSON。',
     ].join('\n');
 
     const prompt = [
@@ -2197,7 +2360,7 @@ export function createFormationService({
     }
     const parsed = parseJsonObjectLoose(res.text);
     const activeRoles = buildRoleRoutes(activeSettings);
-    const validatedPlan = validatePlan(parsed.plan || parsed, DEFAULT_LIMITS, activeRoles);
+    const validatedPlan = validatePlan(parsed.plan || parsed, limitsForNewRuns, activeRoles);
     const allowedReportOutputs = Array.isArray(parsed.allowedReportOutputs)
       ? parsed.allowedReportOutputs.map((p, i) => normalizeRelPath(p, `allowedReportOutputs[${i}]`))
       : [];
@@ -2240,7 +2403,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'formation_plan_lock',
     description:
-      'Stage 1 (Opus Lead): Validate and lock a JSON DAG plan plus allowedReportOutputs and allowedApplyTargets whitelists. Writes SHA256 fingerprint and activates the PreToolUse hard permission guard.',
+      'Stage 1 (Opus Lead): Validate and lock a JSON DAG plan plus allowedReportOutputs and allowedApplyTargets whitelists. Writes SHA256 fingerprint and activates the PreToolUse hard permission guard. Returns optional, non-blocking planWarnings about overloaded code nodes and disjoint input/output directories.',
     inputSchema: {
       type: 'object',
       required: ['workspaceRoot', 'plan'],
@@ -2250,7 +2413,7 @@ const TOOL_DEFINITIONS = [
         plan: {
           type: 'object',
           description:
-            'Strict v1 DAG plan ({version:1, name, tasks:[...]}). `name` MUST be a clear, human-readable Chinese task title (e.g. "航电调度策略仿真对比（1图1表）"), never an opaque ASCII slug. No provider/model/limits allowed.',
+            'Strict v1 DAG plan ({version:1, name, tasks:[...]}). `name` MUST be a clear, human-readable Chinese task title. Code tasks can declare requireTest: true. An output with fromScratch names a file relative to FORMATION_TEST_OUTPUT_DIR and is collected by the host after a passing sandbox test. No provider/model/limits allowed.',
         },
         allowedReportOutputs: {
           type: 'array',
@@ -2262,7 +2425,7 @@ const TOOL_DEFINITIONS = [
           items: { type: 'string' },
           description: 'Relative business source paths allowed for formation_apply AFTER Review passes.',
         },
-        specPath: { type: 'string', description: 'Optional relative path to _work/spec_*.md.' },
+        specPath: { type: 'string', description: 'Optional workspace-relative path to a regular file up to 256 KiB, without symlinks.' },
       },
     },
   },
@@ -2299,6 +2462,14 @@ const TOOL_DEFINITIONS = [
         focus: { type: 'string', description: 'Optional review focus for automatic re-review.' },
         images: { type: 'array', items: { type: 'string' }, description: 'Optional workspace-relative images for automatic Codex review.' },
         reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] },
+        approveBlocked: { type: 'boolean', default: false, description: 'Explicitly approve one attempt for blocked Stage 2 nodes.' },
+        guidance: {
+          description: 'Optional human guidance (string for all resumed tasks, or object mapping taskId -> string) injected on resume without consuming reviewRepairs.',
+          oneOf: [
+            { type: 'string' },
+            { type: 'object', additionalProperties: { type: 'string' } },
+          ],
+        },
         repairTasks: {
           type: 'array',
           description: 'Optional (REVIEW_BLOCKED only, up to three repair rounds per run): targeted nodes to re-run with review feedback.',
@@ -2514,8 +2685,7 @@ const TOOL_DEFINITIONS = [
   },
 ];
 
-function startStdioServer() {
-  const svc = createFormationService();
+export function startStdioServer({ svc = createFormationService(), input = process.stdin, output = process.stdout } = {}) {
   let useContentLength = false;
   let buffer = Buffer.alloc(0);
 
@@ -2523,9 +2693,9 @@ function startStdioServer() {
     const json = JSON.stringify(msg);
     if (useContentLength) {
       const bytes = Buffer.byteLength(json, 'utf8');
-      process.stdout.write(`Content-Length: ${bytes}\r\n\r\n${json}`);
+      output.write(`Content-Length: ${bytes}\r\n\r\n${json}`);
     } else {
-      process.stdout.write(json + '\n');
+      output.write(json + '\n');
     }
   };
 
@@ -2649,6 +2819,8 @@ function startStdioServer() {
       }
     } catch (e) {
       if (method === 'tools/call' && !isNotification) {
+        const failure = { ok: false, error: { code: e.code || 'EUNKNOWN', message: String(e.message || e) },
+          ...(e.blockers && { blockers: e.blockers }) };
         send({
           jsonrpc: '2.0',
           id,
@@ -2657,12 +2829,13 @@ function startStdioServer() {
               {
                 type: 'text',
                 text: JSON.stringify(
-                  { ok: false, error: { code: e.code || 'EUNKNOWN', message: String(e.message || e) } },
+                  failure,
                   null,
                   2
                 ),
               },
             ],
+            ...(e.blockers && { structuredContent: failure }),
             isError: true,
           },
         });
@@ -2717,7 +2890,7 @@ function startStdioServer() {
     }
   };
 
-  process.stdin.on('data', (chunk) => {
+  input.on('data', (chunk) => {
     buffer = Buffer.concat([buffer, chunk]);
     drain();
   });

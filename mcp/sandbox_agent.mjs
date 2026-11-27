@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { applySearchReplaceEdits, atomicWriteFile, inside, normalizeRelPath, validateOutput } from './core.mjs';
+import { applySearchReplaceEdits, atomicWriteFile, BUDGET_EXHAUSTED, DEFAULT_LIMITS, inside, normalizeRelPath, validateOutput } from './core.mjs';
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BUILTIN_KIT_DIRS = [
@@ -14,15 +14,32 @@ const BUILTIN_KIT_DIRS = [
 ];
 
 const MAX_ROUNDS = 50;
+const COMPACT_TRIGGER_RATIO = 0.85;
+const COMPACT_TARGET_RATIO = 0.55;
 const MAX_TOOL_TEXT = 12000;
+const MAX_BATCH_READ_FILES = 8;
+const MAX_BATCH_WRITE_FILES = 8;
+const MAX_READ_LINES = 400;
+const MAX_SEARCH_FILES = 500;
+const MAX_SEARCH_ENTRIES = 2000;
+const MAX_SEARCH_BYTES = 8 * 1024 * 1024;
+const FINAL_OUTPUT_NUDGE_ROUND = 35;
+const OUTPUT_NUDGE_ROUNDS = new Set([15, 25, FINAL_OUTPUT_NUDGE_ROUND]);
+const OUTPUT_NUDGE_GAP = 12;
+const MAX_STALLED_ROUNDS = 24;
+const MAX_INACTIVE_ROUNDS = 6;
+const MAX_SCRATCH_FILES_REPORTED = 30;
 const COMPACTED_TOOL_OUTPUT = JSON.stringify({
   compacted: true,
   note: 'Earlier tool output omitted to save context. Do NOT re-read files you already read or edited unless a specific test/error line requires it.',
 });
 const TEST_DIR = '.sandbox-tests';
+const BATCH_DIR = `${TEST_DIR}/.runs`;
 const CHECKPOINT_FILE = '.sandbox_checkpoint.json';
+const CHECKPOINT_VERSION = 2;
 const INPUTS_FILE = '.sandbox_inputs.json';
 const SKIP = new Set(['.git', '.formation', 'node_modules', '__pycache__', '.sandbox_evidence.json', CHECKPOINT_FILE, INPUTS_FILE]);
+const SCRATCH_SKIP_DIRS = new Set(['__pycache__', '.pytest_cache', '.matplotlib', 'fontconfig', '.cache']);
 const WIN = process.platform === 'win32';
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -32,17 +49,34 @@ const schema = (name, description, properties, required = []) => ({
 });
 const string = { type: 'string' };
 const line = { type: 'integer', minimum: 1 };
+const requestedRange = { path: string, start_line: line, end_line: line };
+const edit = { old_text: string, new_text: string };
+const object = (properties, required) => ({ type: 'object', properties, required, additionalProperties: false });
 const TOOLS = [
   schema('list_files', 'List entries in a sandbox directory.', { dir: string }),
-  schema('read_file', 'Read bounded UTF-8 text, with an optional inclusive line range.', {
-    path: string, start_line: line, end_line: line,
-  }, ['path']),
+  schema('search_files', 'Find literal, case-sensitive text or symbols in a sandbox directory.', {
+    query: string, dir: string, max_matches: { ...line, maximum: 80 },
+  }, ['query']),
+  schema('read_file', 'Read bounded UTF-8 text, with an optional inclusive line range.', requestedRange, ['path']),
+  schema('read_files', 'Read up to 8 UTF-8 files under a shared text limit. Each item may specify an inclusive line range.', {
+    paths: { type: 'array', items: { anyOf: [string, object(requestedRange, ['path'])] }, minItems: 1, maxItems: MAX_BATCH_READ_FILES },
+    max_lines_per_file: { ...line, maximum: MAX_READ_LINES },
+  }, ['paths']),
   schema('write_file', `Write a declared output or a temporary test file under ${TEST_DIR}/.`, {
     path: string, content: string,
   }, ['path', 'content']),
   schema('edit_file', 'Replace one unique exact match in a declared output.', {
     path: string, old_text: string, new_text: string,
   }, ['path', 'old_text', 'new_text']),
+  schema('write_files', 'Batch writes and exact edits. Each path may occur once and uses either content or a list of edits.', {
+    files: { type: 'array', minItems: 1, maxItems: MAX_BATCH_WRITE_FILES, items: { anyOf: [
+      object({ path: string, content: string }, ['path', 'content']),
+      object({ path: string, edits: { type: 'array', minItems: 1, maxItems: 16, items: object(edit, Object.keys(edit)) } }, ['path', 'edits']),
+    ] } },
+  }, ['files']),
+  schema('promote_artifact', `Copy a generated UTF-8 text file from ${TEST_DIR}/ directly into a declared output path without printing it to stdout.`, {
+    from_path: string, to_path: string,
+  }, ['from_path', 'to_path']),
   schema('run_test', 'Run python SCRIPT, python -m MODULE, python -c CODE, or pytest in the sandbox.', {
     command: { type: 'string', enum: ['python', 'pytest'] },
     args: { type: 'array', items: string },
@@ -52,7 +86,74 @@ const TOOLS = [
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const clipped = (text) => text.length <= MAX_TOOL_TEXT ? text : text.slice(0, MAX_TOOL_TEXT) + '\n...[truncated]';
 
-function compactMessages(messages, maxBytes) {
+function describeInput(input, rel, bytes) {
+  const prefix = `${input} -> ${rel}`;
+  let text;
+  try {
+    text = utf8.decode(bytes);
+  } catch {
+    return `${prefix} (${bytes.length} bytes, non-UTF-8)`;
+  }
+  const lines = (text.match(/\r\n|[\r\n]/g)?.length ?? 0) + Number(text.length > 0 && !/[\r\n]$/.test(text));
+  const size = `${prefix} (${lines} lines, ${bytes.length} bytes)`;
+  if (!/\.py$/i.test(rel)) return size;
+  const symbols = [];
+  const declarations = /^(class|(?:async[ \t]+)?def)[ \t]+([\p{ID_Start}_][\p{ID_Continue}_]*)/gmu;
+  for (const [, kind, name] of text.replace(/^\uFEFF/, '').matchAll(declarations)) {
+    symbols.push(`${kind === 'class' ? 'class' : 'def'} ${name.length > 24 ? name.slice(0, 24) + '…' : name}`);
+    if (symbols.length === 12) break;
+  }
+  return symbols.length ? `${size}: ${symbols.join(', ')}` : size;
+}
+
+function sandboxMessages(planName, task, inputIndex, notes = []) {
+  const mapped = task.outputs.some((output) => output.fromScratch !== undefined);
+  const requiresTest = mapped || task.requireTest || task.testCommand;
+  return [
+    { role: 'system', content: [
+      `Implement the task using these tools. Edit declared outputs ONLY via write_file/edit_file/promote_artifact. Put disposable tests and script-generated outputs under ${TEST_DIR}/.`,
+      `SANDBOX RULES (strict): (1) Python executed via run_test may ONLY write files inside ${TEST_DIR}/ (never write declared outputs to "." from Python). (2) To deliver large CSV/JSON/MD/text files generated by Python under ${TEST_DIR}/, call promote_artifact(from_path, to_path) directly—NEVER print large files to stdout and transcribe them with write_file. (3) subprocess, os.system, and network calls are disabled in run_test—invoke target scripts directly as run_test(command="python", args=["script.py", "--out-dir", "${TEST_DIR}/out"]).`,
+      `BUILTIN READ-ONLY KITS (already on sys.path, do NOT inspect their source):`,
+      `- metrics_kit: round_half_up(v, digits=1)->str, round_float(v, digits=1)->float, pct_change(base, curr, digits=1)->dict, summarize_series(vals, digits=2)->dict, check_threshold(v, limit, op="<=", pass_label="达标", fail_label="未达标")->dict, save_metrics_json(path, data)->Path`,
+      `- plot_kit: OKABE_ITO, LINE_STYLES, MARKERS, setup_sci_style(base_size=10.5), create_figure(width_cm=15.0, height_cm=6.8, nrows=1, ncols=1), style_axes(ax, xlabel="", ylabel="", panel_label="", grid=True), save_figure(fig, out_dir, stem, dpi=600)->(png, pdf)`,
+      `- docx_kit: open_template_doc(path), create_report_doc(header_left="", header_right="", margin_cm=2.5), add_title(doc, text), add_heading_cn(doc, text, level=1), add_body(doc, text), replace_paragraph_preserve_style(p, text), add_equation(doc, expr, eq_num=1, note_symbols=None), add_figure(doc, img_path, caption, width_cm=15.0, seq_num=1, note=None), add_three_line_table(doc, headers, rows, caption, col_widths_cm=None, total_width_cm=16.0, seq_num=1, note=None, col_aligns=None), add_markdown_body(doc, md, on_fig=None, on_table=None), round_half_up(v, digits=1)`,
+      `Use the COPIED INPUTS index or search_files to locate relevant code. Prefer read_files for up to 8 independent paths or line ranges. Batch writes and exact edits with write_files. Put all test inputs in their final form before the combined verification test. The host stores presentationOnly Markdown outside the test directory. Stop once all declared outputs and required tests pass.`,
+    ].join('\n') },
+    { role: 'user', content: [
+      `PLAN: ${planName}\nTASK: ${task.id}\n${task.instruction}`,
+      `COPIED INPUTS:\n${inputIndex.join('\n')}`,
+      `REQUIRED OUTPUTS:\n${JSON.stringify(task.outputs)}`,
+      requiresTest && 'Host acceptance requires a passing run_test for the current executable revision.',
+      mapped && 'Outputs with fromScratch are collected automatically after a passing run_test. Write each mapped source relative to os.environ["FORMATION_TEST_OUTPUT_DIR"]. Each test starts with an empty output directory. Do not write or promote mapped outputs yourself.',
+      task.testCommand && `Run the locked acceptance command exactly: ${JSON.stringify(task.testCommand)}.`,
+      ...notes,
+    ].filter(Boolean).join('\n\n') },
+  ];
+}
+
+function sandboxRequest(model, messages, maxTokens) {
+  return { model, messages, tools: TOOLS, tool_choice: 'auto', max_tokens: maxTokens };
+}
+
+function lineRange({ start_line: start = 1, end_line: end = start + MAX_READ_LINES - 1 }, maxLines = MAX_READ_LINES) {
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start) {
+    throw new Error('Invalid inclusive line range');
+  }
+  return [start, Math.min(end, start + maxLines - 1)];
+}
+
+export function estimateSandboxInputBytes(planName, task, parts, limits, model) {
+  const index = [];
+  for (const { label, bytes, text } of parts) {
+    const rel = label.replace(/^(?:workspace:|task:[a-z][a-z0-9-]*:)/, '');
+    if (rel.split('/').some((part) => SKIP.has(part.toLowerCase()))) continue;
+    const output = task.outputs.find(({ path: name }) => name.toLowerCase() === rel.toLowerCase());
+    index.push(describeInput(label, output?.path || rel, bytes ?? Buffer.from(text, 'utf8')));
+  }
+  return Buffer.byteLength(JSON.stringify(sandboxRequest(model, sandboxMessages(planName, task, index), limits.maxOutputTokensPerCall)));
+}
+
+export function compactMessages(messages, maxBytes) {
   let protectedStart = Math.max(2, messages.length - 6);
   // A parallel tool batch can span more than six messages. Keep its current reasoning too.
   let last = messages.length - 1;
@@ -119,6 +220,10 @@ function compactMessages(messages, maxBytes) {
 
 function relPath(raw) {
   const rel = normalizeRelPath(raw, 'sandbox path');
+  const lower = rel.toLowerCase();
+  if (lower === BATCH_DIR || lower.startsWith(BATCH_DIR + '/')) {
+    throw new Error('Test batch paths are managed by the host');
+  }
   if (rel.split('/').some((part) => SKIP.has(part.toLowerCase()) || /[<>|"*?\x7f]/u.test(part))) {
     throw new Error(`Unavailable sandbox path: ${rel}`);
   }
@@ -157,7 +262,7 @@ async function checkedPath(root, rel, { makeDirs = false, kind = 'file', missing
 // Audit normal Python file operations and keep writes in the test scratch area.
 // CPython audit hooks are defense in depth, not an OS sandbox for hostile code.
 const TEST_BOOTSTRAP = String.raw`
-import os, runpy, site, sys, sysconfig
+import os, runpy, site, stat, sys, sysconfig
 
 if os.name == "nt":
     import _winapi, msvcrt
@@ -168,7 +273,8 @@ if os.name == "nt":
     _winapi.CreateProcess = deny_process
 
 root = os.path.normcase(os.path.realpath(os.getcwd()))
-scratch = os.path.normcase(os.path.join(root, ".sandbox-tests"))
+scratch = os.path.normcase(os.path.join(root, os.environ["FORMATION_TEST_OUTPUT_DIR"]))
+batches = os.path.normcase(os.path.join(root, ".sandbox-tests", ".runs"))
 user_site = site.getusersitepackages()
 extra_sites = [user_site] if isinstance(user_site, str) and os.path.isdir(user_site) else []
 runtime = tuple(set(os.path.realpath(p) for p in sys.path + [
@@ -210,18 +316,48 @@ def within(base, candidate):
     except ValueError:
         return False
 
+devnull_paths = {os.path.normcase(os.devnull), os.path.normcase(os.path.realpath(os.devnull))}
+if os.name == "nt":
+    devnull_paths.update({os.path.normcase(r"\\.\nul"), "nul"})
+
 def require(item, write=False):
     if isinstance(item, int) and not write:
         return
     name = os.fsdecode(item)
-    if name == os.devnull:
+    if name == os.devnull or os.path.normcase(name) in devnull_paths:
         return
+    lexical = os.path.normcase(os.path.abspath(name))
     candidate = os.path.normcase(os.path.realpath(name))
-    if write and within(scratch, candidate):
+    if candidate in devnull_paths:
         return
-    if not write and any(within(base, candidate) for base in read_roots):
+    if write and within(scratch, lexical) and within(scratch, candidate) and (
+        not within(batches, candidate) or within(batches, scratch)
+    ):
+        try:
+            target = os.lstat(candidate)
+        except FileNotFoundError:
+            return
+        if stat.S_ISREG(target.st_mode) and target.st_nlink != 1:
+            raise PermissionError("sandbox write denied for linked file: " + candidate)
+        return
+    if not write and any(within(base, candidate) for base in read_roots) and (
+        not within(batches, candidate) or within(scratch, candidate) and within(batches, scratch)
+    ):
         return
     raise PermissionError(f"sandbox {'write' if write else 'read'} denied for path outside permitted directories: {candidate}")
+
+# Some audit events omit the directory descriptor used to resolve a relative path.
+def reject_dir_fd(*fds):
+    if any(fd not in (None, -1) for fd in fds):
+        raise PermissionError("operation disabled in tests: dir_fd")
+
+native_open = os.open
+def guarded_open(path, flags, mode=0o777, *, dir_fd=None):
+    reject_dir_fd(dir_fd)
+    return native_open(path, flags, mode)
+os.open = guarded_open
+
+mutation_dir_fd = {"os.mkdir": 2, "os.remove": 1, "os.rmdir": 1, "os.chmod": 2, "os.utime": 3, "os.chown": 3}
 
 def audit(event, args):
     if event == "open":
@@ -230,8 +366,11 @@ def audit(event, args):
         require(fd, bool(write))
     elif event in {"os.mkdir", "os.remove", "os.rmdir", "os.chmod", "os.utime", "os.truncate",
                    "os.chown", "os.setxattr", "os.removexattr", "os.chflags"}:
+        if event in mutation_dir_fd:
+            reject_dir_fd(*args[mutation_dir_fd[event]:mutation_dir_fd[event]+1])
         require(args[0], True)
     elif event == "os.rename":
+        reject_dir_fd(*args[2:])
         require(args[0], True)
         require(args[1], True)
     elif event in {"os.chdir", "os.listdir", "os.scandir"} and args[0] is not None:
@@ -256,7 +395,7 @@ sys.stderr.reconfigure(encoding="utf-8")
 sys.path[:0] = [root, *kit_dirs, *extra_sites, sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]
 mode, *argv = sys.argv[1:]
 if mode == "pytest":
-    sys.argv = ["pytest", "-o", "cache_dir=.sandbox-tests/.pytest_cache", *argv]
+    sys.argv = ["pytest", "-o", "cache_dir=" + os.path.join(scratch, ".pytest_cache"), *argv]
     runpy.run_module("pytest", run_name="__main__", alter_sys=True)
 elif argv[0] == "-m":
     sys.argv = argv[1:]
@@ -282,7 +421,7 @@ async function findPython(sandboxDir) {
   throw new Error('Python executable not found on PATH');
 }
 
-async function runTest(sandboxDir, command, args, signal) {
+async function runTest(sandboxDir, command, args, signal, scratchRel, python, timeoutMs) {
   if (!['python', 'pytest'].includes(command) || !Array.isArray(args) || args.length > 32 ||
       args.some((arg) => typeof arg !== 'string' || arg.length > 1024 || arg.includes('\0'))) {
     throw new Error('Only python and pytest with a bounded string argument array are allowed');
@@ -297,7 +436,7 @@ async function runTest(sandboxDir, command, args, signal) {
       await checkedPath(sandboxDir, relPath(args[0]));
     }
   }
-  const scratch = await checkedPath(sandboxDir, TEST_DIR, { kind: 'dir', makeDirs: true });
+  const scratch = await checkedPath(sandboxDir, scratchRel, { kind: 'dir', makeDirs: true });
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     /^(path|systemroot|windir|systemdrive|pathext|lang|lc_all|appdata|localappdata|userprofile|homedrive|homepath)$/i.test(name)));
   Object.assign(env, {
@@ -305,14 +444,20 @@ async function runTest(sandboxDir, command, args, signal) {
     MPLBACKEND: 'Agg', MPLCONFIGDIR: scratch, XDG_CACHE_HOME: scratch, FONTCONFIG_CACHE: scratch,
     TMP: scratch, TEMP: scratch, TMPDIR: scratch,
     FORMATION_KIT_DIRS: BUILTIN_KIT_DIRS.join(path.delimiter),
+    FORMATION_TEST_OUTPUT_DIR: scratchRel,
   });
-  const python = await findPython(sandboxDir);
   signal?.throwIfAborted();
   return new Promise((resolve) => {
-    const child = spawn(python, ['-I', '-S', '-B', '-X', 'utf8', '-c', TEST_BOOTSTRAP, command, ...args], {
-      cwd: sandboxDir, env, shell: false, windowsHide: true, detached: !WIN,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    let child;
+    try {
+      child = spawn(python, ['-I', '-S', '-B', '-X', 'utf8', '-c', TEST_BOOTSTRAP, command, ...args], {
+        cwd: sandboxDir, env, shell: false, windowsHide: true, detached: !WIN,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      resolve({ exitCode: null, stdout: '', stderr: error.message, environmentError: true });
+      return;
+    }
     const collect = (stream) => {
       const chunks = [];
       let size = 0;
@@ -328,6 +473,7 @@ async function runTest(sandboxDir, command, args, signal) {
     const stdout = collect(child.stdout);
     const stderr = collect(child.stderr);
     let failure = '';
+    let environmentError = false;
     let treeCleanup;
     const kill = (reason) => {
       if (failure) return;
@@ -335,12 +481,19 @@ async function runTest(sandboxDir, command, args, signal) {
       if (!child.pid) return;
       if (WIN) {
         treeCleanup = new Promise((done) => {
+          let settled = false;
+          const finish = () => { if (!settled) { settled = true; clearTimeout(killTimer); done(); } };
           const taskkill = path.join(process.env.SystemRoot || 'C:/Windows', 'System32', 'taskkill.exe');
           const killer = spawn(taskkill, ['/T', '/F', '/PID', String(child.pid)], {
             shell: false, windowsHide: true, stdio: 'ignore',
           });
-          killer.once('error', () => { child.kill(); done(); });
-          killer.once('exit', (code) => { if (code !== 0) child.kill(); done(); });
+          const killTimer = setTimeout(() => {
+            try { killer.kill(); } catch {}
+            try { child.kill(); } catch {}
+            finish();
+          }, 5000);
+          killer.once('error', () => { try { child.kill(); } catch {} finish(); });
+          killer.once('exit', (code) => { if (code !== 0) { try { child.kill(); } catch {} } finish(); });
         });
       } else {
         try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
@@ -349,20 +502,118 @@ async function runTest(sandboxDir, command, args, signal) {
     const onAbort = () => kill('Test cancelled');
     signal?.addEventListener('abort', onAbort, { once: true });
     if (signal?.aborted) onAbort();
-    const timer = setTimeout(() => kill('Test timed out after 60 seconds'), 60000);
-    child.on('error', (error) => { failure ||= error.message; });
+    const timer = setTimeout(() => kill(`Test timed out after ${timeoutMs} ms`), timeoutMs);
+    child.on('error', (error) => { failure ||= error.message; environmentError = true; });
     child.on('close', async (exitCode) => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       await treeCleanup;
-      resolve({ exitCode, stdout: stdout(), stderr: [stderr(), failure].filter(Boolean).join('\n') });
+      resolve({ exitCode: failure ? null : exitCode, stdout: stdout(), stderr: [stderr(), failure].filter(Boolean).join('\n'),
+        ...(environmentError && { environmentError }),
+      });
     });
   });
 }
 
+async function scanTestArtifacts(sandboxDir, maxEntries = MAX_SCRATCH_FILES_REPORTED) {
+  const scratchRoot = await checkedPath(sandboxDir, TEST_DIR, { kind: 'dir' }).catch(() => null);
+  if (!scratchRoot) return [];
+  const found = [];
+  async function walk(absDir, relPrefix, depth) {
+    if (depth > 6 || found.length >= 200) return;
+    let entries;
+    try {
+      entries = await fs.readdir(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (found.length >= 200) break;
+      const lower = entry.name.toLowerCase();
+      if (entry.isSymbolicLink() || SKIP.has(lower) || lower === '.runs') continue;
+      if (entry.isDirectory()) {
+        if (SCRATCH_SKIP_DIRS.has(lower)) continue;
+        await walk(path.join(absDir, entry.name), `${relPrefix}/${entry.name}`, depth + 1);
+      } else if (entry.isFile() && !/\.py[co]$/i.test(lower)) {
+        const absFile = path.join(absDir, entry.name);
+        const st = await fs.lstat(absFile).catch(() => null);
+        if (!st?.isFile() || st.nlink !== 1) continue;
+        found.push({ path: `${relPrefix}/${entry.name}`, bytes: st.size, mtimeMs: st.mtimeMs });
+      }
+    }
+  }
+  await walk(scratchRoot, TEST_DIR, 0);
+  found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return found.slice(0, maxEntries).map(({ path: p, bytes }) => ({ path: p, bytes }));
+}
+
+function isSandboxDenialText(text) {
+  return /sandbox (?:write|read) denied|operation disabled in tests|Path is not a declared output|native module disabled in tests/i.test(String(text || ''));
+}
+
+function buildRuleBasedTriage({
+  earlyStopReason, verifiedCount, totalOutputs, scratchFiles, lastTestPassed,
+  lastTestError, totalRoundsUsed, recentActions, repeatedFailure,
+}) {
+  if (earlyStopReason === 'repeated_failure') {
+    return {
+      verdict: 'STUCK_TEST_FAILURE',
+      reason: '同一版本连续三次遇到相同错误。',
+      suggestedAction: '请根据报错修改相关实现、输入或验收命令，再执行验证。',
+      handoff: repeatedFailure,
+      source: 'rule',
+    };
+  }
+  if (earlyStopReason === 'no_output_progress') {
+    return {
+      verdict: 'STUCK_PLAN_MISMATCH',
+      reason: `末次测试已通过，宿主验证进度停在 ${verifiedCount}/${totalOutputs}。`,
+      suggestedAction: `请核对声明输出与 ${TEST_DIR}/ 中的生成文件，明确应提交的文件及目标路径。`,
+      handoff: `请优先补齐声明产物。已有生成文件可用 promote_artifact 提交，其余请用 write_file 落盘。`,
+      source: 'rule',
+    };
+  }
+  if (['sandbox_denial', 'test_environment'].includes(earlyStopReason)) {
+    return {
+      verdict: 'STUCK_ENVIRONMENT',
+      reason: earlyStopReason === 'test_environment' ? 'Python 测试环境不可用。' : '测试连续触发沙箱读写或权限限制。',
+      suggestedAction: '请检查下方测试报错：若需交付 Python 生成的文件，请改为先写入 .sandbox-tests/ 再调用 promote_artifact；若涉及被禁用的系统调用，请调整实现方案或回 Stage 1 修改计划。',
+      handoff: `上次停在沙箱权限报错：${String(lastTestError || '').slice(0, 240)}。请勿直接向根目录写文件或调用 subprocess，改为写到 ${TEST_DIR}/ 后用 promote_artifact 提交声明输出。`,
+      source: 'rule',
+    };
+  }
+  if (earlyStopReason === 'stalled' && verifiedCount === 0 && scratchFiles.length) {
+    return {
+      verdict: 'STUCK_PLAN_MISMATCH',
+      reason: `累计已跑 ${totalRoundsUsed} 轮，根目录声明产物仍为 0/${totalOutputs}，但 ${TEST_DIR}/ 内已滞留 ${scratchFiles.length} 个文件，可能卡在数据落盘方式或脚本反复试错。`,
+      suggestedAction: `查看 ${TEST_DIR}/ 中是否已产出目标文件；如已生成，可在下方补充指导意见提醒模型直接调用 promote_artifact 提交，避免打印 stdout 手抄。`,
+      handoff: `${TEST_DIR}/ 已有 ${scratchFiles.length} 个文件（如 ${scratchFiles.slice(0, 5).map((f) => f.path).join(', ')}），请直接检查并用 promote_artifact(from_path, to_path) 提交到声明输出，不要重头重跑或打印手抄。`,
+      source: 'rule',
+    };
+  }
+  if (earlyStopReason === 'stalled') {
+    return {
+      verdict: 'STUCK_PLAN_MISMATCH',
+      reason: '连续多轮未增加已验证产物，也未推进测试验收。',
+      suggestedAction: '请查看最后一次测试报错，在下方填写补充指导意见后再继续，或结束并解锁后回 Stage 1 拆细/修订计划。',
+      handoff: `最近动作：${recentActions.slice(-6).join(', ')}。${lastTestError ? `末次报错：${lastTestError.slice(0, 240)}` : ''}`,
+      source: 'rule',
+    };
+  }
+  return {
+    verdict: 'PROGRESSING',
+    reason: `本段执行额度已用完，已验证 ${verifiedCount}/${totalOutputs} 份声明产物${lastTestPassed ? '，当前测试已通过' : ''}。`,
+    suggestedAction: '如确认方向无误，可直接点击「继续执行」收尾，也可补充指导意见加速收敛。',
+    handoff: `已保留 ${verifiedCount}/${totalOutputs} 份已验证产物，请接续完成剩余产物和验收。`,
+    source: 'rule',
+  };
+}
+
 export async function runSandboxTask({
-  task, planName, rootReal, runDir, parts = [], baseTexts, limits, endpoint, signal, onStep, repairFeedback,
-  isResume = false, reuseSandbox = isResume, inputsChanged = false, repairId,
+  task, planName, rootReal, runDir, parts = [], baseTexts, limits, endpoint, signal, onStep, inputDigest, getBudget, sealOnly,
+  executeTest = runTest,
+  repairFeedback, humanGuidance,
+  isResume = false, reuseSandbox = isResume, inputsChanged = false, repairId, retryBlocked = false,
 }) {
   const runReal = await fs.realpath(runDir);
   if (runReal === rootReal || !inside(rootReal, runReal) || !/^[a-z][a-z0-9-]{0,31}$/.test(task.id)) {
@@ -383,12 +634,27 @@ export async function runSandboxTask({
     if (rel.split('/')[0].toLowerCase() === TEST_DIR) throw new Error(`${TEST_DIR} is reserved for test files`);
     return [rel.toLowerCase(), o];
   }));
+  const mapped = new Map([...outputs].filter(([, output]) => output.fromScratch !== undefined)
+    .map(([key, output]) => [key, relPath(output.fromScratch)]));
+  const requiresTest = task.requireTest === true || mapped.size > 0 || Boolean(task.testCommand);
+  const presentation = new Set([...outputs].filter(([, output]) => output.presentationOnly).map(([key]) => key));
+  let presentationDir;
+  if (presentation.size) {
+    presentationDir = await checkedPath(runReal, `sandbox-presentation/${task.id}`, { kind: 'dir', makeDirs: true });
+    if (!reuseSandbox) {
+      await fs.rm(presentationDir, { recursive: true });
+      await fs.mkdir(presentationDir);
+    }
+  }
+  const outputRoot = (key) => presentation.has(key) ? presentationDir : sandboxDir;
+  const batchPattern = /^\.sandbox-tests\/\.runs\/test-[A-Za-z0-9]+$/;
+  const batchSource = (key, batch) => batchPattern.test(batch) ? `${batch}/${mapped.get(key)}` : null;
   const copied = new Map();
   const inputIndex = [];
   const readMetadata = async (name) => {
     try {
       const file = await checkedPath(sandboxDir, name);
-      if ((await fs.stat(file)).size <= 64 * 1024) {
+      if ((await fs.stat(file)).size <= 256 * 1024) {
         const data = JSON.parse(await fs.readFile(file, 'utf8'));
         if (data && typeof data === 'object' && !Array.isArray(data)) return data;
       }
@@ -398,13 +664,10 @@ export async function runSandboxTask({
     return null;
   };
   const priorInputs = previous && reuseSandbox ? await readMetadata(INPUTS_FILE) : null;
-  const savedCheckpoint = previous && reuseSandbox && !inputsChanged ? await readMetadata(CHECKPOINT_FILE) : null;
-  const checkpoint = savedCheckpoint?.repairId === repairId && (!repairFeedback || repairId)
-    ? savedCheckpoint : null;
+  const savedCheckpoint = previous && reuseSandbox ? await readMetadata(CHECKPOINT_FILE) : null;
   const clearCheckpoint = () => fs.unlink(path.join(sandboxDir, CHECKPOINT_FILE)).catch((e) => {
     if (e.code !== 'ENOENT') throw e;
   });
-  if (!checkpoint) await clearCheckpoint();
   for (const part of parts) {
     signal?.throwIfAborted();
     const match = /^(workspace:|task:[a-z][a-z0-9-]*:)(.+)$/s.exec(part.label);
@@ -413,6 +676,7 @@ export async function runSandboxTask({
     const inputRel = relPath(match[2]);
     if (inputRel.split('/')[0].toLowerCase() === TEST_DIR) throw new Error(`${TEST_DIR} is reserved for test files`);
     const key = inputRel.toLowerCase();
+    if (presentation.has(key)) throw new Error('A presentationOnly output cannot be a test input');
     const bytes = part.bytes ?? Buffer.from(part.text, 'utf8');
     const hash = digest(bytes);
     const prior = copied.get(key);
@@ -421,9 +685,29 @@ export async function runSandboxTask({
     if (!prior || match[1].startsWith('task:')) {
       copied.set(key, { hash, bytes: bytes.length, content: bytes, label: part.label, rel });
     }
-    inputIndex.push(`${part.label} -> ${rel}`);
+    inputIndex.push(describeInput(part.label, rel, bytes));
   }
   const refreshed = new Set();
+  const python = await findPython(sandboxDir).catch(() => null);
+  const pythonStat = python && await fs.stat(python).catch(() => null);
+  const testTimeoutMs = limits.testTimeoutMs ?? DEFAULT_LIMITS.testTimeoutMs;
+  const contractDigest = digest(JSON.stringify([task.id, task.role, task.instruction, task.outputs, requiresTest, repairId, repairFeedback]));
+  const inputs = inputDigest ?? digest(JSON.stringify(parts.map((p) => [p.label, digest(p.bytes ?? p.text)])));
+  const generationParts = [contractDigest, inputs, endpoint.baseUrl, endpoint.model, python, pythonStat?.mtimeMs, pythonStat?.size];
+  const generation = digest(JSON.stringify([...generationParts, task.testCommand, testTimeoutMs]));
+  const currentCheckpoint = savedCheckpoint?.version === CHECKPOINT_VERSION;
+  const sameGeneration = currentCheckpoint && savedCheckpoint.generation === generation;
+  const oldGeneration = currentCheckpoint && savedCheckpoint.generation === digest(JSON.stringify(generationParts));
+  const legacyCheckpoint = savedCheckpoint && savedCheckpoint.version === undefined && !inputsChanged &&
+    savedCheckpoint.repairId === repairId && (!repairFeedback || repairId);
+  const checkpoint = sameGeneration || oldGeneration || legacyCheckpoint ? savedCheckpoint : null;
+  if (previous && reuseSandbox && !sameGeneration && !oldGeneration && (inputsChanged || currentCheckpoint)) {
+    const scratch = await checkedPath(sandboxDir, TEST_DIR, { kind: 'dir' }).catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    if (scratch) await fs.rm(scratch, { recursive: true });
+  }
   for (const [key, input] of copied) {
     const dest = await checkedPath(sandboxDir, input.rel, { makeDirs: true, missing: true });
     const sameBase = priorInputs ? priorInputs[key] === input.hash : !inputsChanged;
@@ -448,7 +732,7 @@ export async function runSandboxTask({
     return copied.get(key) ?? (text === undefined ? null : { hash: digest(text), bytes: Buffer.byteLength(text) });
   };
   const touched = new Set();
-  const writtenUnchanged = new Map();
+  const touchedHashes = new Map();
   const preserved = [];
   let checkpointNote = '';
   if (previous && reuseSandbox) {
@@ -456,13 +740,28 @@ export async function runSandboxTask({
       signal?.throwIfAborted();
       if (refreshed.has(key)) continue;
       try {
-        const abs = await checkedPath(sandboxDir, output.path);
-        const baseline = baselineFor(key);
-        if (baseline && (await fs.stat(abs)).size === baseline.bytes && digest(await fs.readFile(abs)) === baseline.hash) {
-          if (checkpoint?.outputHashes?.[key] !== baseline.hash) continue;
-          writtenUnchanged.set(key, baseline.hash);
+        const candidate = mapped.has(key) ? batchSource(key, checkpoint?.verified?.[key]?.batch) : output.path;
+        if (!candidate) continue;
+        const abs = await checkedPath(outputRoot(key), candidate);
+        if ((await fs.stat(abs)).size > limits.maxArtifactBytes) continue;
+        const hash = digest(await fs.readFile(abs));
+        const recorded = checkpoint?.outputHashes?.[key];
+        if (mapped.has(key)) {
+          if (!sameGeneration || savedCheckpoint.testBinding?.batch !== savedCheckpoint.verified?.[key]?.batch ||
+              savedCheckpoint.testBinding?.mappedHashes?.[key] !== hash ||
+              savedCheckpoint.verified?.[key]?.sha256 !== hash ||
+              recorded !== hash) continue;
+        } else if (sameGeneration || oldGeneration) {
+          if (recorded !== hash) continue;
+        } else {
+          if (requiresTest) continue;
+          const input = copied.get(key);
+          const retainsBaseline = input?.label.startsWith('workspace:') && priorInputs?.[key] === input.hash;
+          if ((inputsChanged || currentCheckpoint) && !retainsBaseline) continue;
+          if (hash === baselineFor(key)?.hash && recorded !== hash) continue;
         }
         touched.add(key);
+        touchedHashes.set(key, hash);
         preserved.push(output.path);
       } catch (e) {
         if (e.code !== 'ENOENT') throw e;
@@ -470,324 +769,861 @@ export async function runSandboxTask({
     }
     if (checkpoint) {
       const cp = checkpoint;
+      const priorTotal = Number(cp.totalRoundsUsed) || Number(cp.roundsUsed) || 0;
+      const priorPauses = Number(cp.pauseCount) || 1;
+      const cpScratch = Array.isArray(cp.scratchFiles) ? cp.scratchFiles : [];
       const cpLines = [
-        `上次执行已推进 ${cp.roundsUsed ?? '?'} 轮，本次保留 ${preserved.length}/${outputs.size} 份声明产物。`,
+        `累计已推进 ${priorTotal} 轮（第 ${priorPauses} 次续跑），本次保留 ${preserved.length}/${outputs.size} 份声明产物。`,
+        typeof cp.triage?.handoff === 'string' && cp.triage.handoff ? `上次交接备忘：${cp.triage.handoff}` : '',
         typeof cp.lastTestSummary === 'string' && cp.lastTestSummary ? `最近一次测试结果：${cp.lastTestSummary}` : '',
+        typeof cp.lastTestError === 'string' && cp.lastTestError ? `最近一次测试报错摘要：${cp.lastTestError.slice(0, 400)}` : '',
+        cpScratch.length
+          ? `${TEST_DIR}/ 已有中间/生成文件（共 ${cpScratch.length} 个，可直接用 promote_artifact 提交到声明输出）：${cpScratch.slice(0, 12).map((f) => `${f.path} (${f.bytes}B)`).join(', ')}`
+          : '',
         Array.isArray(cp.recentActions) && cp.recentActions.length
-          ? `最近步骤：${cp.recentActions.filter((a) => typeof a === 'string').slice(-5).join(', ')}` : '',
+          ? `最近步骤：${cp.recentActions.filter((a) => typeof a === 'string').slice(-8).join(', ')}` : '',
         typeof cp.lastFeedback === 'string' && cp.lastFeedback ? `上次校验提示：${cp.lastFeedback}` : '',
       ].filter(Boolean);
       if (cpLines.length) checkpointNote = `RESUMED CHECKPOINT:\n${cpLines.join('\n')}`;
     }
   }
-  const messages = [
-    { role: 'system', content: [
-      `Implement the task using these tools. Edit declared outputs ONLY via write_file/edit_file. Put disposable tests under ${TEST_DIR}/.`,
-      `SANDBOX RULES (strict): (1) Python executed via run_test may ONLY write files inside ${TEST_DIR}/ (never write declared outputs to "." from Python; use write_file instead). (2) subprocess, os.system, and network calls are disabled in run_test—invoke target scripts directly as run_test(command="python", args=["script.py", "--out-dir", "${TEST_DIR}/out"]).`,
-      `BUILTIN READ-ONLY KITS (already on sys.path, do NOT inspect their source):`,
-      `- metrics_kit: round_half_up(v, digits=1)->str, round_float(v, digits=1)->float, pct_change(base, curr, digits=1)->dict, summarize_series(vals, digits=2)->dict, check_threshold(v, limit, op="<=", pass_label="达标", fail_label="未达标")->dict, save_metrics_json(path, data)->Path`,
-      `- plot_kit: OKABE_ITO, LINE_STYLES, MARKERS, setup_sci_style(base_size=10.5), create_figure(width_cm=15.0, height_cm=6.8, nrows=1, ncols=1), style_axes(ax, xlabel="", ylabel="", panel_label="", grid=True), save_figure(fig, out_dir, stem, dpi=600)->(png, pdf)`,
-      `- docx_kit: open_template_doc(path), create_report_doc(header_left="", header_right="", margin_cm=2.5), add_title(doc, text), add_heading_cn(doc, text, level=1), add_body(doc, text), replace_paragraph_preserve_style(p, text), add_equation(doc, expr, eq_num=1, note_symbols=None), add_figure(doc, img_path, caption, width_cm=15.0, seq_num=1, note=None), add_three_line_table(doc, headers, rows, caption, col_widths_cm=None, total_width_cm=16.0, seq_num=1, note=None, col_aligns=None), add_markdown_body(doc, md, on_fig=None, on_table=None), round_half_up(v, digits=1)`,
-      `Work efficiently in minimal rounds: batch independent reads/writes in one turn, write complete files in one write_file call, and run one combined verification test. Stop immediately once all declared outputs are written and core verification passes (exitCode=0); reply directly in plain text to submit.`,
-    ].join('\n') },
-    { role: 'user', content: [
-      `PLAN: ${planName}\nTASK: ${task.id}\n${task.instruction}`,
-      `COPIED INPUTS:\n${inputIndex.join('\n')}`,
-      `REQUIRED OUTPUTS:\n${JSON.stringify(task.outputs)}`,
+  const messages = sandboxMessages(planName, task, inputIndex, [
       preserved.length && `RESUMED SANDBOX PROGRESS: 以下输出文件已保留上次写入内容，请直接在此基础上继续检查、补全与测试，不要推倒重写。\n${preserved.join('\n')}`,
       checkpointNote,
+      humanGuidance && `HUMAN GUIDANCE (user direction for this resume):\n${humanGuidance}`,
       repairFeedback && `REVIEW REPAIR FEEDBACK:\n${repairFeedback}`,
-    ].filter(Boolean).join('\n\n') },
-  ];
-  const testLogs = [];
+  ]);
+  const testLogs = sameGeneration && Array.isArray(checkpoint.testLogs) ? checkpoint.testLogs.slice(-4) : [];
   const calls = [];
-  const testOutcomes = new Set();
-  const seenReads = new Set();
+  const seenListings = new Set();
+  const seenMatches = new Set();
+  const seenTestActions = new Set();
+  const seenReads = new Map();
   const readRanges = new Map();
+  const readIndex = () => [...readRanges].slice(-12).map(([key, intervals]) =>
+    `${key.slice(0, key.lastIndexOf('@'))} (${key.slice(-64, -56)}): ${intervals.slice(-4).map(([lo, hi]) => `${lo}-${hi}`).join(', ')}`);
+  const readText = async (rawPath, start, end, maxChars = MAX_TOOL_TEXT) => {
+    const rel = relPath(rawPath);
+    const key = rel.toLowerCase();
+    const batch = verified.get(key)?.batch;
+    if (mapped.has(key) && !batch) throw new Error('Mapped output has not been verified');
+    const abs = await checkedPath(outputRoot(key), batch ? batchSource(key, batch) : outputs.get(key)?.path || rel);
+    if ((await fs.stat(abs)).size > Math.max(limits.maxArtifactBytes, limits.maxInputBytesPerCall)) {
+      throw new Error('File is too large to read using sandbox tools');
+    }
+    const buf = await fs.readFile(abs);
+    const lines = utf8.decode(buf).split(/\r?\n/);
+    const last = Math.min(end, start + MAX_READ_LINES - 1, lines.length);
+    const fullText = lines.slice(start - 1, last).join('\n');
+    const text = fullText.length <= maxChars ? fullText : fullText.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/, '');
+    const truncated = text.length < fullText.length;
+    // A character cap can omit part of a line. Credit only complete lines to the shared range tracker.
+    const lastComplete = truncated
+      ? start - 1 + (text.match(/\n/g)?.length ?? 0) + Number(fullText[text.length] === '\n')
+      : last;
+    const fileKey = (WIN ? rel.toLowerCase() : rel) + '@' + digest(buf);
+    const intervals = readRanges.get(fileKey) || [];
+    let cursor = start;
+    for (const [from, to] of intervals) {
+      if (to < cursor) continue;
+      if (from > cursor || cursor > lastComplete) break;
+      cursor = to + 1;
+    }
+    const newLines = cursor <= lastComplete;
+    if (newLines) {
+      intervals.push([start, lastComplete]);
+      intervals.sort((a, b) => a[0] - b[0]);
+      const merged = [];
+      for (const iv of intervals) {
+        if (!merged.length || iv[0] > merged[merged.length - 1][1] + 1) merged.push([...iv]);
+        else merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], iv[1]);
+      }
+      readRanges.set(fileKey, merged);
+    }
+    const readKey = `read:${fileKey}:${lastComplete + 1}`;
+    const partialLength = truncated && fullText[text.length] !== '\n' ? text.length - (text.lastIndexOf('\n') + 1) : 0;
+    const newPartial = cursor <= lastComplete + 1 && partialLength > (seenReads.get(readKey) || 0);
+    if (newPartial) seenReads.set(readKey, partialLength);
+    const result = { path: rel, start_line: start, end_line: last, total_lines: lines.length, text };
+    if (truncated) result.truncated = true;
+    if (!newLines && !newPartial && last >= start) {
+      result.note = truncated
+        ? 'The visible portion of this range was already read earlier. Choose a narrower range or proceed.'
+        : 'All lines in this range were already read earlier. Do not re-read; proceed to edit, test, or finish.';
+    }
+    return { result, newRead: newLines || newPartial };
+  };
   const recentActions = [];
+  const toolCounts = Object.fromEntries(TOOLS.map(({ function: { name } }) => [name, 0]));
+  let totalToolCalls = 0;
+  let toolCallRounds = 0;
   const fetchImpl = endpoint.fetchImpl ?? globalThis.fetch;
   const url = `${endpoint.baseUrl.replace(/\/+$/, '')}/chat/completions`;
   let maxTokens = limits.maxOutputTokensPerCall;
-  const legacyResume = isResume && limits.maxCalls === 32;
+  const legacyResume = isResume && limits.maxCalls === 32 && limits.maxTotalInputBytes === 2 * 1024 * 1024 &&
+    limits.maxTotalReservedOutputTokens === 32 * DEFAULT_LIMITS.maxOutputTokensPerCall;
   const maxCalls = legacyResume ? Math.max(limits.maxCalls, MAX_ROUNDS) : limits.maxCalls;
   const maxTotalInputBytes = legacyResume ? Math.max(limits.maxTotalInputBytes, 16 * 1024 * 1024) : limits.maxTotalInputBytes;
-  const compactThreshold = Math.floor(limits.maxInputBytesPerCall * 0.85);
+  const compactThreshold = Math.floor(limits.maxInputBytesPerCall * COMPACT_TRIGGER_RATIO);
+  const compactTarget = Math.floor(limits.maxInputBytesPerCall * COMPACT_TARGET_RATIO);
   let inputTotal = 0;
-  let idleRounds = 0;
-  let lastTestPassed = false;
-  let lastNudgeRound = 0;
+  const priorTotal = Number(savedCheckpoint?.totalRoundsUsed) || Number(savedCheckpoint?.roundsUsed) || 0;
+  const priorInputBytes = Number(savedCheckpoint?.cumulativeInputBytes) || 0;
+  const priorPauses = Number(savedCheckpoint?.pauseCount) || 0;
+  let idleRounds = sameGeneration ? Number(checkpoint.idleRounds) || 0 : 0;
+  let inactiveRounds = sameGeneration && !retryBlocked ? Number(checkpoint.inactiveRounds) || 0 : 0;
+  let idleLimit = sameGeneration ? Number(checkpoint.idleLimit) || MAX_STALLED_ROUNDS : MAX_STALLED_ROUNDS;
+  if (retryBlocked) idleLimit = idleRounds + MAX_STALLED_ROUNDS;
+  let earlyStopReason = '';
+  let testBinding = sameGeneration && checkpoint.testBinding || null;
+  let lastTestPassed = Boolean(testBinding && checkpoint.lastTestPassed);
+  let everPassed = sameGeneration && checkpoint.everPassed === true;
+  let lastOutputProgressRound = 0;
+  let lastStallNudgeRound = -1;
   let lastFeedback;
+  let scratchFiles = [];
+  let triage;
+  let pauseCount = priorPauses;
+  const failures = new Map(sameGeneration ? Object.entries(checkpoint.failureFingerprints || {}).slice(-32) : []);
+  let consecutiveFailure = null;
+  let failureHint = '';
+  const seenOutputVersions = new Set();
+  const workHashes = new Map(sameGeneration || oldGeneration ? Object.entries(checkpoint.workHashes || {}) : []);
+  const verified = new Map();
+  const validationErrors = new Map();
+  async function readCandidate(rel, root = sandboxDir) {
+    const abs = await checkedPath(root, rel);
+    if ((await fs.stat(abs)).size > limits.maxArtifactBytes) throw new Error('output exceeds maxArtifactBytes');
+    const buf = await fs.readFile(abs);
+    if (buf.length > limits.maxArtifactBytes) throw new Error('output exceeds maxArtifactBytes');
+    return buf;
+  }
 
-  for (let round = 1; round <= MAX_ROUNDS; round++) {
-    let choice;
-    for (let retry = 0; ; retry++) {
-      signal?.throwIfAborted();
-      const request = { model: endpoint.model, messages, tools: TOOLS, tool_choice: 'auto', max_tokens: maxTokens };
-      let body = JSON.stringify(request);
-      if (Buffer.byteLength(body) > compactThreshold) {
-        const overhead = Buffer.byteLength(JSON.stringify({ ...request, messages: [] })) - 2;
-        compactMessages(messages, compactThreshold - overhead);
-        body = JSON.stringify(request);
-      }
-      const inputBytes = Buffer.byteLength(body);
-      if (inputBytes > limits.maxInputBytesPerCall) throw new Error(`Sandbox request exceeds maxInputBytesPerCall (${inputBytes} bytes)`);
-      if (calls.length >= maxCalls || inputTotal + inputBytes > maxTotalInputBytes) {
-        throw new Error('Sandbox request budget exhausted');
-      }
-      await onStep?.({ type: 'call-start', round, inputBytes, maxTokens });
-      signal?.throwIfAborted();
-      inputTotal += inputBytes;
-      const call = { round, inputBytes, maxTokens };
-      calls.push(call);
-      const timeout = AbortSignal.timeout(limits.callTimeoutMs);
-      const callSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-      let res, raw;
-      try {
-        res = await fetchImpl(url, {
-          method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${endpoint.apiKey}` },
-          body, signal: callSignal, redirect: 'error',
-        });
-        raw = await res.text();
-      } catch (e) {
-        signal?.throwIfAborted();
-        if (timeout.aborted) {
-          const error = new Error(`Sandbox model call exceeded callTimeoutMs (${limits.callTimeoutMs})`);
-          error.code = 'ETIMEOUT_CALL';
-          throw error;
-        }
-        throw e;
-      }
-      call.httpStatus = res.status;
-      if (res.ok) {
-        const payload = JSON.parse(raw);
-        choice = payload.choices?.[0];
-        if (!choice?.message) throw new Error('Sandbox model response is missing choices[0].message');
-        call.finishReason = choice.finish_reason;
-        call.usage = payload.usage;
-      }
-      await onStep?.({ type: 'call-end', ...call });
-      if (res.ok) break;
-      if (res.status === 400 && /max[ _-]?tokens/i.test(raw) && maxTokens > 1024 && retry < 8) {
-        maxTokens = Math.max(1024, Math.floor(maxTokens / 2));
-        continue;
-      }
-      if ((res.status === 429 || res.status >= 500) && retry < 2) {
-        const seconds = Number(res.headers?.get('retry-after'));
-        await delay(Math.min(2000, Math.max(250 * 2 ** retry, seconds * 1000 || 0)), undefined, { signal });
-        continue;
-      }
-      throw new Error(`Sandbox model HTTP ${res.status}: ${raw.slice(0, 500)}`);
-    }
+  async function validateCandidate(output, buf) {
+    const entry = await validateOutput(output, utf8.decode(buf), task.role, limits, true);
+    if (!entry.content.trim()) throw new Error('output is empty');
+    return entry;
+  }
 
-    const msg = choice.message;
-    const toolCalls = msg.tool_calls || [];
-    const assistant = { role: 'assistant', content: msg.content ?? null };
-    if (typeof msg.reasoning_content === 'string') assistant.reasoning_content = msg.reasoning_content;
-    if (toolCalls.length) assistant.tool_calls = toolCalls;
-    messages.push(assistant);
-    let progress = false;
-    let wroteThisRound = false;
-    for (const call of toolCalls) {
-      signal?.throwIfAborted();
-      let result;
-      try {
-        const name = call.function.name;
-        const args = JSON.parse(call.function.arguments);
-        if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Expected a tool argument object');
-        if (name === 'list_files') {
-          const dir = args.dir ? relPath(args.dir) : '';
-          const abs = await checkedPath(sandboxDir, dir, { kind: 'dir' });
-          const listing = (await fs.readdir(abs, { withFileTypes: true }))
-            .filter((entry) => !SKIP.has(entry.name.toLowerCase()) && (entry.isFile() || entry.isDirectory()))
-            .map((entry) => entry.name + (entry.isDirectory() ? '/' : ''));
-          result = { entries: clipped(listing.join('\n')) };
-          const readKey = `list:${dir}`;
-          if (!seenReads.has(readKey)) {
-            seenReads.add(readKey);
-            progress = true;
-          }
-        } else if (name === 'read_file') {
-          const relRead = relPath(args.path);
-          const abs = await checkedPath(sandboxDir, relRead);
-          const start = args.start_line ?? 1;
-          const end = args.end_line ?? start + 399;
-          if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start) {
-            throw new Error('Invalid inclusive line range');
-          }
-          if ((await fs.stat(abs)).size > Math.max(limits.maxArtifactBytes, limits.maxInputBytesPerCall)) {
-            throw new Error('File is too large to read using read_file');
-          }
-          const lines = utf8.decode(await fs.readFile(abs)).split(/\r?\n/);
-          const last = Math.min(end, start + 399, lines.length);
-          result = { start_line: start, end_line: last, total_lines: lines.length, text: clipped(lines.slice(start - 1, last).join('\n')) };
-          const fileKey = relRead.toLowerCase();
-          const readKey = `read:${fileKey}:${start}-${last}`;
-          const intervals = readRanges.get(fileKey) || [];
-          let uncovered = false;
-          let cursor = start;
-          for (const [s, e] of intervals) {
-            if (e < cursor) continue;
-            if (s > last) break;
-            if (s > cursor) { uncovered = true; break; }
-            cursor = Math.max(cursor, e + 1);
-            if (cursor > last) break;
-          }
-          if (cursor <= last) uncovered = true;
-          if (uncovered) {
-            intervals.push([start, last]);
-            intervals.sort((a, b) => a[0] - b[0]);
-            const merged = [];
-            for (const iv of intervals) {
-              if (!merged.length || iv[0] > merged[merged.length - 1][1] + 1) merged.push([...iv]);
-              else merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], iv[1]);
-            }
-            readRanges.set(fileKey, merged);
-            seenReads.add(readKey);
-            progress = true;
-          } else {
-            result.note = 'All lines in this range were already read earlier. Do not re-read; proceed to edit, test, or finish.';
-          }
-        } else if (name === 'write_file' || name === 'edit_file') {
-          const requested = relPath(args.path);
-          const key = requested.toLowerCase();
-          const output = outputs.get(key);
-          if (!output && (name !== 'write_file' || !requested.startsWith(TEST_DIR + '/'))) {
-            throw new Error('Path is not a declared output or a permitted temporary test file');
-          }
-          const rel = output?.path || requested;
-          const abs = await checkedPath(sandboxDir, rel, { makeDirs: name === 'write_file', missing: name === 'write_file' });
-          const before = await fs.readFile(abs).catch((e) => {
-            if (e.code !== 'ENOENT') throw e;
-            return null;
-          });
-          const content = name === 'write_file' ? args.content :
-            applySearchReplaceEdits(rel, utf8.decode(before), [args]);
-          if (typeof content !== 'string' || Buffer.byteLength(content) > limits.maxArtifactBytes) {
-            throw new Error('Expected text content within the artifact byte limit');
-          }
-          const updated = Buffer.from(content, 'utf8');
-          const changed = !before || !before.equals(updated);
-          if (changed) {
-            await atomicWriteFile(abs, updated);
-            wroteThisRound = true;
-            lastTestPassed = false;
-          }
-          if (output) {
-            touched.add(key);
-            const baseline = copied.get(key);
-            if (baseline?.bytes === updated.length && baseline.hash === digest(updated)) writtenUnchanged.set(key, baseline.hash);
-            else writtenUnchanged.delete(key);
-          }
-          progress ||= changed;
-          result = { path: rel, bytes: updated.length, changed };
-        } else if (name === 'run_test') {
-          const argsList = args.args ?? [];
-          result = await runTest(sandboxDir, args.command, argsList, signal);
-          testLogs.push({ command: args.command, args: argsList, ...result });
-          lastTestPassed = result.exitCode === 0;
-          const key = JSON.stringify([args.command, argsList, result.exitCode, result.stderr, result.stdout]);
-          progress ||= !testOutcomes.has(key);
-          testOutcomes.add(key);
-        } else {
-          throw new Error(`Unknown sandbox tool: ${name}`);
-        }
-      } catch (e) {
-        signal?.throwIfAborted();
-        result = { error: e.message };
-      }
-      const toolLabel = call.function?.name || 'unknown';
-      const detail = result.error ? 'err' : result.exitCode !== undefined ? `exit=${result.exitCode}` : (result.path || '');
-      recentActions.push(`r${round}:${toolLabel}${detail ? `(${detail})` : ''}`);
-      if (recentActions.length > 8) recentActions.shift();
-      await onStep?.({
-        type: 'tool-end', round, tool: call.function?.name, ok: !result.error,
-        ...(result.exitCode !== undefined && { exitCode: result.exitCode }),
-      });
-      if (call === toolCalls[toolCalls.length - 1] && touched.size === outputs.size && !wroteThisRound) {
-        const shouldNudge =
-          (lastTestPassed && round >= 2) ||
-          round >= 12 ||
-          round >= MAX_ROUNDS - 5;
-        if (shouldNudge && round - lastNudgeRound >= 2) {
-          lastNudgeRound = round;
-          result.host_hint = lastTestPassed
-            ? 'All declared output files are written and your latest test passed (exitCode=0). Stop calling tools and reply now with a brief plain-text summary to finish the task.'
-            : 'All declared output files already exist. Stop re-reading files; if needed run one final verification test, otherwise reply now in plain text (with no tool calls) to submit your work.';
-        }
-      }
-      messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
+  async function verifyOutput(key, batch) {
+    const output = outputs.get(key);
+    try {
+      const buf = await readCandidate(batch ? batchSource(key, batch) : output.path, outputRoot(key));
+      const sha256 = digest(buf);
+      if (sha256 !== touchedHashes.get(key)) throw new Error('output differs from the registered candidate');
+      if (verified.get(key)?.sha256 === sha256 && verified.get(key)?.batch === batch) return false;
+      const entry = await validateCandidate(output, buf);
+      validationErrors.delete(key);
+      verified.set(key, { entry, sha256, ...(batch && { batch }) });
+      return rememberOutputVersion(key, sha256);
+    } catch (error) {
+      verified.delete(key);
+      validationErrors.set(key, error.code === 'ENOENT' ? 'missing output' : error.message);
+      return false;
     }
-    if (!toolCalls.length) {
-      if (choice.finish_reason === 'stop') {
-        const files = new Map();
-        const diffSummary = [];
-        const problems = [];
-        let total = 0;
-        for (const [key, output] of outputs) {
-          try {
-            const abs = await checkedPath(sandboxDir, output.path);
-            if (!touched.has(key)) throw new Error('output was not written or edited');
-            if ((await fs.stat(abs)).size > limits.maxArtifactBytes) throw new Error('output exceeds maxArtifactBytes');
-            const buf = await fs.readFile(abs);
-            const entry = await validateOutput(output, utf8.decode(buf), task.role, limits, true);
-            if (!entry.content.trim()) throw new Error('output is empty');
-            total += entry.bytes;
-            const baseline = baselineFor(key);
-            const sha256 = digest(buf);
-            diffSummary.push({
-              path: output.path, change: !baseline ? 'added' : baseline.hash === sha256 ? 'unchanged' : 'modified',
-              beforeBytes: baseline?.bytes ?? 0, afterBytes: entry.bytes, beforeSha256: baseline?.hash ?? null, sha256,
-            });
-            files.set(key, entry);
-          } catch (e) {
-            problems.push(`${output.path}: ${e.code === 'ENOENT' ? 'missing output' : e.message}`);
-          }
+  }
+
+  function rememberOutputVersion(key, hash) {
+    const version = key + ':' + hash;
+    if (seenOutputVersions.has(version)) return false;
+    seenOutputVersions.add(version);
+    return true;
+  }
+
+  async function fileVersion(paths) {
+    const hashes = [];
+    for (const rel of [...paths].sort()) {
+      try {
+        const abs = await checkedPath(sandboxDir, rel);
+        const st = await fs.stat(abs);
+        if (st.size > Math.max(limits.maxArtifactBytes, limits.maxInputBytesPerCall)) throw new Error(`Test input is too large: ${rel}`);
+        hashes.push([rel, digest(await fs.readFile(abs))]);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        hashes.push([rel, null]);
+      }
+    }
+    return digest(JSON.stringify(hashes));
+  }
+
+  const declaredTestInputs = new Set([
+    ...[...copied.values()].map(({ rel }) => rel),
+    ...[...outputs].filter(([key]) => !mapped.has(key) && !presentation.has(key)).map(([, output]) => output.path),
+  ]);
+  async function testRevision() {
+    const versioned = new Set([...declaredTestInputs, ...workHashes.keys()]);
+    const dirs = [''];
+    let entries = 0;
+    for (const dir of dirs) {
+      signal?.throwIfAborted();
+      const abs = await checkedPath(sandboxDir, dir, { kind: 'dir' });
+      for await (const entry of await fs.opendir(abs)) {
+        if (++entries > MAX_SEARCH_ENTRIES) throw new Error('Too many sandbox entries to verify test inputs');
+        const rel = dir ? dir + '/' + entry.name : entry.name;
+        try { relPath(rel); } catch { continue; } // Host metadata and prior batches are unavailable to tests.
+        if (entry.isDirectory()) dirs.push(rel);
+        else versioned.add(rel);
+      }
+    }
+    return fileVersion(versioned);
+  }
+
+  function invalidateTest() {
+    lastTestPassed = false;
+    testBinding = null;
+    for (const key of mapped.keys()) {
+      touched.delete(key);
+      touchedHashes.delete(key);
+      verified.delete(key);
+      validationErrors.delete(key);
+    }
+  }
+
+  async function searchText({ query, dir, max_matches: maxMatches = 30 }) {
+    if (typeof query !== 'string' || !query.trim() || query.length > 200 || /[\r\n]/.test(query) ||
+        !Number.isSafeInteger(maxMatches) || maxMatches < 1 || maxMatches > 80) {
+      throw new Error('Expected a nonempty single-line query and max_matches from 1 to 80');
+    }
+    const prefix = dir ? relPath(dir) : '';
+    const root = await checkedPath(sandboxDir, prefix, { kind: 'dir' });
+    const dirs = [{ abs: root, rel: prefix }];
+    const matches = [];
+    let examined = 0;
+    let scanned = 0;
+    let bytes = 0;
+    let resultBytes = 0;
+    let truncated = false;
+    let newMatch = false;
+    const scan = async (abs, rel) => {
+      if (++scanned > MAX_SEARCH_FILES) return false;
+      const stat = await fs.lstat(abs);
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > limits.maxInputBytesPerCall) return true;
+      bytes += stat.size;
+      if (bytes > MAX_SEARCH_BYTES) return false;
+      const buf = await fs.readFile(abs);
+      if (buf.includes(0)) return true;
+      let lines;
+      try { lines = utf8.decode(buf).split(/\r?\n/); } catch { return true; }
+      let hash;
+      for (const [i, lineText] of lines.entries()) {
+        const col = lineText.indexOf(query);
+        if (col < 0) continue;
+        hash ??= digest(buf);
+        const start = Math.max(0, col - 60);
+        const match = { path: rel, line: i + 1, excerpt: lineText.slice(start, col + query.length + 60).replace(/[\uD800-\uDBFF]$/, '') };
+        resultBytes += Buffer.byteLength(JSON.stringify(match)) + 1;
+        if (resultBytes > MAX_TOOL_TEXT) return false;
+        matches.push(match);
+        const identity = `${rel}:${hash}:${i}`;
+        if (!seenMatches.has(identity)) {
+          seenMatches.add(identity);
+          newMatch = true;
         }
-        if (total > limits.maxTaskArtifactBytes) problems.push(`Output total ${total} exceeds maxTaskArtifactBytes`);
-        signal?.throwIfAborted();
-        if (!problems.length) {
-          await clearCheckpoint();
-          return { summary: String(msg.content ?? '').trim().slice(0, 400), files, testLogs, calls, diffSummary };
+        if (matches.length >= maxMatches) return false;
+      }
+      return true;
+    };
+    for (const { abs, rel } of dirs) {
+      signal?.throwIfAborted();
+      const directory = await fs.opendir(abs);
+      for await (const entry of directory) {
+        if (++examined > MAX_SEARCH_ENTRIES) { truncated = true; break; }
+        const next = rel ? rel + '/' + entry.name : entry.name;
+        try { relPath(next); } catch { continue; }
+        if (SCRATCH_SKIP_DIRS.has(entry.name.toLowerCase())) continue;
+        if (entry.isDirectory()) dirs.push({ abs: await checkedPath(sandboxDir, next, { kind: 'dir' }), rel: next });
+        if (entry.isFile()) {
+          const file = await checkedPath(sandboxDir, next).catch(() => null);
+          if (file && !await scan(file, next)) { truncated = true; break; }
         }
-        lastFeedback = problems.join('\n');
+      }
+      if (truncated) break;
+    }
+    for (const [key, candidate] of verified) {
+      if (truncated || (!candidate.batch && !presentation.has(key))) continue;
+      const { path: rel } = outputs.get(key);
+      if (prefix && !rel.startsWith(prefix + '/')) continue;
+      const abs = await checkedPath(outputRoot(key), candidate.batch ? batchSource(key, candidate.batch) : rel);
+      if (!await scan(abs, rel)) truncated = true;
+    }
+    return { result: { matches, truncated }, newMatch };
+  }
+
+  async function writeCandidates(items, round) {
+    const staged = [];
+    const keys = new Set();
+    for (const item of items) {
+      const requested = relPath(item.path);
+      const key = requested.toLowerCase();
+      const output = outputs.get(key);
+      const editing = Object.hasOwn(item, 'edits');
+      if (keys.has(key)) throw new Error(`Duplicate write target: ${requested}`);
+      keys.add(key);
+      if (mapped.has(key)) throw new Error('Mapped outputs are collected by the host from a passing test batch');
+      if (!output && (editing || !requested.startsWith(TEST_DIR + '/'))) {
+        throw new Error('Path is not a declared output or a permitted temporary test file');
+      }
+      const rel = output?.path || requested;
+      const root = outputRoot(key);
+      // Pre-validate without creating directories so a rejected batch leaves no empty directories behind.
+      let abs;
+      let stat = null;
+      if (editing) {
+        abs = await checkedPath(root, rel, { makeDirs: false, missing: false });
+        stat = await fs.lstat(abs);
       } else {
-        lastFeedback = `Model stopped with finish_reason=${choice.finish_reason}; continue with smaller tool calls.`;
+        const segments = rel.split('/');
+        const resolved = path.resolve(root, rel);
+        if (resolved === root || !inside(root, resolved)) throw new Error('Path escapes sandbox');
+        let cur = root;
+        for (const [i, seg] of segments.entries()) {
+          cur = path.join(cur, seg);
+          const expectedDir = i < segments.length - 1;
+          const st = await fs.lstat(cur).catch((e) => { if (e.code === 'ENOENT') return null; throw e; });
+          if (!st) break;
+          if (st.isSymbolicLink() || (expectedDir ? !st.isDirectory() : !st.isFile() || st.nlink !== 1)) {
+            throw new Error(`Expected an ordinary ${expectedDir ? 'directory' : 'file'} at ${rel}`);
+          }
+          if (!inside(root, await fs.realpath(cur))) throw new Error('Path escapes sandbox');
+          if (!expectedDir) stat = st;
+        }
+        abs = resolved;
       }
-      messages.push({ role: 'user', content: `Host validation requires another iteration:\n${lastFeedback}` });
+      if (stat?.size > limits.maxArtifactBytes) throw new Error('Existing file exceeds maxArtifactBytes');
+      const before = stat ? await fs.readFile(abs) : null;
+      if (editing && (Object.hasOwn(item, 'content') || !Array.isArray(item.edits) || item.edits.length < 1 || item.edits.length > 16)) {
+        throw new Error('Expected 1 to 16 exact edits and no content field');
+      }
+      const content = editing ? applySearchReplaceEdits(rel, utf8.decode(before), item.edits) : item.content;
+      if (typeof content !== 'string' || Buffer.byteLength(content) > limits.maxArtifactBytes) {
+        throw new Error('Expected text content within the artifact byte limit');
+      }
+      const updated = Buffer.from(content, 'utf8');
+      if (utf8.decode(updated) !== content) throw new Error('Expected well-formed UTF-8 text');
+      staged.push({ root, abs, before, updated, rel, key, output, editing, changed: !before?.equals(updated) });
     }
-    idleRounds = progress ? 0 : idleRounds + 1;
-    if (idleRounds >= 6) break;
+    if (items.length > 1) {
+      const keepsBatch = staged.every(({ key, changed }) => !changed || presentation.has(key));
+      const unchangedBytes = [...verified].reduce((sum, [key, candidate]) =>
+        sum + (!keys.has(key) && (keepsBatch || !candidate.batch) ? candidate.entry.bytes : 0), 0);
+      const stagedBytes = staged.reduce((sum, item) => sum + (item.output ? item.updated.length : 0), 0);
+      if (unchangedBytes + stagedBytes > limits.maxTaskArtifactBytes) throw new Error('Write batch exceeds maxTaskArtifactBytes');
+    }
+    const written = [];
+    try {
+      for (const item of staged) {
+        signal?.throwIfAborted();
+        if (!item.changed) continue;
+        item.abs = await checkedPath(item.root, item.rel, { makeDirs: !item.editing, missing: !item.editing });
+        await atomicWriteFile(item.abs, item.updated);
+        written.push(item);
+      }
+    } catch (error) {
+      for (const { abs, before } of written.reverse()) {
+        if (before) await atomicWriteFile(abs, before);
+        else await fs.unlink(abs);
+      }
+      throw error;
+    }
+    let progress = false;
+    let activity = false;
+    if (written.some(({ key }) => !presentation.has(key))) invalidateTest();
+    const files = [];
+    for (const { updated, rel, key, output, changed } of staged) {
+      const hash = digest(updated);
+      if (!presentation.has(key)) workHashes.set(rel, hash);
+      const file = { path: rel, bytes: updated.length, changed };
+      if (output) {
+        touched.add(key);
+        touchedHashes.set(key, hash);
+        const newVersion = await verifyOutput(key);
+        file.verified = verified.has(key);
+        if (!file.verified) file.validationError = validationErrors.get(key);
+        if (newVersion) {
+          progress = true;
+          lastOutputProgressRound = round;
+        }
+        const changedVersion = changed && rememberOutputVersion(key, hash);
+        activity ||= newVersion || changedVersion;
+      }
+      files.push(file);
+    }
+    return { files, progress, activity };
   }
-  const lastTest = testLogs.length ? testLogs[testLogs.length - 1] : null;
-  const lastTestSummary = lastTest
-    ? `${lastTest.command} ${(lastTest.args || []).join(' ')} -> exitCode=${lastTest.exitCode}`
-    : '';
-  signal?.throwIfAborted();
-  const outputHashes = Object.fromEntries(writtenUnchanged);
-  await atomicWriteFile(
-    path.join(sandboxDir, CHECKPOINT_FILE),
-    JSON.stringify({
-      savedAt: new Date().toISOString(),
-      repairId,
-      roundsUsed: calls.length,
-      idleRounds,
-      outputHashes,
-      lastTestPassed,
-      lastTestSummary,
-      recentActions: recentActions.slice(-8),
-      lastFeedback: lastFeedback || null,
-    }, null, 2) + '\n',
-  );
 
-  if (idleRounds < 6 && touched.size > 0) {
-    const pauseErr = new Error(
-      `这一步工作量稍大，本轮已稳步推进 ${calls.length}/${MAX_ROUNDS} 轮，已写好的 ${touched.size}/${outputs.size} 份文件与进度检查点已完整保存；直接点「继续执行」即可接着收尾，前面完成的节点不会重跑。`
-    );
-    pauseErr.code = 'EPAUSED';
-    throw pauseErr;
+  const verification = () => ({
+    verifiedCount: verified.size, touchedCount: touched.size, totalOutputs: outputs.size, testPassed: lastTestPassed,
+  });
+
+  const lastTest = () => testLogs.at(-1);
+  const lastTestSummary = () => {
+    const test = lastTest();
+    return test ? test.command + ' ' + test.args.join(' ') + ' -> exitCode=' + test.exitCode : null;
+  };
+  const lastTestError = () => {
+    const test = testLogs.findLast((log) => log.exitCode !== 0);
+    return test ? String(test.stderr || test.stdout || '').trim().slice(-500) : null;
+  };
+  const avgToolsPerRound = () => toolCallRounds ? Number((totalToolCalls / toolCallRounds).toFixed(2)) : 0;
+  const saveCheckpoint = () => atomicWriteFile(path.join(sandboxDir, CHECKPOINT_FILE), JSON.stringify({
+    version: CHECKPOINT_VERSION, savedAt: new Date().toISOString(), generation, inputDigest: inputs, contractDigest, repairId,
+    roundsUsed: calls.length, totalRoundsUsed: priorTotal + calls.length, cumulativeInputBytes: priorInputBytes + inputTotal,
+    budget: getBudget?.(), pauseCount, idleRounds, inactiveRounds, idleLimit, earlyStopReason: earlyStopReason || null,
+    outputHashes: Object.fromEntries(touchedHashes),
+    verified: Object.fromEntries([...verified].map(([key, { sha256, batch }]) => [key, { sha256, batch }])),
+    workHashes: Object.fromEntries(workHashes), failureFingerprints: Object.fromEntries(failures),
+    ...verification(), testBinding, lastTestPassed, everPassed, lastTestSummary: lastTestSummary(), lastTestError: lastTestError(),
+    testLogs: testLogs.slice(-4).map((log) => ({ ...log, stdout: String(log.stdout || '').slice(-2000), stderr: String(log.stderr || '').slice(-2000) })),
+    scratchFiles, toolCounts, avgToolsPerRound: avgToolsPerRound(), triage,
+    recentActions: recentActions.slice(-30), lastFeedback: lastFeedback?.slice(0, 2000) || null,
+  }));
+
+  let reportedVerification;
+  const reportVerification = async () => {
+    const snapshot = verification();
+    const serialized = JSON.stringify(snapshot);
+    if (serialized === reportedVerification) return;
+    reportedVerification = serialized;
+    await onStep?.({ type: 'verification', verification: snapshot });
+  };
+
+  function acceptanceProblems() {
+    const problems = [...outputs].flatMap(([key, output]) => {
+      if (verified.has(key)) return [];
+      const missing = mapped.has(key) ? 'missing output from the current test batch' : 'output was not written or edited';
+      return [`${output.path}: ${validationErrors.get(key) || missing}`];
+    });
+    const bytes = [...verified.values()].reduce((sum, { entry }) => sum + entry.bytes, 0);
+    if (bytes > limits.maxTaskArtifactBytes) problems.push('Output total ' + bytes + ' exceeds maxTaskArtifactBytes');
+    if (requiresTest && !lastTestPassed) problems.push('A passing run_test for the current revision is required');
+    return problems;
   }
-  const diag = `rounds=${calls.length}/${MAX_ROUNDS}, idleRounds=${idleRounds}, touched=${touched.size}/${outputs.size}, recent=[${recentActions.slice(-5).join(', ')}]`;
-  const error = new Error(`Sandbox task ${task.id} did not finish within its progress budget (${diag})${lastFeedback ? ': ' + lastFeedback : ''}`);
-  error.code = 'EACCEPT';
-  throw error;
+
+  async function finish(summary) {
+    signal?.throwIfAborted();
+    if (requiresTest && testBinding?.revision !== await testRevision()) invalidateTest();
+    for (const [key, candidate] of verified) await verifyOutput(key, candidate.batch);
+    if ([...mapped.keys()].some((key) => !verified.has(key))) invalidateTest();
+    const problems = acceptanceProblems();
+    if (problems.length) throw Object.assign(new Error(problems.join('\n')), { code: 'EACCEPT' });
+    await saveCheckpoint();
+    const files = new Map();
+    const diffSummary = [];
+    for (const key of outputs.keys()) {
+      const { entry, sha256, batch } = verified.get(key);
+      const baseline = baselineFor(key);
+      files.set(key, entry);
+      diffSummary.push({
+        path: entry.path, change: !baseline ? 'added' : baseline.hash === sha256 ? 'unchanged' : 'modified',
+        beforeBytes: baseline?.bytes ?? 0, afterBytes: entry.bytes, beforeSha256: baseline?.hash ?? null, sha256,
+        ...(batch && { batch }),
+      });
+    }
+    const stats = { toolCounts, avgToolsPerRound: avgToolsPerRound(), totalRoundsUsed: priorTotal + calls.length, pauseCount };
+    return { summary, files, testLogs, calls, diffSummary, stats, generation, testBinding,
+      verification: verification(), releaseCheckpoint: clearCheckpoint };
+  }
+
+  async function collectBatch(batch, result) {
+    let progress = false;
+    const candidates = [];
+    const failures = [];
+    for (const [key, source] of mapped) {
+      try {
+        const buf = await readCandidate(batch + '/' + source);
+        const entry = await validateCandidate(outputs.get(key), buf);
+        candidates.push({ key, entry, sha256: digest(buf) });
+      } catch (error) {
+        failures.push({ key, path: outputs.get(key).path, error: error.code === 'ENOENT' ? 'missing output from the current test batch' : error.message });
+      }
+    }
+    for (const { key, entry, sha256 } of candidates) {
+      touched.add(key);
+      touchedHashes.set(key, sha256);
+      verified.set(key, { entry, sha256, batch });
+      validationErrors.delete(key);
+      const newVersion = rememberOutputVersion(key, sha256);
+      progress ||= newVersion;
+    }
+    result.collected = candidates.map(({ entry }) => entry.path);
+    if (failures.length) {
+      result.collectionErrors = failures.map(({ key, path: outputPath, error }) => {
+        validationErrors.set(key, error);
+        return { path: outputPath, error };
+      });
+    }
+    return { progress, complete: candidates.length === mapped.size };
+  }
+
+  function recordFailure(command, result, revision, args = []) {
+    // Exclude stdout and volatile timing/batch identifiers from the failure identity.
+    const detail = String(result.stderr || result.error || result.stdout || '').trim().split(/\r?\n/).slice(-4).join('\n')
+      .replace(/\.sandbox-tests[\\/]\.runs[\\/]test-[\w-]+/g, '<batch>')
+      .replace(/\b\d+(?:\.\d+)?\s*(?:seconds?|ms|s)\b/gi, '<time>');
+    const fingerprint = digest(JSON.stringify([command, args, revision, result.exitCode, detail]));
+    if (!failures.has(fingerprint) && failures.size >= 32) failures.delete(failures.keys().next().value);
+    failures.set(fingerprint, (failures.get(fingerprint) || 0) + 1);
+    const count = consecutiveFailure?.fingerprint === fingerprint ? consecutiveFailure.count + 1 : 1;
+    consecutiveFailure = { fingerprint, count };
+    if (count < 3 || command === 'model') return;
+    failureHint = detail.slice(-400) || `${command} returned ${result.exitCode}`;
+    earlyStopReason = isSandboxDenialText(detail) ? 'sandbox_denial' : 'repeated_failure';
+  }
+
+  try {
+    for (const [key, hash] of workHashes) {
+      try {
+        if (digest(await readCandidate(key)) === hash) continue;
+      } catch { /* Workspace changes invalidate the recorded test. */ }
+      invalidateTest();
+      workHashes.delete(key);
+    }
+    for (const key of touched) {
+      const batch = mapped.has(key) ? checkpoint?.verified?.[key]?.batch : undefined;
+      await verifyOutput(key, batch);
+    }
+    if (requiresTest && (!testBinding || testBinding.revision !== await testRevision() ||
+        [...mapped.keys()].some((key) => verified.get(key)?.batch !== testBinding.batch))) invalidateTest();
+    await reportVerification();
+    if ((sealOnly || requiresTest && lastTestPassed) && !acceptanceProblems().length) {
+      return await finish('Host sealed the verified checkpoint.');
+    }
+    if (sealOnly) throw Object.assign(new Error('Total run budget is exhausted and checkpoint still requires model work'), { code: sealOnly });
+    const outputNudge = async (round) => {
+      if (verified.size === outputs.size) return null;
+      const stalled = lastStallNudgeRound < lastOutputProgressRound && round - lastOutputProgressRound >= OUTPUT_NUDGE_GAP;
+      if (!OUTPUT_NUDGE_ROUNDS.has(round) && !stalled) return null;
+      if (stalled) lastStallNudgeRound = round;
+      const missing = [...outputs].filter(([key]) => !verified.has(key)).map(([, output]) => output.path);
+      return {
+        host_hint: mapped.size
+          ? `Missing verified outputs: ${missing.join(', ')}. Generate mapped sources in FORMATION_TEST_OUTPUT_DIR for host collection. Use write_file for remaining direct outputs.`
+          : `Submit the missing declared outputs now: ${missing.join(', ')}. Use promote_artifact for suitable scratch_files, or write_file for direct outputs.`,
+        scratch_files: await scanTestArtifacts(sandboxDir),
+      };
+    };
+
+    for (let round = 1; round <= MAX_ROUNDS; round++) {
+      let choice;
+      for (let retry = 0; ; retry++) {
+        signal?.throwIfAborted();
+        const request = sandboxRequest(endpoint.model, messages, maxTokens);
+        let body = JSON.stringify(request);
+        if (Buffer.byteLength(body) > compactThreshold) {
+          const overhead = Buffer.byteLength(JSON.stringify({ ...request, messages: [] })) - 2;
+          compactMessages(messages, Math.max(4096, compactTarget - overhead));
+          body = JSON.stringify(request);
+          if (readRanges.size && Buffer.byteLength(body) <= compactThreshold) {
+            const indexedMessages = [...messages];
+            indexedMessages[1] = { ...messages[1], content: messages[1].content + '\n\nREAD RANGES (path, hash, lines):\n' + readIndex().join('\n') };
+            const withIndex = JSON.stringify({ ...request, messages: indexedMessages });
+            if (Buffer.byteLength(withIndex) <= compactThreshold) body = withIndex;
+          }
+        }
+        if (Buffer.byteLength(body) > limits.maxInputBytesPerCall && messages.length > 2) {
+          const feedback = ['Host compacted an oversized exchange. Continue with small tool calls.',
+            ...acceptanceProblems().slice(0, 8), ...recentActions.slice(-5), ...readIndex()];
+          messages.splice(2, messages.length - 2, { role: 'user', content: clipped(feedback.join('\n')) });
+          body = JSON.stringify(request);
+          if (Buffer.byteLength(body) > limits.maxInputBytesPerCall) {
+            messages.splice(2);
+            body = JSON.stringify(request);
+          }
+        }
+        const inputBytes = Buffer.byteLength(body);
+        if (inputBytes > limits.maxInputBytesPerCall) throw Object.assign(new Error(`Sandbox request exceeds maxInputBytesPerCall (${inputBytes} bytes)`), { code: 'EINPUTPERCALL' });
+        if (!getBudget) {
+          const code = priorTotal + calls.length >= maxCalls ? 'EMAXCALLS' :
+            priorInputBytes + inputTotal + inputBytes > maxTotalInputBytes ? 'EINPUTTOTAL' :
+            (priorTotal + calls.length + 1) * limits.maxOutputTokensPerCall > limits.maxTotalReservedOutputTokens ? 'EOUTPUTTOTAL' : null;
+          if (code) throw Object.assign(new Error('Sandbox total request budget exhausted'), { code, blockReason: BUDGET_EXHAUSTED });
+        }
+        await onStep?.({ type: 'call-start', round, inputBytes, maxTokens });
+        inputTotal += inputBytes;
+        const call = { round, inputBytes, maxTokens };
+        calls.push(call);
+        signal?.throwIfAborted();
+        const timeout = AbortSignal.timeout(limits.callTimeoutMs);
+        const callSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+        let res, raw;
+        let onAbort;
+        try {
+          const aborted = new Promise((_, reject) => {
+            onAbort = () => reject(callSignal.reason);
+            callSignal.addEventListener('abort', onAbort, { once: true });
+            if (callSignal.aborted) onAbort();
+          });
+          const request = async () => {
+            callSignal.throwIfAborted();
+            const response = await fetchImpl(url, {
+              method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${endpoint.apiKey}` },
+              body, signal: callSignal, redirect: 'error',
+            });
+            return [response, await response.text()];
+          };
+          [res, raw] = await Promise.race([request(), aborted]);
+        } catch (e) {
+          signal?.throwIfAborted();
+          if (timeout.aborted) {
+            const error = new Error(`Sandbox model call exceeded callTimeoutMs (${limits.callTimeoutMs})`);
+            error.code = 'ETIMEOUT_CALL';
+            throw error;
+          }
+          throw e;
+        } finally {
+          callSignal.removeEventListener('abort', onAbort);
+        }
+        call.httpStatus = res.status;
+        if (res.ok) {
+          const payload = JSON.parse(raw);
+          choice = payload.choices?.[0];
+          if (!choice?.message) throw new Error('Sandbox model response is missing choices[0].message');
+          call.finishReason = choice.finish_reason;
+          call.usage = payload.usage;
+        }
+        await onStep?.({ type: 'call-end', ...call });
+        if (res.ok) break;
+        if (res.status === 400 && /max[ _-]?tokens/i.test(raw) && maxTokens > 1024 && retry < 8) {
+          maxTokens = Math.max(1024, Math.floor(maxTokens / 2));
+          continue;
+        }
+        if ((res.status === 429 || res.status >= 500) && retry < 2) {
+          const seconds = Number(res.headers?.get('retry-after'));
+          await delay(Math.min(2000, Math.max(250 * 2 ** retry, seconds * 1000 || 0)), undefined, { signal });
+          continue;
+        }
+        throw new Error(`Sandbox model HTTP ${res.status}: ${raw.slice(0, 500)}`);
+      }
+
+      const msg = choice.message;
+      const toolCalls = msg.tool_calls || [];
+      const assistant = { role: 'assistant', content: msg.content ?? null };
+      if (typeof msg.reasoning_content === 'string') assistant.reasoning_content = msg.reasoning_content;
+      if (toolCalls.length) assistant.tool_calls = toolCalls;
+      messages.push(assistant);
+      let progress = false;
+      let activity = false;
+      for (const call of toolCalls) {
+        signal?.throwIfAborted();
+        let result;
+        try {
+          const name = call.function.name;
+          const args = JSON.parse(call.function.arguments);
+          if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Expected a tool argument object');
+          if (name === 'list_files') {
+            const dir = args.dir ? relPath(args.dir) : '';
+            const abs = await checkedPath(sandboxDir, dir, { kind: 'dir' });
+            const listing = (await fs.readdir(abs, { withFileTypes: true }))
+              .filter((entry) => !SKIP.has(entry.name.toLowerCase()) && (entry.isFile() || entry.isDirectory()))
+              .map((entry) => entry.name + (entry.isDirectory() ? '/' : ''));
+            result = { entries: clipped(listing.join('\n')) };
+            const identity = WIN ? dir.toLowerCase() : dir;
+            activity ||= Boolean(dir || listing.length) && !seenListings.has(identity);
+            seenListings.add(identity);
+          } else if (name === 'search_files') {
+            const search = await searchText(args);
+            result = search.result;
+            activity ||= search.newMatch;
+          } else if (name === 'read_file') {
+            const read = await readText(args.path, ...lineRange(args));
+            result = read.result;
+            if (result.truncated) result.text += '\n...[truncated]';
+            activity ||= read.newRead;
+          } else if (name === 'read_files') {
+            if (!Array.isArray(args.paths) || args.paths.length < 1 || args.paths.length > MAX_BATCH_READ_FILES) {
+              throw new Error(`paths must contain 1 to ${MAX_BATCH_READ_FILES} sandbox paths`);
+            }
+            const maxLines = args.max_lines_per_file ?? MAX_READ_LINES;
+            if (!Number.isSafeInteger(maxLines) || maxLines < 1 || maxLines > MAX_READ_LINES) {
+              throw new Error(`max_lines_per_file must be an integer from 1 to ${MAX_READ_LINES}`);
+            }
+            const files = [];
+            let charsLeft = MAX_TOOL_TEXT;
+            for (const [i, item] of args.paths.entries()) {
+              try {
+                const range = typeof item === 'string' ? { path: item } : item;
+                const read = await readText(range.path, ...lineRange(range, maxLines), Math.floor(charsLeft / (args.paths.length - i)));
+                charsLeft -= read.result.text.length;
+                files.push(read.result);
+                activity ||= read.newRead;
+              } catch (e) {
+                files.push({ index: i, error: e.message });
+              }
+            }
+            result = { files };
+          } else if (['write_file', 'edit_file', 'write_files', 'promote_artifact'].includes(name)) {
+            let items;
+            let from;
+            if (name === 'write_files') {
+              items = args.files;
+              if (!Array.isArray(items) || !items.length || items.length > MAX_BATCH_WRITE_FILES) {
+                throw new Error(`files must contain 1 to ${MAX_BATCH_WRITE_FILES} writes or edits`);
+              }
+            } else if (name === 'promote_artifact') {
+              from = relPath(args.from_path);
+              if (!from.startsWith(TEST_DIR + '/')) throw new Error(`Source path must be inside ${TEST_DIR}/`);
+              const key = relPath(args.to_path).toLowerCase();
+              if (!outputs.has(key)) throw new Error('Target path is not a declared output');
+              if (mapped.has(key)) throw new Error('Mapped outputs are collected by the host from a passing test batch');
+              items = [{ path: args.to_path, content: utf8.decode(await readCandidate(from)) }];
+            } else {
+              items = name === 'write_file' ? [{ path: args.path, content: args.content }] : [{ path: args.path, edits: [args] }];
+            }
+            const written = await writeCandidates(items, round);
+            progress ||= written.progress;
+            activity ||= written.activity;
+            result = name === 'write_files' ? { files: written.files } : { ...(from && { from }), ...written.files[0] };
+          } else if (name === 'run_test') {
+            const argsList = args.args ?? [];
+            invalidateTest();
+            if (requiresTest) await saveCheckpoint();
+            const commandKey = JSON.stringify([args.command, argsList]);
+            const referenced = [...workHashes.keys()].filter((rel) => declaredTestInputs.has(rel) ||
+              commandKey.includes(rel) || /\.(?:py|ini|toml|cfg)$/i.test(rel));
+            const failureRevision = await fileVersion(new Set([...declaredTestInputs, ...referenced]));
+            const revision = requiresTest ? await testRevision() : failureRevision;
+            const action = commandKey + ':' + failureRevision;
+            activity ||= !seenTestActions.has(action);
+            seenTestActions.add(action);
+            let batch = TEST_DIR;
+            if (requiresTest) {
+              const parent = await checkedPath(sandboxDir, BATCH_DIR, { kind: 'dir', makeDirs: true });
+              const dir = await fs.mkdtemp(path.join(parent, 'test-'));
+              batch = BATCH_DIR + '/' + path.basename(dir);
+            }
+            if (!python && executeTest === runTest) {
+              result = { exitCode: null, stdout: '', stderr: 'Python executable not found on PATH', environmentError: true };
+            } else {
+              result = await executeTest(sandboxDir, args.command, argsList, signal, batch, python, testTimeoutMs);
+            }
+            signal?.throwIfAborted();
+            const binding = { batch, revision, command: args.command, args: argsList };
+            const matchesContract = !task.testCommand || (args.command === task.testCommand.command &&
+              JSON.stringify(argsList) === JSON.stringify(task.testCommand.args));
+            if (result.exitCode === 0 && !result.environmentError) {
+              if (!matchesContract) {
+                consecutiveFailure = null;
+                result.acceptanceError = 'Run the locked acceptance command to verify this revision';
+              } else if (requiresTest && revision !== await testRevision()) {
+                result.acceptanceError = 'Test inputs changed during execution; rerun verification';
+              } else {
+                const collection = mapped.size ? await collectBatch(batch, result) : { complete: true };
+                if (collection.progress) {
+                  progress = true;
+                  lastOutputProgressRound = round;
+                }
+                if (collection.complete) {
+                  consecutiveFailure = null;
+                  lastTestPassed = true;
+                  testBinding = {
+                    ...binding, mappedHashes: Object.fromEntries([...mapped.keys()].map((key) => [key, verified.get(key).sha256])),
+                  };
+                  progress ||= !everPassed;
+                  everPassed = true;
+                } else {
+                  result.acceptanceError = 'A single passing batch must generate every mapped output';
+                  const errors = result.collectionErrors.map(({ path: file, error }) => `${file}: ${error}`);
+                  recordFailure(args.command, { error: errors.join('\n') }, failureRevision, argsList);
+                }
+              }
+            } else {
+              recordFailure(args.command, result, failureRevision, argsList);
+              if (/No module named (?:pytest|['"]pytest['"])/i.test(result.stderr)) {
+                result.host_hint = task.testCommand
+                  ? 'The locked command requires pytest. Check the test environment.'
+                  : 'pytest is unavailable. Use python with equivalent assertions on the same inputs and outputs.';
+                if (earlyStopReason) earlyStopReason = 'test_environment';
+              } else if (result.environmentError) {
+                earlyStopReason = 'test_environment';
+              }
+            }
+            testLogs.push({ command: args.command, args: argsList, ...result, ...(requiresTest && { batch }) });
+          } else {
+            throw new Error(`Unknown sandbox tool: ${name}`);
+          }
+        } catch (e) {
+          signal?.throwIfAborted();
+          result = { error: e.message };
+          const argSig = typeof call.function?.arguments === 'string' ? [digest(call.function.arguments)] : [];
+          recordFailure(call.function?.name, result, await fileVersion(declaredTestInputs).catch(() => null), argSig);
+          if (call.function?.name === 'run_test') invalidateTest();
+        }
+        const toolLabel = call.function?.name || 'unknown';
+        if (!result.error && ((result.changed && result.verified) || (Array.isArray(result.files) && result.files.some((f) => f.changed && f.verified)))) {
+          consecutiveFailure = null;
+          if (earlyStopReason === 'repeated_failure') { earlyStopReason = ''; failureHint = ''; }
+        }
+        if (Object.hasOwn(toolCounts, toolLabel)) toolCounts[toolLabel] += 1;
+        totalToolCalls += 1;
+        const detail = result.error ? 'err' : result.exitCode !== undefined ? `exit=${result.exitCode}` : (result.path || '');
+        recentActions.push(`r${round}:${toolLabel}${detail ? `(${detail})` : ''}`);
+        if (recentActions.length > 50) recentActions.shift();
+        await onStep?.({
+          type: 'tool-end', round, tool: call.function?.name, ok: !result.error,
+          ...(result.exitCode !== undefined && { exitCode: result.exitCode }),
+        });
+        if (call === toolCalls[toolCalls.length - 1]) Object.assign(result, await outputNudge(round));
+        if (call.function?.name === 'run_test') result.verification = verification();
+        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
+      }
+      if (toolCalls.length) toolCallRounds += 1;
+      const problems = acceptanceProblems();
+      if (!problems.length && (lastTestPassed || choice.finish_reason === 'length' || (!toolCalls.length && choice.finish_reason === 'stop'))) {
+        await reportVerification();
+        return await finish(String(msg.content ?? '').trim().slice(0, 400) ||
+          (lastTestPassed ? 'Host verified all declared outputs and the passing test.' : 'Host verified all declared outputs.'));
+      }
+      if (!toolCalls.length) {
+        lastFeedback = choice.finish_reason === 'stop' ? problems.join('\n') :
+          'Model stopped with finish_reason=' + choice.finish_reason + '; continue with smaller tool calls.';
+        const nudge = await outputNudge(round);
+        messages.push({ role: 'user', content: 'Host validation requires another iteration:\n' +
+          lastFeedback + (nudge ? '\n' + JSON.stringify(nudge) : '') });
+      }
+      // New reads keep exploration active. Only a new verified output version
+      // or the first passing test resets the longer stall allowance.
+      idleRounds = progress ? 0 : idleRounds + 1;
+      if (progress) idleLimit = MAX_STALLED_ROUNDS;
+      inactiveRounds = progress || activity ? 0 : inactiveRounds + 1;
+      await saveCheckpoint();
+      await reportVerification();
+      if (!earlyStopReason && (idleRounds >= idleLimit || inactiveRounds >= MAX_INACTIVE_ROUNDS)) {
+        earlyStopReason = lastTestPassed && verified.size < outputs.size ? 'no_output_progress' : 'stalled';
+      }
+      if (earlyStopReason) break;
+    }
+
+    signal?.throwIfAborted();
+    scratchFiles = await scanTestArtifacts(sandboxDir);
+    pauseCount += 1;
+    const totalRoundsUsed = priorTotal + calls.length;
+    triage = buildRuleBasedTriage({
+      earlyStopReason, verifiedCount: verified.size, totalOutputs: outputs.size,
+      scratchFiles, lastTestPassed, lastTestError: lastTestError(), totalRoundsUsed, recentActions, repeatedFailure: failureHint,
+    });
+    const blockReason = ['sandbox_denial', 'test_environment'].includes(earlyStopReason) ? 'BLOCKED_ENVIRONMENT'
+      : earlyStopReason ? 'BLOCKED_STALLED' : 'PAUSED_BUDGET';
+    const diag = `rounds=${calls.length}/${MAX_ROUNDS}, total=${totalRoundsUsed}, pause=${pauseCount}, idleRounds=${idleRounds}, verified=${verified.size}/${outputs.size}, scratch=${scratchFiles.length}, verdict=${triage.verdict}, recent=[${recentActions.slice(-5).join(', ')}]`;
+    if (failureHint) lastFeedback = `Repeated failure on the same revision: ${failureHint}. Change the failing implementation, inputs or test before retrying.`;
+    const error = new Error(`Sandbox task ${task.id} stopped (${diag}): ${triage.reason}${lastFeedback ? ' | ' + lastFeedback : ''}`);
+    error.code = blockReason === 'PAUSED_BUDGET' ? 'EPAUSED' : 'EACCEPT';
+    error.blockReason = blockReason;
+    throw error;
+  } catch (error) {
+    // This includes HTTP errors, request budgets, timeout and cancellation.
+    // Never use the cancelled signal while saving the latest host observations.
+    if (calls.length && !earlyStopReason && !signal?.aborted && error?.code !== 'EPAUSED') {
+      recordFailure('model', { error: error?.message ?? String(error) });
+    }
+    scratchFiles = await scanTestArtifacts(sandboxDir).catch(() => scratchFiles);
+    await saveCheckpoint();
+    const failure = error instanceof Error ? error : Object.assign(new Error(error?.message ?? String(error)), { code: error?.code });
+    failure.diagnostics = {
+      ...(earlyStopReason && { earlyStopReason }), ...verification(), roundsUsed: calls.length,
+      totalRoundsUsed: priorTotal + calls.length, pauseCount, scratchFileCount: scratchFiles.length,
+      scratchFiles: scratchFiles.slice(0, 10), lastTestSummary: lastTestSummary(), lastTestError: lastTestError(),
+      toolCounts, avgToolsPerRound: avgToolsPerRound(), triage,
+    };
+    throw failure;
+  }
 }

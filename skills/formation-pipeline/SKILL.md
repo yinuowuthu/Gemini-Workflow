@@ -71,10 +71,14 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
   - 校验并锁定计划，返回 `runId`、`planHash` 与隔离目录路径；务必传入 `userGoal`（用户初始需求原文），Stage 3 独立审查会直接对照 `USER_GOAL` 核验产出是否对齐初始要求。
   - `plan` 结构：`{ version: 1, name, tasks: [{ id, role: "code"|"write"|"research"|"figure"|"review", instruction, dependsOn?, inputs?: [{ from: "workspace"|"task", path, task? }], outputs: [{ path, format?: "text"|"json"|"python"|"svg", mustContain?: [...] }] }] }`
   - `plan` 中禁止出现 `provider`、`model`、`script`、`limits` 等字段（服务端直接拒绝）。
+  - **节点拆分与路径对齐原则（防 50 轮超载）**：
+    - 改代码（写脚本+单测）与跑全量仿真/产出多份数据表应拆为串联节点，单节点职责单一、声明产物尽量 ≤ 4 个核心文件；
+    - 尽量保持输入路径与声明输出路径目录结构对齐，减少执行模型开局手工拼装目录树的无效轮次；
+    - 需交付 Python 生成的 CSV/JSON/MD 等数据时，在节点指令中明确提示先输出到 `.sandbox-tests/` 再调用 `promote_artifact` 直接提交，避免打印 stdout 手抄。
 - `formation_run({ workspaceRoot, runId })`
   - 执行已锁定的 DAG 任务图，返回精简摘要（<= 2000 字符）、节点状态与隔离区产物路径。
-- `formation_resume({ workspaceRoot, runId })`
-  - 校验 `plan + roles + limits` 指纹和已完成节点产物哈希，跳过未变化节点继续执行，不清零预算。
+- `formation_resume({ workspaceRoot, runId, guidance? })`
+  - 校验 `plan + roles + limits` 指纹和已完成节点产物哈希，跳过未变化节点继续执行，不清零预算；可选传入 `guidance`（字符串或 `taskId -> string`）作为人工纠偏意见注入续跑，不消耗 `reviewRepairs` 次数。
 - `formation_review({ workspaceRoot, runId, focus?, images?, reasoningEffort? })`
   - 启动本机官方 OpenAI Codex CLI 只读沙箱（`gpt-6.2-sol`，日常默认 `reasoningEffort: "high"`，终审可传 `"max"`）审查该 `runId` 的所有产物，写入 `review_gate.json`。
 - `formation_status({ workspaceRoot, runId? })`

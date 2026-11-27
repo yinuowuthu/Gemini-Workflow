@@ -32,6 +32,7 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxArtifactBytes: 131072,
   maxTaskArtifactBytes: 262144,
   callTimeoutMs: 300000,
+  testTimeoutMs: 60000,
   runTimeoutMs: 3600000,
   maxRepairs: 3,
   maxSummaryChars: 2000,
@@ -135,6 +136,76 @@ export async function atomicWriteFile(filePath, content) {
   }
 }
 
+async function acquireExecutionLock(lockPath, runId) {
+  const isAlive = (pid) => {
+    if (!Number.isSafeInteger(pid) || pid < 1 || pid > 2147483647) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      if (error.code === 'ESRCH') return false;
+      if (error.code === 'EPERM') return true;
+      throw error;
+    }
+  };
+  const token = `${process.pid}-${randomUUID()}`;
+  const pending = await fs.mkdtemp(lockPath + '-pending-');
+  const removeToken = async (dir, owner) => {
+    await fs.unlink(path.join(dir, owner)).catch((e) => { if (e.code !== 'ENOENT') throw e; });
+    await fs.rmdir(dir).catch((e) => {
+      if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(e.code)) throw e;
+    });
+  };
+  try {
+    await fs.writeFile(path.join(pending, token), JSON.stringify({ pid: process.pid, startedAt: nowIso(), runId }), { flag: 'wx' });
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const stat = await fs.lstat(lockPath).catch((e) => { if (e.code === 'ENOENT') return null; throw e; });
+      if (stat?.isDirectory()) {
+        const owners = await fs.readdir(lockPath).catch((e) => { if (e.code === 'ENOENT') return []; throw e; });
+        if (owners.length) {
+          const pid = /^([1-9]\d*)-[\da-f-]{36}$/.exec(owners[0])?.[1];
+          if (owners.length !== 1 || !pid || isAlive(Number(pid))) break;
+          await removeToken(lockPath, owners[0]);
+        } else {
+          await fs.rmdir(lockPath).catch((e) => {
+            if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(e.code)) throw e;
+          });
+        }
+        continue;
+      }
+      if (stat) {
+        // On Windows rename can replace a regular file with a directory.
+        // Inspect legacy file locks before attempting directory publication.
+        if (!stat.isFile() || stat.size > 4096) break;
+        // One-time migration from the old file lock. Give an in-progress legacy
+        // writer time to populate it. unlink cannot remove a new directory lock.
+        if (stat.size === 0 ? Date.now() - stat.mtimeMs < 5000 :
+          await fs.readFile(lockPath, 'utf8').then((raw) => {
+            try {
+              const pid = JSON.parse(raw)?.pid;
+              return !Number.isSafeInteger(pid) || isAlive(pid);
+            } catch { return true; }
+          }, (e) => e.code !== 'ENOENT')) break;
+        await fs.unlink(lockPath).catch((e) => {
+          if (!['ENOENT', 'EISDIR', 'EPERM', 'EACCES'].includes(e.code)) throw e;
+        });
+        continue;
+      }
+      try {
+        // A populated directory cannot replace a populated lock. Stale
+        // contenders remove only the specific previous owner's token.
+        await fs.rename(pending, lockPath);
+        return () => removeToken(lockPath, token);
+      } catch (error) {
+        if (!['EEXIST', 'ENOTEMPTY', 'ENOTDIR', 'EISDIR', 'EPERM', 'EACCES'].includes(error.code)) throw error;
+      }
+    }
+    throw err('ELOCKED', `runDir is locked by another writer (${lockPath})`);
+  } finally {
+    await removeToken(pending, token);
+  }
+}
+
 // Directory confinement, one level at a time: an existing symlinked component
 // (.formation, runs/<x>, tasks/<id>, an artifact subdirectory) is resolved and rejected
 // before anything is created below it, so no write can be redirected outside the root.
@@ -192,6 +263,70 @@ function nonNegInt(v) {
 }
 
 const NODE_STATUSES = ['pending', 'running', 'completed', 'paused', 'failed', 'blocked', 'cancelled'];
+
+export const BUDGET_EXHAUSTED = 'BLOCKED_BUDGET_EXHAUSTED';
+export const isTotalBudgetError = (code) => ['EMAXCALLS', 'EINPUTTOTAL', 'EOUTPUTTOTAL'].includes(code);
+const BLOCK_REASONS = new Set(['PAUSED_BUDGET', 'BLOCKED_PLAN', 'BLOCKED_ENVIRONMENT', 'BLOCKED_STALLED', BUDGET_EXHAUSTED]);
+
+export function effectiveBudgetLimits(limits, sandbox) {
+  return sandbox && limits.maxCalls === 32 && limits.maxTotalInputBytes === 2 * 1024 * 1024 &&
+    limits.maxTotalReservedOutputTokens === 32 * MAX_OUTPUT_TOKENS_PER_CALL ? DEFAULT_LIMITS : limits;
+}
+
+export function exhaustedRunBudget(state, limits, sandbox) {
+  const budget = state?.budget;
+  if (!budget) return null;
+  const effective = effectiveBudgetLimits(limits, sandbox);
+  const isLegacyUnexpanded = effective !== limits && !state.expandedBudget && state.limits?.testTimeoutMs === undefined;
+  const recorded =
+    (isTotalBudgetError(state.budgetExhaustion) ? state.budgetExhaustion : null) ||
+    Object.values(state.nodes || {}).find((node) =>
+      node.status !== 'completed' && (node.blockReason === BUDGET_EXHAUSTED || isTotalBudgetError(node.error?.code)))?.error?.code ||
+    (state.status === BUDGET_EXHAUSTED ? 'EMAXCALLS' : null);
+  if (!isLegacyUnexpanded && recorded && (state.status === BUDGET_EXHAUSTED || isTotalBudgetError(state.budgetExhaustion) ||
+      Object.values(state.nodes || {}).some((node) => node.status !== 'completed' && node.blockReason === BUDGET_EXHAUSTED))) {
+    return recorded;
+  }
+  if (budget.calls >= effective.maxCalls) return 'EMAXCALLS';
+  if (budget.inputBytes >= effective.maxTotalInputBytes) return 'EINPUTTOTAL';
+  if (budget.outputTokensReserved + (limits.maxOutputTokensPerCall ?? DEFAULT_LIMITS.maxOutputTokensPerCall) >
+      effective.maxTotalReservedOutputTokens) return 'EOUTPUTTOTAL';
+  if (isLegacyUnexpanded) return null; // Legacy budget expansion.
+  return recorded;
+}
+
+export function blockReasonFor(node) {
+  if (isTotalBudgetError(node?.error?.code)) return BUDGET_EXHAUSTED;
+  if (BLOCK_REASONS.has(node?.blockReason)) return node.blockReason;
+  if (!node) return null;
+  if (node.status !== 'paused' && node.status !== 'failed') return null;
+  const code = node.error?.code;
+  if (['EAPIKEY', 'EROUTEVIOLATION', 'ESANDBOXENV'].includes(code) ||
+      node.diagnostics?.triage?.verdict === 'STUCK_ENVIRONMENT') return 'BLOCKED_ENVIRONMENT';
+  if (['EINVALIDPLAN', 'EINPUTMISSING', 'EINPUTPATH', 'EINPUTTOOBIG', 'EINPUTPERCALL'].includes(code)) return 'BLOCKED_PLAN';
+  if (code === 'EACCEPT' && node.diagnostics) return 'BLOCKED_STALLED';
+  if (code === 'EPAUSED' && node.diagnostics?.triage?.verdict === 'STUCK_PLAN_MISMATCH' &&
+      (node.diagnostics.pauseCount >= 2 || node.diagnostics.totalRoundsUsed >= 100)) return 'BLOCKED_PLAN';
+  if (code === 'EPAUSED') return 'PAUSED_BUDGET';
+  return null;
+}
+
+export function assertResumeAllowed(state, guidance, approveBlocked) {
+  if (approveBlocked === true) return;
+  const hasGuidance = (value) => typeof value === 'string' && value.trim().length > 0;
+  if (hasGuidance(guidance)) return;
+  const blockers = Object.entries(state?.nodes || {}).flatMap(([id, node]) => {
+    const blockReason = blockReasonFor(node);
+    if (!blockReason?.startsWith('BLOCKED_') || blockReason === BUDGET_EXHAUSTED ||
+        (guidance && Object.hasOwn(guidance, id) && hasGuidance(guidance[id]))) return [];
+    return [{ id, blockReason, error: node.error, diagnostics: node.diagnostics, verification: node.verification }];
+  });
+  if (blockers.length) {
+    const error = err('ERESUMEBLOCKED', `Human guidance or approveBlocked is required for: ${blockers.map((b) => `${b.id} (${b.blockReason})`).join(', ')}`);
+    error.blockers = blockers;
+    throw error;
+  }
+}
 
 // A resumed state is never repaired, only refused: a wrong budget or attempt count
 // would silently change what the run is allowed to spend.
@@ -280,6 +415,7 @@ export function normalizeLimits(limits) {
     out[k] = v;
   }
   if (out.maxRepairs > 5) throw err('EINVALIDLIMITS', 'limits.maxRepairs must be between 0 and 5');
+  if (out.testTimeoutMs > 2147483647) throw err('EINVALIDLIMITS', 'limits.testTimeoutMs exceeds the timer range');
   return out;
 }
 
@@ -321,7 +457,26 @@ function normalizePlan(plan, limits) {
   plan.tasks.forEach((raw, i) => {
     const where = `tasks[${i}]`;
     assertObject(raw, where);
-    assertNoExtra(raw, ['id', 'role', 'instruction', 'dependsOn', 'inputs', 'outputs'], where);
+    assertNoExtra(raw, ['id', 'role', 'instruction', 'dependsOn', 'inputs', 'outputs', 'requireTest', 'testCommand'], where);
+    if (raw.requireTest !== undefined && (typeof raw.requireTest !== 'boolean' || raw.role !== 'code')) {
+      throw invalidPlan(`${where}.requireTest must be a boolean on a code task`);
+    }
+    let testCommand;
+    if (raw.testCommand !== undefined) {
+      const label = `${where}.testCommand`;
+      assertObject(raw.testCommand, label);
+      assertNoExtra(raw.testCommand, ['command', 'args'], label);
+      const { command, args } = raw.testCommand;
+      if (raw.role !== 'code' || !['python', 'pytest'].includes(command) || !Array.isArray(args) ||
+          args.length > 32 || args.some((arg) => typeof arg !== 'string' || arg.length > 1024 || arg.includes('\0'))) {
+        throw invalidPlan(`${label} requires a code task and python or pytest with a bounded string argument array`);
+      }
+      if (command === 'python' && !(args[0] === '-c' ? Boolean(args[1]) :
+        args[0] === '-m' ? /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(args[1] || '') : /\.py$/i.test(args[0] || ''))) {
+        throw invalidPlan(`${label} expects python SCRIPT.py, -m MODULE or -c CODE`);
+      }
+      testCommand = { command, args: [...args] };
+    }
     if (typeof raw.id !== 'string' || !ID_RE.test(raw.id)) {
       throw invalidPlan(`${where}.id must start with a lowercase letter and contain only a-z, 0-9 and "-", max 32 chars`);
     }
@@ -351,10 +506,15 @@ function normalizePlan(plan, limits) {
     const outputs = raw.outputs.map((o, j) => {
       const ow = `${where}.outputs[${j}]`;
       assertObject(o, ow);
-      assertNoExtra(o, ['path', 'format', 'mustContain'], ow);
+      assertNoExtra(o, ['path', 'format', 'mustContain', 'fromScratch', 'presentationOnly'], ow);
       const p = normalizeRelPath(o.path, `${ow}.path`);
       const pk = p.toLowerCase();
-      if (outSeen.has(pk)) throw invalidPlan(`${where} declares output "${p}" twice (paths are compared case-insensitively)`);
+      for (const prior of outSeen) {
+        if (pk === prior) throw invalidPlan(`${where} declares output "${p}" twice (paths are compared case-insensitively)`);
+        if (pk.startsWith(prior + '/') || prior.startsWith(pk + '/')) {
+          throw invalidPlan(`${where} has a file/directory output conflict between "${prior}" and "${p}"`);
+        }
+      }
       outSeen.add(pk);
       const format = o.format === undefined ? 'text' : o.format;
       if (!FORMATS.includes(format)) throw invalidPlan(`${ow}.format must be one of ${FORMATS.join(', ')}`);
@@ -368,8 +528,24 @@ function normalizePlan(plan, limits) {
           return m;
         });
       }
-      return { path: p, format, mustContain };
+      if (o.presentationOnly !== undefined &&
+          (o.presentationOnly !== true || raw.role !== 'code' || format !== 'text' || !/\.md$/i.test(p) || o.fromScratch !== undefined)) {
+        throw invalidPlan(`${ow}.presentationOnly is supported for direct Markdown outputs of code tasks`);
+      }
+      if (o.fromScratch === undefined) return { path: p, format, mustContain, ...(o.presentationOnly && { presentationOnly: true }) };
+      if (raw.role !== 'code') throw invalidPlan(`${ow}.fromScratch requires a code task`);
+      const fromScratch = normalizeRelPath(o.fromScratch, `${ow}.fromScratch`);
+      if (/[<>|"*?\x7f]/u.test(fromScratch) || fromScratch.split('/').some((s) => s.toLowerCase() === '.sandbox-tests')) {
+        throw invalidPlan(`${ow}.fromScratch must be a file path relative to the test batch`);
+      }
+      return { path: p, format, mustContain, fromScratch };
     });
+    if (raw.role === 'code' && outputs.some((o) => o.fromScratch !== undefined)) {
+      const sources = outputs.flatMap((o) => o.fromScratch === undefined ? [] : [o.fromScratch.toLowerCase()]);
+      if (sources.some((p) => sources.some((other) => other.startsWith(p + '/')))) {
+        throw invalidPlan(`${where} has a file/directory conflict among fromScratch paths`);
+      }
+    }
 
     const inputsIn = raw.inputs === undefined ? [] : raw.inputs;
     if (!Array.isArray(inputsIn)) throw invalidPlan(`${where}.inputs must be an array`);
@@ -389,8 +565,15 @@ function normalizePlan(plan, limits) {
       }
       throw invalidPlan(`${iw}.from must be "workspace" or "task"`);
     });
+    const presentation = outputs.filter((output) => output.presentationOnly).map((output) => output.path.toLowerCase());
+    if (inputs.some(({ path: inputPath }) => presentation.includes(inputPath.toLowerCase()))) {
+      throw invalidPlan(`${where} cannot declare a presentationOnly output as an input of the same task`);
+    }
 
-    tasks.push({ id: raw.id, role: raw.role, instruction: raw.instruction, dependsOn: [...dependsOn], inputs, outputs });
+    tasks.push({ id: raw.id, role: raw.role, instruction: raw.instruction, dependsOn: [...dependsOn], inputs, outputs,
+      ...(raw.requireTest !== undefined && { requireTest: raw.requireTest }),
+      ...(testCommand && { testCommand }),
+    });
   });
 
   // ids must exist, task inputs must come from direct dependencies and declared outputs
@@ -458,7 +641,7 @@ export function buildTaskPrompt(planName, task, parts, repairFeedback = '') {
   return lines.join('\n');
 }
 
-export async function preflightPlanInputs(validatedPlan, { root, limits, systemPrompts } = {}) {
+export async function preflightPlanInputs(validatedPlan, { root, limits, systemPrompts, sandboxModel } = {}) {
   const lim = normalizeLimits(limits);
   const sysPrompts = { ...ROLE_SYSTEM, ...(systemPrompts || {}) };
   const rootReal = await fs.realpath(path.resolve(root));
@@ -506,11 +689,13 @@ export async function preflightPlanInputs(validatedPlan, { root, limits, systemP
         throw err('EINPUTREAD', `task "${task.id}": cannot read workspace input "${inp.path}": ${e.message}`);
       }
       fileSizes.push(`${inp.path}=${st.size}B`);
-      parts.push({ label: `workspace:${inp.path}`, text: buf.toString('utf8') });
+      parts.push({ label: `workspace:${inp.path}`, text: buf.toString('utf8'), bytes: buf });
     }
     const system = sysPrompts[task.role] || ROLE_SYSTEM[task.role];
     const prompt = buildTaskPrompt(validatedPlan.name, task, parts);
-    const callBytes = Buffer.byteLength(system + prompt, 'utf8');
+    const callBytes = sandboxModel && task.role === 'code'
+      ? (await import('./sandbox_agent.mjs')).estimateSandboxInputBytes(validatedPlan.name, task, parts, lim, sandboxModel)
+      : Buffer.byteLength(system + prompt, 'utf8');
     if (callBytes > lim.maxInputBytesPerCall) {
       throw err(
         'EINPUTPERCALL',
@@ -532,6 +717,23 @@ export function validatePlan(plan, limits, roles) {
   const lim = normalizeLimits(limits);
   if (roles !== undefined) normalizeRoles(roles);
   return normalizePlan(plan, lim);
+}
+
+export function getPlanWarnings(plan) {
+  const warnings = [];
+  const topDir = (file) => (file.includes('/') ? file.split('/')[0].toLowerCase() : '.');
+  for (const task of plan.tasks) {
+    if (task.role !== 'code') continue;
+    if (task.outputs.length > 5) {
+      warnings.push(`节点 ${task.id} 声明了 ${task.outputs.length} 项输出，建议拆成串联节点，将代码修改与单测、实验运行与数据提交分开。`);
+    }
+    const inputDirs = new Set(task.inputs.filter((input) => input.from === 'workspace').map((input) => topDir(input.path)));
+    const outputDirs = new Set(task.outputs.map((output) => topDir(output.path)));
+    if (inputDirs.size && outputDirs.size && ![...outputDirs].some((dir) => inputDirs.has(dir))) {
+      warnings.push(`节点 ${task.id} 的工作区输入顶层目录（${[...inputDirs].join('、')}）与声明输出顶层目录（${[...outputDirs].join('、')}）无交集，可能存在路径映射错位。请核对目录布局，并在任务说明中写明对应关系。`);
+    }
+  }
+  return warnings;
 }
 
 // ---------------------------------------------------------------- state io
@@ -760,8 +962,8 @@ async function validateResponse(text, task, limits, baseTexts = null) {
 
 export async function runPlan(plan, options) {
   if (!isPlainObject(options)) throw err('EINVALIDOPTIONS', 'options must be an object');
-  const { root, runDir, roles, generate, signal, onProgress, systemPrompts,
-    repairNotes, repairId, executionId, requireState, sandboxRunner } = options;
+  const { root, runDir, roles, generate, signal, onProgress, systemPrompts, sealOnly, runId,
+    repairNotes, repairId, humanGuidance, approveBlocked, executionId, requireState, sandboxRunner } = options;
   const limits = normalizeLimits(options.limits);
   const normalizedRoles = normalizeRoles(roles);
   if (!normalizedRoles) throw err('EINVALIDROLES', 'options.roles must define all five fixed roles');
@@ -781,6 +983,21 @@ export async function runPlan(plan, options) {
             .map(([k, v]) => [k, v.trim().slice(0, 4000)])
         )
       : null;
+  const normalizedGuidance =
+    typeof humanGuidance === 'string' && humanGuidance.trim()
+      ? { __all__: humanGuidance.trim().slice(0, 4000) }
+      : humanGuidance && isPlainObject(humanGuidance)
+        ? Object.fromEntries(
+            Object.entries(humanGuidance)
+              .filter(([k, v]) => typeof k === 'string' && typeof v === 'string' && v.trim())
+              .map(([k, v]) => [k, v.trim().slice(0, 4000)])
+          )
+        : null;
+  const getHumanGuidance = (id) => {
+    if (!normalizedGuidance) return undefined;
+    if (Object.hasOwn(normalizedGuidance, id)) return normalizedGuidance[id];
+    return normalizedGuidance.__all__;
+  };
 
   const rootReal = await fs.realpath(path.resolve(root)).catch(() => {
     throw err('EROOT', `root does not exist: ${root}`);
@@ -800,44 +1017,7 @@ export async function runPlan(plan, options) {
 
   const statePath = path.join(runReal, 'state.json');
   const lockPath = path.join(runReal, 'lock');
-
-  const isPidAlive = (pid) => {
-    if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return false;
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch (e) {
-      return e && e.code === 'EPERM';
-    }
-  };
-
-  let lockHandle = null;
-  for (let lockAttempt = 0; lockAttempt < 2; lockAttempt++) {
-    try {
-      lockHandle = await fs.open(lockPath, 'wx');
-      break;
-    } catch (e) {
-      if (e.code === 'EEXIST' && lockAttempt === 0) {
-        let stale = false;
-        try {
-          const rawLock = JSON.parse(await fs.readFile(lockPath, 'utf8'));
-          if (rawLock && typeof rawLock.pid === 'number' && !isPidAlive(rawLock.pid)) {
-            stale = true;
-          }
-        } catch {
-          stale = false;
-        }
-        if (stale) {
-          await fs.unlink(lockPath).catch(() => undefined);
-          continue;
-        }
-      }
-      if (e.code === 'EEXIST') {
-        throw err('ELOCKED', `runDir is locked by another writer (${lockPath}); do not delete the lock while a run is active, verify and remove it manually`);
-      }
-      throw e;
-    }
-  }
+  const releaseLock = await acquireExecutionLock(lockPath, runId ?? path.basename(runReal));
 
   let tmpSeq = 0;
   let writeChain = Promise.resolve();
@@ -856,11 +1036,10 @@ export async function runPlan(plan, options) {
   let saveState = null;
   let ownsState = false;
   try {
-    await lockHandle.writeFile(JSON.stringify({ pid: process.pid, startedAt: nowIso() }));
-    // created after the lock inside try/finally so any failure cleans up the lock
     const tasksRoot = await ensureDirChain(path.join(runReal, 'tasks'), runReal, 'ERUNDIR');
 
-    const fingerprint = sha256(JSON.stringify({ plan: thePlan, roles: normalizedRoles, limits, system: systems || {} }));
+    const signature = { plan: thePlan, roles: normalizedRoles, limits, system: systems || {} };
+    let fingerprint = sha256(JSON.stringify(signature));
     const stateStat = await fs.lstat(statePath).catch(() => null);
     if (stateStat && stateStat.isSymbolicLink()) throw err('ESTATE', 'state.json is a symlink; refusing to read it');
     const existingRes = await readJsonIfExists(statePath);
@@ -868,11 +1047,17 @@ export async function runPlan(plan, options) {
       const existing = existingRes.data;
       assertStateShape(existing);
       if (existing.fingerprint !== fingerprint) {
-        throw err('EFINGERPRINT', 'state.json fingerprint does not match this plan/roles/limits/systemPrompts; use a fresh runDir instead of reusing this one');
+        const { testTimeoutMs, ...legacyLimits } = limits;
+        if (testTimeoutMs !== DEFAULT_LIMITS.testTimeoutMs ||
+            existing.fingerprint !== sha256(JSON.stringify({ ...signature, limits: legacyLimits }))) {
+          throw err('EFINGERPRINT', 'state.json fingerprint does not match this plan/roles/limits/systemPrompts; use a fresh runDir instead of reusing this one');
+        }
+        fingerprint = existing.fingerprint;
       }
       if (existing.system !== undefined && JSON.stringify(existing.system) !== JSON.stringify(systems || {})) {
         throw err('EFINGERPRINT', 'state.json was created with different options.systemPrompts');
       }
+      if (!sealOnly) assertResumeAllowed(existing, humanGuidance, approveBlocked);
       state = existing;
       state.status = 'running';
       resumed = true;
@@ -898,10 +1083,10 @@ export async function runPlan(plan, options) {
     // Old sandbox runs keep their locked limits in the fingerprint and their
     // cumulative usage in state, but resume with the expanded run budget.
     if (executionId) state.executionId = executionId;
-    const budgetLimits = resumed && sandboxRunner && thePlan.tasks.some((t) => t.role === 'code') &&
-      limits.maxCalls === 32 && limits.maxTotalInputBytes === 2 * 1024 * 1024 &&
-      limits.maxTotalReservedOutputTokens === 32 * MAX_OUTPUT_TOKENS_PER_CALL
-      ? DEFAULT_LIMITS : limits;
+    const legacySandbox = resumed && sandboxRunner && thePlan.tasks.some((t) => t.role === 'code');
+    const budgetLimits = effectiveBudgetLimits(limits, legacySandbox);
+    const terminalBudget = sealOnly || exhaustedRunBudget(state, limits, legacySandbox);
+    if (!terminalBudget && budgetLimits !== limits && !state.expandedBudget) delete state.budgetExhaustion;
     for (const t of thePlan.tasks) {
       if (!Object.prototype.hasOwnProperty.call(state.nodes, t.id)) {
         state.nodes[t.id] = {
@@ -1027,6 +1212,7 @@ export async function runPlan(plan, options) {
       n.status = 'pending';
       n.endedAt = null;
       delete n.error;
+      delete n.blockReason;
     }
 
     saveState = () => {
@@ -1081,6 +1267,8 @@ export async function runPlan(plan, options) {
     if (typeof runTimer.unref === 'function') runTimer.unref();
 
     const reserveCall = (bytes) => {
+      if (terminalBudget) throw err(terminalBudget, 'Total run budget is exhausted; only verified checkpoint sealing is available', 'run');
+      if (isTotalBudgetError(stopped?.code)) throw err(stopped.code, stopped.message, 'run');
       if (bytes > limits.maxInputBytesPerCall) {
         throw err('EINPUTPERCALL', `call input would be ${bytes} bytes, maxInputBytesPerCall is ${limits.maxInputBytesPerCall}`, 'call');
       }
@@ -1226,7 +1414,10 @@ export async function runPlan(plan, options) {
       node.status = 'running';
       node.startedAt = nowIso();
       delete node.error;
+      delete node.diagnostics;
+      delete node.verification;
       delete node.sandboxEvidenceHash;
+      let releaseCheckpoint;
       emit({ type: 'task-start', taskId: task.id });
       try {
         const { parts, inputDigest } = await buildInputs(task);
@@ -1306,6 +1497,9 @@ export async function runPlan(plan, options) {
 
         // Auto per-file fan-out inside Stage 2 when a code task declares > 2 files,
         // with per-file disk checkpoints so resume reuses already-accepted files.
+        if (!sandboxRunner && (task.requireTest || task.testCommand || task.outputs.some((output) => output.fromScratch !== undefined))) {
+          throw err('ESANDBOXENV', 'This task requires the sandbox test runner');
+        }
         if (task.role === 'code' && sandboxRunner) {
           if (task.outputs.some((o) => o.path.split('/')[0].toLowerCase() === '.sandbox_evidence.json')) {
             throw accept('.sandbox_evidence.json is reserved for host test evidence');
@@ -1316,9 +1510,12 @@ export async function runPlan(plan, options) {
             if (stopped || signal?.aborted) throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled');
             const route = normalizedRoles[task.role];
             const parsed = await sandboxRunner({
-              task, planName: thePlan.name, rootReal, runDir: runReal, parts, baseTexts, limits,
+              task, planName: thePlan.name, rootReal, runDir: runReal, parts, baseTexts, limits, inputDigest,
+              getBudget: () => ({ ...state.budget }), sealOnly: terminalBudget,
               isResume: resumed, reuseSandbox: resumed, inputsChanged,
+              retryBlocked: approveBlocked === true || Boolean(getHumanGuidance(task.id)),
               repairFeedback,
+              humanGuidance: getHumanGuidance(task.id),
               repairId: repairFeedback ? repairId : undefined,
               signal: controller.signal,
               onStep: async (step) => {
@@ -1327,6 +1524,9 @@ export async function runPlan(plan, options) {
                   reserveCall(step.inputBytes);
                   node.inputDigest = inputDigest;
                   node.attempts += 1;
+                  await saveState();
+                } else if (step.type === 'verification') {
+                  node.verification = step.verification;
                   await saveState();
                 } else if (step.type === 'call-end') {
                   node.calls ??= [];
@@ -1340,12 +1540,30 @@ export async function runPlan(plan, options) {
               },
             });
             if (controller.signal.aborted) throw controller.signal.reason;
-            node.outputs = await writeArtifacts(task, parsed.files);
+            if (await inputFingerprint(task) !== inputDigest) {
+              throw err('EINPUTCHANGED', 'Task inputs changed during sandbox execution; resume to validate the new version');
+            }
+            const outputs = await writeArtifacts(task, parsed.files);
             const taskDir = path.join(tasksRoot, task.id);
-            const evidence = JSON.stringify({ testLogs: parsed.testLogs, diffSummary: parsed.diffSummary, calls: parsed.calls }, null, 2);
+            const evidence = JSON.stringify({
+              inputDigest,
+              generation: parsed.generation,
+              ...(parsed.testBinding && { testBinding: parsed.testBinding }),
+              verification: parsed.verification,
+              testLogs: parsed.testLogs,
+              diffSummary: parsed.diffSummary,
+              calls: parsed.calls,
+              ...(parsed.stats ? { stats: parsed.stats } : {}),
+            }, null, 2);
             await atomicWriteFile(path.join(taskDir, '.sandbox_evidence.json'), evidence);
+            if (controller.signal.aborted) throw controller.signal.reason;
+            node.outputs = outputs;
             node.sandboxEvidenceHash = sha256(evidence);
+            if (parsed.stats) node.sandboxStats = parsed.stats;
+            if (parsed.verification) node.verification = parsed.verification;
+            releaseCheckpoint = parsed.releaseCheckpoint;
             node.summary = truncate(parsed.summary, 400);
+            delete node.diagnostics;
             delete node.partialOutputs;
             delete node.partialInputDigest;
           } finally {
@@ -1435,16 +1653,25 @@ export async function runPlan(plan, options) {
         node.status = 'completed';
         node.endedAt = nowIso();
         delete node.error;
+        delete node.diagnostics;
         await saveState(); // artifacts are on disk and hashed before downstream is scheduled
         persistedCompleted.add(task.id);
+        await releaseCheckpoint?.().catch(() => undefined);
         emit({ type: 'task-done', taskId: task.id, outputs: node.outputs.map((o) => o.path) });
         return;
       } catch (e) {
         const code = typeof e.code === 'string' && e.code ? e.code : 'EUNKNOWN';
-        node.status = code === 'ECANCEL' ? 'cancelled' : code === 'EPAUSED' ? 'paused' : 'failed';
+        node.status = code === 'ECANCEL' ? 'cancelled' : code === 'EPAUSED' ? 'paused' : isTotalBudgetError(code) ? 'blocked' : 'failed';
         node.error = { code, message: String(e.message || e) };
+        if (e.diagnostics && isPlainObject(e.diagnostics)) {
+          node.diagnostics = e.diagnostics;
+          const { verifiedCount, touchedCount, totalOutputs, testPassed } = e.diagnostics;
+          if (Number.isSafeInteger(verifiedCount)) node.verification = { verifiedCount, touchedCount, totalOutputs, testPassed };
+        }
+        const blockReason = e.blockReason || blockReasonFor(node);
+        if (blockReason) node.blockReason = blockReason;
         node.endedAt = nowIso();
-        if (code === 'EMAXCALLS' || code === 'EINPUTTOTAL' || code === 'EOUTPUTTOTAL') {
+        if (isTotalBudgetError(code)) {
           // Stop scheduling new work, but let already-billed in-flight sibling calls finish cleanly
           if (!stopped) stopped = { code, message: node.error.message };
         } else if (code === 'ETIMEOUT_RUN' || code === 'ECANCEL') {
@@ -1488,16 +1715,33 @@ export async function runPlan(plan, options) {
       if (n.status === 'completed' || n.status === 'paused' || n.status === 'failed' || n.status === 'cancelled') continue;
       const badDep = t.dependsOn.find((d) => nodeOf(d).status !== 'completed');
       n.status = stopped && stopped.code === 'ECANCEL' ? 'cancelled' : 'blocked';
-      n.error = {
+      n.error = isTotalBudgetError(stopped?.code) ? { ...stopped } : {
         code: badDep ? 'EDEPFAILED' : (stopped ? stopped.code : 'EUNSCHEDULED'),
         message: badDep ? `dependency "${badDep}" did not complete` : 'not scheduled because the run stopped',
       };
+      if (isTotalBudgetError(stopped?.code)) n.blockReason = BUDGET_EXHAUSTED;
       n.endedAt = nowIso();
     }
 
     const allCompleted = thePlan.tasks.every((t) => nodeOf(t.id).status === 'completed');
     const statuses = thePlan.tasks.map((t) => nodeOf(t.id).status);
+    const budgetExhaustion = allCompleted ? null :
+      (isTotalBudgetError(stopped?.code) ? stopped.code : exhaustedRunBudget(state, budgetLimits, false));
+    if (budgetExhaustion) {
+      if (!isTotalBudgetError(stopped?.code)) stopped = { code: budgetExhaustion, message: 'Total run budget is exhausted' };
+      state.budgetExhaustion = budgetExhaustion;
+      if (budgetLimits !== limits) state.expandedBudget = true;
+      for (const node of Object.values(state.nodes)) {
+        if (node.status !== 'completed') {
+          node.status = 'blocked';
+          node.blockReason = BUDGET_EXHAUSTED;
+        }
+      }
+    } else {
+      delete state.budgetExhaustion;
+    }
     const status = allCompleted ? 'completed'
+      : budgetExhaustion ? BUDGET_EXHAUSTED
       : externalAborted || stopped?.code === 'ECANCEL' ? 'cancelled'
       : !stopped && statuses.includes('paused') && !statuses.includes('failed') ? 'paused' : 'failed';
     state.status = status;
@@ -1534,6 +1778,8 @@ export async function runPlan(plan, options) {
           repairs: n.repairs,
         };
         if (n.error) item.error = { code: n.error.code, message: truncate(n.error.message, 200) };
+        if (n.blockReason) item.blockReason = n.blockReason;
+        if (n.verification) item.verification = n.verification;
         return item;
       }),
       usage: {
@@ -1565,7 +1811,7 @@ export async function runPlan(plan, options) {
           /* keep the original error */
         }
       }
-    } else {
+    } else if (code !== 'ERESUMEBLOCKED') {
       try {
         await fs.writeFile(path.join(runReal, 'failure.json'), JSON.stringify({ at: nowIso(), code, message }));
       } catch {
@@ -1574,16 +1820,7 @@ export async function runPlan(plan, options) {
     }
     throw e;
   } finally {
-    try {
-      if (lockHandle) await lockHandle.close();
-    } catch {
-      /* ignore */
-    }
-    try {
-      await fs.unlink(lockPath);
-    } catch {
-      /* ignore */
-    }
+    await releaseLock();
   }
 }
 

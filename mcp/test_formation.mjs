@@ -2,17 +2,18 @@
 // Uses mock Paratera HTTP and mock Codex CLI — zero paid API calls.
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { callCodexCli, resolveParateraApiKey } from './providers.mjs';
-import { DEFAULT_LIMITS } from './core.mjs';
-import { runSandboxTask } from './sandbox_agent.mjs';
-import { createFormationService } from './server.mjs';
+import { BUDGET_EXHAUSTED, DEFAULT_LIMITS, exhaustedRunBudget, runPlan } from './core.mjs';
+import { compactMessages, runSandboxTask } from './sandbox_agent.mjs';
+import { createFormationService, startStdioServer } from './server.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const makeTemp = (prefix) => fs.mkdtemp(path.join(repo, '.' + prefix));
@@ -131,7 +132,7 @@ test('Stage 2 repairs a real Python test failure in a copy and seals test eviden
       assert.match(url, /\/v1\/chat\/completions$/);
       const body = JSON.parse(init.body);
       assert.equal(body.tool_choice, 'auto');
-      assert.equal(body.tools.length, 5);
+      assert.equal(body.tools.length, 9);
       if (++requests === 1) return reply(400, { error: 'max_tokens too large' });
       assert.equal(body.max_tokens, 32768);
       if (requests === 2) {
@@ -179,7 +180,7 @@ test('Stage 2 repairs a real Python test failure in a copy and seals test eviden
   } });
   const result = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
   assert.equal(result.ok, true, JSON.stringify(result.nodes));
-  assert.equal(requests, 7);
+  assert.equal(requests, 6);
   const taskDir = path.join(locked.runDir, 'tasks', 'impl');
   assert.equal(await fs.readFile(path.join(taskDir, 'src/orig.py'), 'utf8'), initial.replace('return 0', 'return 42'));
   assert.deepEqual(await Promise.all([source, testPath].map(hashFile)), originalHashes);
@@ -302,6 +303,198 @@ function sandboxToolReply(round, ...actions) {
   return Response.json({ choices: [{ message, finish_reason: actions.length ? 'tool_calls' : 'stop' }] });
 }
 
+test('sandbox nudges on declared-output stalls despite green tests, then checkpoints an ignored nudge', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, 'rounds');
+  await fs.mkdir(runDir);
+  const task = { id: 'green-loop', role: 'code', instruction: 'deliver result', outputs: [{ path: 'out.txt', format: 'text' }] };
+  const options = {
+    task, runDir, rootReal: await fs.realpath(ws), planName: 'stall test', limits: DEFAULT_LIMITS,
+    executeTest: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+  };
+  const endpoint = { model: 'mock', apiKey: 'key', baseUrl: 'https://mock.local/v1' };
+  let round = 0;
+  const nudges = [];
+  await assert.rejects(runSandboxTask({
+    ...options,
+    endpoint: { ...endpoint, fetchImpl: async (_url, { body }) => {
+      const { messages } = JSON.parse(body);
+      if (round > 0) {
+        const last = JSON.parse(messages.at(-1).content);
+        assert.equal(last.exitCode, 0);
+        if (last.host_hint) {
+          nudges.push(round);
+          assert.match(last.host_hint, /out\.txt.*promote_artifact.*write_file/);
+          assert.ok(last.scratch_files.some((file) => file.path === `.sandbox-tests/build-${round}.py`));
+          assert.ok(last.scratch_files.every((file) => !/cache|\.pyc$/.test(file.path)));
+        }
+      }
+      round += 1;
+      const script = `.sandbox-tests/build-${round}.py`;
+      const cache = round === 1 ? [
+        ['write_file', { path: '.sandbox-tests/.pytest_cache/token', content: 'cache' }],
+        ['write_file', { path: '.sandbox-tests/token.pyc', content: 'cache' }],
+        ['write_file', { path: '.sandbox-tests/generated.txt', content: 'ready\n' }],
+      ] : [];
+      return sandboxToolReply(round,
+        ...cache, ['write_file', { path: script, content: `print(${round})\n` }],
+        ['run_test', { command: 'python', args: [script] }]);
+    } },
+  }), (e) => {
+    assert.equal(e.diagnostics?.earlyStopReason, 'no_output_progress');
+    assert.equal(e.diagnostics.touchedCount, 0);
+    assert.equal(e.diagnostics.roundsUsed, 25);
+    assert.equal(e.diagnostics.triage.verdict, 'STUCK_PLAN_MISMATCH');
+    assert.match(e.diagnostics.lastTestSummary, /exitCode=0/);
+    return true;
+  });
+  assert.deepEqual(nudges, [12, 15]);
+  let resumeRound = 0;
+  const resumed = await runSandboxTask({
+    ...options, isResume: true,
+    endpoint: { ...endpoint, fetchImpl: async (_url, { body }) => {
+      assert.match(JSON.parse(body).messages[1].content, /RESUMED CHECKPOINT:[\s\S]*promote_artifact/);
+      resumeRound += 1;
+      return resumeRound === 1
+        ? sandboxToolReply(resumeRound, ['promote_artifact', { from_path: '.sandbox-tests/generated.txt', to_path: 'out.txt' }])
+        : sandboxToolReply(resumeRound);
+    } },
+  });
+  assert.equal(resumed.files.get('out.txt').content, 'ready\n');
+  assert.equal(resumed.stats.totalRoundsUsed, 27);
+});
+
+test('sandbox allows incremental edits and bounds repeated identical writes and failures', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, 'rounds');
+  await fs.mkdir(runDir);
+  const task = { id: 'incremental', role: 'code', instruction: 'Deliver the result', requireTest: true,
+    outputs: [{ path: 'out.txt', format: 'text' }] };
+  const options = { task, planName: 'incremental edits', runDir, rootReal: await fs.realpath(ws), limits: DEFAULT_LIMITS };
+  let round = 0;
+  const incremental = await runSandboxTask({
+    ...options,
+    executeTest: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+    endpoint: acceptanceEndpoint(async () => {
+      round++;
+      if (round === 1) return sandboxToolReply(round, ['write_file', { path: 'out.txt', content: 'revision 1' }]);
+      if (round === 13) return sandboxToolReply(round, ['run_test', { command: 'python', args: ['-c', 'assert True'] }]);
+      return sandboxToolReply(round, ['edit_file', { path: 'out.txt', old_text: 'revision ' + (round - 1), new_text: 'revision ' + round }]);
+    }),
+  });
+  assert.equal(round, 13);
+  assert.equal(incremental.files.get('out.txt').content, 'revision 12');
+  assert.equal(incremental.stats.toolCounts.edit_file, 11);
+
+  round = 0;
+  await assert.rejects(runSandboxTask({
+    ...options, task: { ...task, id: 'repeated-failure' },
+    executeTest: async () => ({ exitCode: 1, stdout: 'attempt ' + round, stderr: 'AssertionError: wrong result' }),
+    endpoint: acceptanceEndpoint(async () => {
+      round++;
+      return sandboxToolReply(round, ['write_file', { path: 'out.txt', content: 'same bytes' }],
+        ['run_test', { command: 'python', args: ['-c', 'assert False'] }]);
+    }),
+  }), (e) => {
+    assert.equal(e.blockReason, 'BLOCKED_STALLED');
+    assert.equal(e.diagnostics.verifiedCount, 1);
+    return true;
+  });
+  assert.equal(round, 3);
+  const checkpoint = await readTestJson(path.join(runDir, 'sandbox/repeated-failure/.sandbox_checkpoint.json'));
+  assert.equal(checkpoint.idleRounds, 2);
+  assert.deepEqual(Object.values(checkpoint.failureFingerprints), [3]);
+});
+
+test('sandbox indexes copied inputs and shares safe bounded read coverage across read tools', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, 'reads');
+  await fs.mkdir(runDir);
+  const py = 'class Engine:\r\n    def hidden(self): pass\r\nasync def 驱动(): pass\r\n' +
+    Array.from({ length: 12 }, (_, i) => `def f${i}(): pass\r\n`).join('');
+  const parts = [
+    { label: 'workspace:src/engine.py', text: py },
+    { label: 'workspace:note.txt', text: 'first\nsecond\nthird' },
+    ...Array.from({ length: 2 }, (_, i) => ({ label: `workspace:long-${i}.txt`, text: 'long line\n' + 'x'.repeat(18000) })),
+  ];
+  let round = 0;
+  const outside = path.join(ws, 'outside');
+  await fs.mkdir(outside);
+  await fs.writeFile(path.join(outside, 'private.txt'), 'outside marker');
+  await assert.rejects(runSandboxTask({
+    task: { id: 'batch', role: 'code', instruction: 'deliver result', outputs: [{ path: 'out.txt', format: 'text' }] },
+    planName: 'read test', runDir, rootReal: await fs.realpath(ws), limits: DEFAULT_LIMITS, parts,
+    endpoint: { model: 'mock', apiKey: 'key', baseUrl: 'https://mock.local/v1', fetchImpl: async (_url, { body }) => {
+      const { messages, tools } = JSON.parse(body);
+      round += 1;
+      if (round === 1) {
+        assert.match(messages[0].content, /Prefer read_files/);
+        assert.ok(messages[1].content.includes(`src/engine.py (15 lines, ${Buffer.byteLength(py)} bytes): class Engine, def 驱动`));
+        assert.match(messages[1].content, /def f9\b/);
+        assert.doesNotMatch(messages[1].content, /def (hidden|f10)\b/);
+        assert.match(messages[1].content, /note\.txt \(3 lines, 18 bytes\)/);
+        assert.equal(tools.find((tool) => tool.function.name === 'read_files').function.parameters.properties.paths.maxItems, 8);
+        await fs.symlink(outside, path.join(runDir, 'sandbox/batch/linked'), process.platform === 'win32' ? 'junction' : 'dir');
+        return sandboxToolReply(round, ['read_files', { paths: [
+          'note.txt', 'long-0.txt', 'long-1.txt', '../../../outside/private.txt', 'linked/private.txt',
+        ], max_lines_per_file: 2 }]);
+      }
+      const last = JSON.parse(messages.at(-1).content);
+      if (round === 2) {
+        assert.equal(last.files[0].text, 'first\nsecond');
+        assert.ok(last.files[1].truncated && last.files[2].truncated);
+        assert.ok(last.files.reduce((total, file) => total + (file.text?.length || 0), 0) <= 12000);
+        assert.match(last.files[3].error, /segments/);
+        assert.match(last.files[4].error, /ordinary directory/);
+        assert.doesNotMatch(JSON.stringify(last), /outside marker/);
+        return sandboxToolReply(round, ['read_file', { path: 'long-0.txt', start_line: 2 }]);
+      }
+      if (round === 3) {
+        assert.equal(last.note, undefined, 'A partially returned line must allow a larger follow-up read');
+        return sandboxToolReply(round, ['read_files', { paths: Array(9).fill('note.txt') }]);
+      }
+      if (round === 4) assert.match(last.error, /1 to 8/);
+      if (round >= 5) assert.match(last.note || last.files[0].note, /already read earlier/);
+      return round % 2
+        ? sandboxToolReply(round, ['read_files', { paths: ['note.txt'], max_lines_per_file: 2 }])
+        : sandboxToolReply(round, ['read_file', { path: 'note.txt', start_line: 2, end_line: 2 }]);
+    } },
+  }), (e) => {
+    assert.equal(e.code, 'EACCEPT');
+    assert.equal(e.diagnostics?.roundsUsed, 8);
+    assert.ok(e.diagnostics.toolCounts.read_files > 1);
+    return true;
+  });
+});
+
+test('plan lock warns about code node output load and disjoint top-level directories without blocking', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const svc = createFormationService({ env: testEnv(ws) });
+  const outputs = (directory, count) => Array.from({ length: count }, (_, i) => ({ path: `${directory}/out-${i}.txt` }));
+  const input = [{ from: 'workspace', path: 'src/orig.py' }];
+  const bounded = { id: 'aligned', role: 'code', instruction: 'Update source', inputs: input, outputs: outputs('src', 5) };
+  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+    version: 1, name: '规划静态体检', tasks: [
+      { ...bounded, id: 'overloaded', outputs: outputs('src', 6) },
+      { ...bounded, id: 'mapped', outputs: outputs('results', 1) },
+      bounded,
+      { ...bounded, id: 'research', role: 'research', outputs: outputs('other', 6) },
+    ],
+  } });
+  assert.equal(locked.stage, 'PLANNED');
+  assert.equal(locked.planWarnings.length, 2);
+  assert.match(locked.planWarnings[0], /overloaded.*6.*串联节点/);
+  assert.match(locked.planWarnings[1], /mapped.*src.*results.*路径映射/);
+  assert.equal(await hashFile(path.join(locked.runDir, 'plan.json')), locked.planHash);
+  await svc.closeRun({ workspaceRoot: ws, runId: locked.runId });
+  const aligned = await svc.planLock({ workspaceRoot: ws, plan: { version: 1, name: '目录对齐', tasks: [bounded] } });
+  assert.equal(aligned.planWarnings, undefined);
+});
+
 test('sandbox compacts old reasoning and tool output through all 24 rounds', async (t) => {
   const ws = await mkWorkspace();
   t.after(() => fs.rm(ws, { recursive: true, force: true }));
@@ -311,6 +504,7 @@ test('sandbox compacts old reasoning and tool output through all 24 rounds', asy
   let removedReasoning = false;
   let compactedRead = false;
   let removedWriteExchange = false;
+  let preservedReadIndex = false;
   const originalMessages = new Map();
   const svc = createFormationService({
     env: testEnv(ws), enableSandbox: true,
@@ -319,7 +513,9 @@ test('sandbox compacts old reasoning and tool output through all 24 rounds', asy
       assert.ok(Buffer.byteLength(body) <= Math.floor(DEFAULT_LIMITS.maxInputBytesPerCall * 0.85));
       round++;
       initialMessages ??= messages.slice(0, 2);
-      assert.deepEqual(messages.slice(0, 2), initialMessages);
+      const [originalTask, index] = messages[1].content.split('\n\nREAD RANGES (path, hash, lines):\n');
+      assert.deepEqual([messages[0], { ...messages[1], content: originalTask }], initialMessages);
+      preservedReadIndex ||= /large\.txt \([\da-f]{8}\): \d+-\d+/.test(index || '');
       const toolIds = messages.flatMap((message) => message.tool_calls?.map((call) => call.id) ?? []);
       assert.deepEqual(messages.filter((message) => message.role === 'tool').map((message) => message.tool_call_id), toolIds);
       for (const message of messages.slice(2).slice(-6)) {
@@ -338,16 +534,16 @@ test('sandbox compacts old reasoning and tool output through all 24 rounds', asy
       compactedRead ||= early.some((m) => m.role === 'tool' && JSON.parse(m.content).compacted);
       removedWriteExchange ||= round > 4 && !toolIds.includes('call-1-0');
       if (round <= 2) return sandboxToolReply(round,
-        ['write_file', { path: 'out.py', content: `# ${round} ${'x'.repeat(110000)}\n` }]);
+        ['write_file', { path: 'out.txt', content: `# ${round} ${'x'.repeat(110000)}\n` }]);
       if (round <= 22) return sandboxToolReply(round, ['read_file', sandboxReadArgs(round)]);
-      if (round === 23) return sandboxToolReply(round, ['write_file', { path: 'out.py', content: 'value = 42\n' }]);
+      if (round === 23) return sandboxToolReply(round, ['write_file', { path: 'out.txt', content: 'value = 42\n' }]);
       return sandboxToolReply(round);
     },
   });
   const locked = await svc.planLock({ workspaceRoot: ws, plan: {
     version: 1, name: 'Sandbox context compaction',
     tasks: [{ id: 'impl', role: 'code', instruction: 'Read the input and write the answer.',
-      inputs: [{ from: 'workspace', path: 'large.txt' }], outputs: [{ path: 'out.py', format: 'python' }] }],
+      inputs: [{ from: 'workspace', path: 'large.txt' }], outputs: [{ path: 'out.txt', format: 'text' }] }],
   } });
   const result = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
   assert.equal(result.ok, true, JSON.stringify(result.nodes));
@@ -355,15 +551,18 @@ test('sandbox compacts old reasoning and tool output through all 24 rounds', asy
   assert.ok(removedReasoning);
   assert.ok(compactedRead);
   assert.ok(removedWriteExchange);
-  assert.equal(await fs.readFile(path.join(locked.runDir, 'tasks/impl/out.py'), 'utf8'), 'value = 42\n');
+  assert.ok(preservedReadIndex);
+  assert.equal(await fs.readFile(path.join(locked.runDir, 'tasks/impl/out.txt'), 'utf8'), 'value = 42\n');
 });
 
 test('legacy sandbox resume keeps partial outputs, sealed nodes and the original fingerprint', async (t) => {
   const ws = await mkWorkspace();
   t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  await fs.copyFile(path.join(ws, 'src/orig.py'), path.join(ws, 'src/orig.txt'));
   const updated = 'def old(): return 42\n';
   const added = 'answer = 42\n';
   await fs.writeFile(path.join(ws, 'large.txt'), longSandboxInput);
+  await fs.writeFile(path.join(ws, 'details.txt'), Array.from({ length: 20 }, (_, i) => `detail ${i}`).join('\n'));
   let resuming = false;
   const steps = new Map();
   const fetchImpl = async (_url, { body }) => {
@@ -373,19 +572,21 @@ test('legacy sandbox resume keeps partial outputs, sealed nodes and the original
     steps.set(id, round);
     if (id !== 't1') {
       if (resuming) assert.equal(id, 't2', 'Completed nodes must be reused');
-      return round < (id === 't2' ? 2 : 15)
-        ? sandboxToolReply(round, ['write_file', { path: `${id}.py`, content: `value = ${round}\n` }])
-        : sandboxToolReply(round);
+      if (round === 1) return sandboxToolReply(round, ['write_file', { path: `${id}.txt`, content: 'value = 1\n' }]);
+      if (id !== 't2' && round < 15) {
+        return sandboxToolReply(round, ['read_file', { path: 'details.txt', start_line: round, end_line: round }]);
+      }
+      return sandboxToolReply(round);
     }
     if (!resuming) {
       if (round === 1) return sandboxToolReply(round,
-        ['write_file', { path: 'src/orig.py', content: updated }],
-        ['write_file', { path: 'new.py', content: added }]);
+        ['write_file', { path: 'src/orig.txt', content: updated }],
+        ['write_file', { path: 'new.txt', content: added }]);
       throw new Error('Simulated connection loss after writing sandbox outputs');
     }
     if (round === 1) {
-      assert.match(messages[1].content, /RESUMED SANDBOX PROGRESS:[^\n]*\nsrc\/orig\.py\nnew\.py/);
-      return sandboxToolReply(round, ['read_file', { path: 'src/orig.py' }]);
+      assert.match(messages[1].content, /RESUMED SANDBOX PROGRESS:[^\n]*\nsrc\/orig\.txt\nnew\.txt/);
+      return sandboxToolReply(round, ['read_file', { path: 'src/orig.txt' }]);
     }
     const last = JSON.parse(messages.at(-1).content);
     if (round === 2) assert.equal(last.text, updated);
@@ -397,14 +598,15 @@ test('legacy sandbox resume keeps partial outputs, sealed nodes and the original
   const svc = makeService();
   const makeTask = (id, dependsOn = []) => ({
     id, role: 'code', instruction: 'Write the requested file.', dependsOn,
-    outputs: [{ path: `${id}.py`, format: 'python' }],
+    inputs: [{ from: 'workspace', path: 'details.txt' }],
+    outputs: [{ path: `${id}.txt`, format: 'text' }],
   });
   const locked = await svc.planLock({ workspaceRoot: ws, plan: {
     version: 1, name: 'Legacy sandbox resume',
     tasks: [makeTask('t3'), makeTask('t4'), {
       id: 't1', role: 'code', instruction: 'Update the source and add a second file.', dependsOn: ['t3', 't4'],
-      inputs: ['src/orig.py', 'large.txt'].map((p) => ({ from: 'workspace', path: p })),
-      outputs: ['src/orig.py', 'new.py'].map((p) => ({ path: p, format: 'python' })),
+      inputs: ['src/orig.txt', 'large.txt'].map((p) => ({ from: 'workspace', path: p })),
+      outputs: ['src/orig.txt', 'new.txt'].map((p) => ({ path: p, format: 'text' })),
     }, makeTask('t2', ['t1'])],
   } });
   const manifestFile = path.join(locked.runDir, 'manifest.json');
@@ -419,9 +621,18 @@ test('legacy sandbox resume keeps partial outputs, sealed nodes and the original
   assert.match(first.nodes.find((n) => n.id === 't1').error.message, /Simulated connection loss/);
   const before = await readJson(stateFile);
   assert.equal(before.budget.calls, 32);
+  const { testTimeoutMs: _addedDefault, ...legacyLimits } = oldLimits;
+  const oldFingerprint = createHash('sha256').update(JSON.stringify({
+    plan: before.plan, roles: before.roles, limits: legacyLimits, system: before.system,
+  })).digest('hex');
+  await fs.writeFile(stateFile, JSON.stringify({ ...before, limits: legacyLimits, fingerprint: oldFingerprint }));
+  await fs.writeFile(manifestFile, JSON.stringify({ ...manifest, limits: legacyLimits }));
   const sandbox = path.join(locked.runDir, 'sandbox/t1');
-  assert.equal(await fs.readFile(path.join(sandbox, 'src/orig.py'), 'utf8'), updated);
-  assert.equal(await fs.readFile(path.join(sandbox, 'new.py'), 'utf8'), added);
+  assert.equal(await fs.readFile(path.join(sandbox, 'src/orig.txt'), 'utf8'), updated);
+  assert.equal(await fs.readFile(path.join(sandbox, 'new.txt'), 'utf8'), added);
+  await fs.writeFile(path.join(sandbox, '.sandbox_checkpoint.json'), JSON.stringify({
+    roundsUsed: 2, totalRoundsUsed: 2, touchedCount: 2, totalOutputs: 2, outputHashes: {},
+  }));
   await fs.unlink(path.join(sandbox, 'large.txt'));
 
   resuming = true;
@@ -431,15 +642,15 @@ test('legacy sandbox resume keeps partial outputs, sealed nodes and the original
   assert.equal(result.resumed, true);
   assert.deepEqual(Object.fromEntries(steps), { t3: 15, t4: 15, t1: 24, t2: 2 });
   const after = await readJson(stateFile);
-  assert.equal(after.fingerprint, before.fingerprint);
-  assert.deepEqual(after.limits, oldLimits);
-  assert.deepEqual((await readJson(manifestFile)).limits, oldLimits);
+  assert.equal(after.fingerprint, oldFingerprint);
+  assert.deepEqual(after.limits, legacyLimits);
+  assert.deepEqual((await readJson(manifestFile)).limits, legacyLimits);
   assert.equal(after.budget.calls, 58);
   assert.equal(after.budget.outputTokensReserved, 58 * 65536);
   for (const id of ['t3', 't4']) assert.deepEqual(after.nodes[id], before.nodes[id]);
   const taskDir = path.join(locked.runDir, 'tasks/t1');
-  assert.equal(await fs.readFile(path.join(taskDir, 'src/orig.py'), 'utf8'), updated);
-  assert.equal(await fs.readFile(path.join(taskDir, 'new.py'), 'utf8'), added);
+  assert.equal(await fs.readFile(path.join(taskDir, 'src/orig.txt'), 'utf8'), updated);
+  assert.equal(await fs.readFile(path.join(taskDir, 'new.txt'), 'utf8'), added);
   const evidence = await readJson(path.join(taskDir, '.sandbox_evidence.json'));
   assert.deepEqual(evidence.diffSummary.map((diff) => diff.change), ['modified', 'added']);
   assert.ok(evidence.calls.reduce((bytes, call) => bytes + call.inputBytes, 0) > oldLimits.maxTotalInputBytes);
@@ -982,6 +1193,11 @@ test('DEFAULT_LIMITS output budget covers maxCalls without deadlock and API revi
     const rev = await perTaskSvc.reviewRun({ workspaceRoot: ws, runId: locked.runId });
     assert.equal(rev.verdict, 'BLOCK');
     assert.ok(Array.isArray(rev.truncated) && rev.truncated.length > 0);
+    assert.equal(rev.blocking_issues[0].kind, 'plan');
+    assert.match(rev.blocking_issues[0].fix, /Codex CLI/);
+    const resumeArgs = { workspaceRoot: ws, runId: locked.runId, isResume: true, autoReview: true };
+    assert.deepEqual((await perTaskSvc.getDashboardView(resumeArgs)).run.suggestedRepairs, []);
+    await assert.rejects(perTaskSvc.executeRun(resumeArgs), { code: 'EPLANBLOCKED' });
     assert.equal(codexCalled, 0, 'oversized review packet must fast-fail with zero model tokens');
     assert.ok(fetchImpl);
   } finally {
@@ -1212,8 +1428,12 @@ test('handoff fixes: previewToWork before review, targeted BLOCK repair reuses c
 test('draftPlanFromGoal produces a validated DAG plan directly from natural-language goal', async () => {
   const ws = await mkWorkspace();
   try {
-    const mockCodex = async () => ({
-      text: JSON.stringify({
+    const mockCodex = async ({ system }) => {
+      assert.match(system, /fromScratch/);
+      assert.match(system, /requireTest/);
+      assert.match(system, /testCommand/);
+      assert.match(system, /FORMATION_TEST_OUTPUT_DIR/);
+      return { text: JSON.stringify({
         plan: {
           version: 1,
           name: 'demo-draft',
@@ -1229,8 +1449,8 @@ test('draftPlanFromGoal produces a validated DAG plan directly from natural-lang
         },
         allowedReportOutputs: ['reports/out.md'],
         allowedApplyTargets: ['src/orig.py'],
-      }),
-    });
+      }) };
+    };
     const svc = createFormationService({ env: testEnv(ws), codexImpl: mockCodex });
     const drafted = await svc.draftPlanFromGoal({
       workspaceRoot: ws,
@@ -1659,7 +1879,7 @@ test('efficiency upgrades: concurrency=4, Stage 2 Python AST syntax & write Chin
   }
 });
 
-test('sandbox agent stops re-read loops with diagnostics and nudges wrap-up after passing test', async () => {
+test('sandbox agent stops re-read loops with diagnostics and finishes after passing test', async () => {
   const { runSandboxTask } = await import('./sandbox_agent.mjs');
   const ws = await mkWorkspace();
   const runDir = path.join(ws, '.formation', 'runs', 'run-sandbox-loop');
@@ -1729,9 +1949,8 @@ test('sandbox agent stops re-read loops with diagnostics and nudges wrap-up afte
     );
     assert.ok(readRound <= 10, `re-read loop should stop quickly, ran ${readRound} rounds`);
 
-    // 2) After writing output and passing a test, subsequent extra read triggers wrap-up nudge
+    // 2) The host can complete as soon as the verified output has a passing test.
     let step = 0;
-    let sawWrapUpNudge = false;
     const res = await runSandboxTask({
       task: {
         id: 'nudge-ok',
@@ -1748,20 +1967,8 @@ test('sandbox agent stops re-read loops with diagnostics and nudges wrap-up afte
         baseUrl: 'https://mock.local/v1',
         apiKey: 'k',
         model: 'mock',
-        fetchImpl: async (_url, init) => {
+        fetchImpl: async () => {
           step += 1;
-          const body = JSON.parse(init.body);
-          if (body.messages.some((m) => m.role === 'tool' && String(m.content).includes('Stop calling tools'))) {
-            sawWrapUpNudge = true;
-            return {
-              ok: true,
-              status: 200,
-              text: async () =>
-                JSON.stringify({
-                  choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Done.' } }],
-                }),
-            };
-          }
           const tc =
             step === 1
               ? { name: 'write_file', arguments: JSON.stringify({ path: 'ok.py', content: 'def f():\n    return 2\n' }) }
@@ -1788,8 +1995,8 @@ test('sandbox agent stops re-read loops with diagnostics and nudges wrap-up afte
         },
       },
     });
-    assert.equal(sawWrapUpNudge, true, 'expected wrap-up nudge after passing test');
-    assert.equal(res.summary, 'Done.');
+    assert.equal(step, 2);
+    assert.equal(res.verification.testPassed, true);
   } finally {
     await fs.rm(ws, { recursive: true, force: true });
   }
@@ -1919,13 +2126,13 @@ test('sandbox refreshes changed baselines and upstream inputs without losing unr
   t.after(() => fs.rm(ws, { recursive: true, force: true }));
   const runDir = await fs.mkdtemp(path.join(ws, 'run-'));
   const sandbox = path.join(runDir, 'sandbox', 'impl');
-  const files = ['orig.py', 'keep.py', 'up.py'];
+  const files = ['orig.txt', 'keep.txt', 'up.txt'];
   const parts = (source, upstream, readOnly) => [
-    ['workspace:orig.py', source], ['workspace:keep.py', 'keep = 0\n'],
-    ['workspace:read.txt', readOnly], ['workspace:up.py', upstream], ['task:parent:up.py', upstream],
+    ['workspace:orig.txt', source], ['workspace:keep.txt', 'keep = 0\n'],
+    ['workspace:read.txt', readOnly], ['workspace:up.txt', upstream], ['task:parent:up.txt', upstream],
   ].map(([label, text]) => ({ label, text }));
   const opts = {
-    task: { id: 'impl', role: 'code', instruction: 'Edit the files', outputs: files.map((p) => ({ path: p, format: 'python' })) },
+    task: { id: 'impl', role: 'code', instruction: 'Edit the files', outputs: files.map((p) => ({ path: p, format: 'text' })) },
     planName: 'input provenance', rootReal: await fs.realpath(ws), runDir, limits: DEFAULT_LIMITS,
   };
   let step = 0;
@@ -1933,8 +2140,8 @@ test('sandbox refreshes changed baselines and upstream inputs without losing unr
     ...opts, parts: parts('source = 0\n', 'up = 0\n', 'old'),
     endpoint: { baseUrl: 'https://mock.example', fetchImpl: async () => {
       if (++step === 1) return sandboxToolReply(step,
-        ['write_file', { path: 'keep.py', content: 'keep = 1\n' }],
-        ['write_file', { path: 'up.py', content: 'up = 1\n' }]);
+        ['write_file', { path: 'keep.txt', content: 'keep = 1\n' }],
+        ['write_file', { path: 'up.txt', content: 'up = 1\n' }]);
       throw new Error('interrupted after work was copied');
     } },
   }), /interrupted/);
@@ -1951,11 +2158,11 @@ test('sandbox refreshes changed baselines and upstream inputs without losing unr
         return sandboxToolReply(step);
       }
       if (step === 2) {
-        assert.match(messages.at(-1).content, /orig\.py: output was not written/);
-        assert.match(messages.at(-1).content, /up\.py: output was not written/);
+        assert.match(messages.at(-1).content, /orig\.txt: output was not written/);
+        assert.match(messages.at(-1).content, /up\.txt: output was not written/);
         return sandboxToolReply(step,
-          ['write_file', { path: 'orig.py', content: 'source = 3\n' }],
-          ['write_file', { path: 'up.py', content: 'up = 3\n' }]);
+          ['write_file', { path: 'orig.txt', content: 'source = 3\n' }],
+          ['write_file', { path: 'up.txt', content: 'up = 3\n' }]);
       }
       return sandboxToolReply(step);
     } },
@@ -1965,10 +2172,12 @@ test('sandbox refreshes changed baselines and upstream inputs without losing unr
 
 test('a paused repair resumes the same round, retains unchanged written outputs and keeps its ledger', async (t) => {
   const ws = await mkWorkspace();
+  await fs.writeFile(path.join(ws, 'details.txt'), Array.from({ length: 60 }, (_, i) => `detail ${i}`).join('\n'));
   t.after(() => fs.rm(ws, { recursive: true, force: true }));
   const original = await fs.readFile(path.join(ws, 'src/orig.py'), 'utf8');
+  await fs.writeFile(path.join(ws, 'src/orig.txt'), original);
   const resetBaseline = 'reset_value = 0\n';
-  await fs.writeFile(path.join(ws, 'reset.py'), resetBaseline);
+  await fs.writeFile(path.join(ws, 'reset.txt'), resetBaseline);
   let phase = 'initial';
   let calls = 0;
   let reviews = 0;
@@ -1988,28 +2197,34 @@ test('a paused repair resumes the same round, retains unchanged written outputs 
       assert.match(prompt, /REVIEW REPAIR FEEDBACK:[\s\S]*adjust edge/);
       if (calls === 54) {
         const feedback = messages.at(-1).content;
-        assert.match(feedback, /reset\.py: output was not written/);
+        assert.match(feedback, /reset\.txt: output was not written/);
         assert.doesNotMatch(feedback, /src\/orig\.py: output was not written/);
-        return sandboxToolReply(calls, ['write_file', { path: 'reset.py', content: 'reset_value = 2\n' }]);
+        return sandboxToolReply(calls, ['write_file', { path: 'reset.txt', content: 'reset_value = 2\n' }]);
       }
       return sandboxToolReply(calls);
     }
+    if (phase === 'repair') {
+      if (calls === 3) return sandboxToolReply(calls, ['write_file', { path: 'src/orig.txt', content: original }]);
+      if (calls === 23) return sandboxToolReply(calls, ['write_file', { path: 'reset.txt', content: 'reset_value = 1\n' }]);
+      if (calls === 43) return sandboxToolReply(calls, ['write_file', { path: 'partial.txt', content: 'revision = 43\n' }]);
+      return sandboxToolReply(calls, ['read_file', { path: 'details.txt', start_line: calls, end_line: calls }]);
+    }
     return sandboxToolReply(calls,
-      ['write_file', { path: 'src/orig.py', content: original }],
-      ['write_file', { path: 'reset.py', content: 'reset_value = 1\n' }],
-      ['write_file', { path: 'partial.py', content: 'revision = ' + calls + '\n' }]);
+      ['write_file', { path: 'src/orig.txt', content: original }],
+      ['write_file', { path: 'reset.txt', content: 'reset_value = 1\n' }],
+      ['write_file', { path: 'partial.txt', content: 'revision = ' + calls + '\n' }]);
   };
   const makeService = () => createFormationService({
     env: testEnv(ws), enableSandbox: true, fetchImpl,
     codexImpl: async () => ++reviews === 1
-      ? reviewReply([{ location: 'partial.py', issue: 'edge', fix: 'adjust edge', taskIds: ['impl', 'peer'] }])
+      ? reviewReply([{ location: 'partial.txt', issue: 'edge', fix: 'adjust edge', taskIds: ['impl', 'peer'] }])
       : reviewReply(),
   });
   const svc = makeService();
   const locked = await svc.planLock({ workspaceRoot: ws, plan: {
     version: 1, name: 'pause repair', tasks: [
-      { ...SAMPLE_PLAN.tasks[0], inputs: ['src/orig.py', 'reset.py'].map((p) => ({ from: 'workspace', path: p })),
-        outputs: ['src/orig.py', 'partial.py', 'reset.py'].map((p) => ({ path: p, format: 'python' })) },
+      { ...SAMPLE_PLAN.tasks[0], inputs: ['src/orig.txt', 'reset.txt', 'details.txt'].map((p) => ({ from: 'workspace', path: p })),
+        outputs: ['src/orig.txt', 'partial.txt', 'reset.txt'].map((p) => ({ path: p, format: 'text' })) },
       { id: 'peer', role: 'write', instruction: 'Write peer output', outputs: [{ path: 'peer.txt', format: 'text' }] },
     ],
   } });
@@ -2019,11 +2234,13 @@ test('a paused repair resumes the same round, retains unchanged written outputs 
   const checkpoint = path.join(locked.runDir, 'sandbox/impl/.sandbox_checkpoint.json');
   assert.equal((await svc.executeRun(args)).stage, 'EXECUTED');
   assert.equal((await svc.reviewRun(args)).verdict, 'BLOCK');
+  await Promise.all(['partial.txt', 'reset.txt'].map((p) => fs.unlink(path.join(locked.runDir, 'sandbox/impl', p))));
   phase = 'repair';
   const paused = await svc.executeRun({ ...args, isResume: true, autoReview: true, maxAutoRounds: 2 });
   assert.equal(paused.status, 'paused');
   assert.equal(paused.stage, 'PAUSED');
   assert.equal(paused.nodes.find((n) => n.id === 'impl').error.code, 'EPAUSED');
+  assert.equal(paused.nodes.find((n) => n.id === 'impl').blockReason, 'PAUSED_BUDGET');
   assert.equal((await svc.getStatus(args)).stage, 'PAUSED');
   assert.equal((await readTestJson(path.join(ws, '.formation/active_run.json'))).stage, 'PAUSED');
   const before = await readTestJson(stateFile);
@@ -2040,7 +2257,7 @@ test('a paused repair resumes the same round, retains unchanged written outputs 
   await fs.writeFile(path.join(opDir, '99999999-12345678-1234-1234-1234-123456789abc'), '');
   const restarted = makeService();
   assert.equal((await restarted.getDashboardView(args)).run.stage, 'PAUSED');
-  await fs.writeFile(path.join(locked.runDir, 'sandbox/impl/reset.py'), resetBaseline);
+  await fs.writeFile(path.join(locked.runDir, 'sandbox/impl/reset.txt'), resetBaseline);
   phase = 'resume';
   const resumed = await restarted.executeRun({ ...args, isResume: true });
   assert.equal(resumed.stage, 'REVIEW_PASSED');
@@ -2334,6 +2551,98 @@ test('dashboard keeps edits only for the current review and renders escaped prog
   core.state.dashRun.reviewProgress.startedAt = 'invalid';
   core.updateReviewElapsed();
   assert.equal(clock.textContent, '');
+});
+
+test('dashboard requires fresh confirmation or guidance for risky resumes and escapes its HTML', async () => {
+  const source = await fs.readFile(new URL('ui/src/app.js', import.meta.url), 'utf8');
+  const code = source.replace(/^import[\s\S]*?from '@modelcontextprotocol\/ext-apps';/, '')
+    .replace(/^boot\(\)\.catch\([^\n]+$/m, '');
+  const handlers = new Map();
+  const bound = (id) => ({ addEventListener: (event, fn) => handlers.set(`${id}:${event}`, fn) });
+  const button = { ...bound('resume'), dataset: { dashAct: 'resume' }, disabled: true };
+  const root = {
+    querySelector: () => button,
+    querySelectorAll: (selector) => selector === '[data-dash-act]' ? [button] : [],
+  };
+  const fields = { app: root, 'dash-resume-guidance': bound('guidance'), 'dash-resume-confirm': bound('confirm') };
+  const requests = [];
+  let run;
+  const core = vm.runInNewContext(code + '\n({state, refreshDashboard, renderDashboardHtml, runIntervention});', {
+    AbortController,
+    document: { getElementById: (id) => fields[id] || null, addEventListener() {} },
+    App: class {
+      async callServerTool(request) {
+        if (request.name === 'formation_dashboard_get') {
+          return { structuredContent: { workspaceRoot: 'C:/one', run: structuredClone(run) } };
+        }
+        requests.push(request);
+        return { structuredContent: { ok: true, async: true, stage: 'RUNNING' } };
+      }
+    },
+  });
+  const marker = '</textarea><audit-marker>';
+  const setRun = (stage, blockReason, diagnostics) => ({
+    runId: 'same', stage, isActive: true, name: 'resume',
+    nodes: [{ id: 'impl', status: 'paused', blockReason, diagnostics, verification: { verifiedCount: 5, totalOutputs: 7 } }],
+  });
+  for (const [stage, blockReason, diag] of [
+    ['PAUSED', 'BLOCKED_PLAN', { pauseCount: 2 }],
+    ['FAILED', 'BLOCKED_STALLED', { totalRoundsUsed: 100 }],
+    ['FAILED', 'BLOCKED_ENVIRONMENT', { triage: { verdict: 'STUCK_ENVIRONMENT', reason: marker } }],
+  ]) {
+    run = setRun(stage, blockReason, diag);
+    await core.refreshDashboard(false);
+    const html = core.renderDashboardHtml();
+    assert.match(html, /已验证 5\/7/);
+    assert.ok(html.includes(blockReason));
+    assert.match(html, /class="btn btn-sm" data-dash-act="resume" disabled/);
+    assert.ok(html.indexOf('dash-resume-confirm') > html.indexOf('node-list'));
+    assert.doesNotMatch(html, /<audit-marker/);
+    await core.runIntervention('resume');
+    assert.equal(requests.length, 0);
+  }
+  handlers.get('guidance:input')({ target: { value: '  ' } });
+  assert.equal(button.disabled, true);
+  handlers.get('confirm:change')({ target: { checked: true } });
+  assert.equal(button.disabled, false);
+  await core.runIntervention('resume');
+  assert.equal(requests[0].name, 'formation_resume');
+  assert.equal(requests[0].arguments.guidance, undefined);
+  assert.equal(requests[0].arguments.approveBlocked, true);
+  assert.equal(core.state.dashResumeConfirmed, false);
+  await core.runIntervention('resume');
+  assert.equal(requests.length, 1);
+
+  handlers.get('guidance:input')({ target: { value: ` ${marker} ` } });
+  assert.equal(button.disabled, false);
+  const guidedHtml = core.renderDashboardHtml();
+  assert.match(guidedHtml, /&lt;\/textarea&gt;&lt;audit-marker&gt;/);
+  assert.doesNotMatch(guidedHtml, /<audit-marker/);
+  await core.runIntervention('resume');
+  assert.equal(requests[1].arguments.guidance, marker);
+  assert.equal(core.state.dashResumeGuidance, '');
+
+  run = setRun('PAUSED', 'PAUSED_BUDGET', { pauseCount: 1, totalRoundsUsed: 50 });
+  await core.refreshDashboard(false);
+  const normal = core.renderDashboardHtml();
+  assert.match(normal, /class="btn btn-sm btn-primary" data-dash-act="resume"\s*>/);
+  assert.doesNotMatch(normal, /dash-resume-confirm/);
+
+  run = setRun('BLOCKED_BUDGET_EXHAUSTED', 'BLOCKED_BUDGET_EXHAUSTED', null);
+  await core.refreshDashboard(false);
+  const terminal = core.renderDashboardHtml();
+  assert.match(terminal, /累计预算已用尽.*结束并解锁/);
+  assert.doesNotMatch(terminal, /data-dash-act="resume"/);
+  await core.runIntervention('resume');
+  assert.equal(requests.length, 2);
+
+  const packaged = await fs.readFile(new URL('ui/settings.html', import.meta.url), 'utf8');
+  assert.equal([...packaged.matchAll(/<\/?script(?=[\s/>])/gi)].length, 2);
+  const script = /<script>([\s\S]+)<\/script>/i.exec(packaged)[1];
+  assert.doesNotThrow(() => new vm.Script(script));
+  assert.match(script, /dash-resume-confirm/);
+  assert.match(script, /BLOCKED_BUDGET_EXHAUSTED/);
+  assert.match(script, /dashResumeConfirmed/);
 });
 
 test('dashboard recovers interrupted execution and review without exposing a partial gate', async (t) => {
@@ -2717,4 +3026,1034 @@ test('sandbox Python can import builtin plot_kit and docx_kit read-only and gene
   } finally {
     await fs.rm(ws, { recursive: true, force: true });
   }
+});
+
+test('sandbox run_test allows os.devnull and resolved devnull writes without sandbox denial', async () => {
+  const ws = await mkWorkspace();
+  try {
+    const runDir = path.join(ws, '.formation', 'runs', 'devnull-test');
+    await fs.mkdir(runDir, { recursive: true });
+    let step = 0;
+    const script = [
+      'import os',
+      'with open(os.devnull, "w", encoding="utf-8") as f:',
+      '    f.write("ok1\\n")',
+      'resolved = os.path.realpath(os.devnull)',
+      'with open(resolved, "w", encoding="utf-8") as f:',
+      '    f.write("ok2\\n")',
+      'print("DEVNULL_OK")',
+      '',
+    ].join('\n');
+    const res = await runSandboxTask({
+      task: { id: 'devnull', role: 'code', instruction: 'test devnull', outputs: [{ path: 'check.py', format: 'python' }] },
+      planName: 'devnull-plan',
+      rootReal: await fs.realpath(ws),
+      runDir,
+      parts: [],
+      limits: { ...DEFAULT_LIMITS, maxCalls: 10 },
+      endpoint: {
+        baseUrl: 'https://mock.local/v1',
+        apiKey: 'k',
+        model: 'mock',
+        fetchImpl: async () => {
+          step += 1;
+          if (step === 1) return sandboxToolReply(step, ['write_file', { path: 'check.py', content: script }]);
+          if (step === 2) return sandboxToolReply(step, ['run_test', { command: 'python', args: ['check.py'] }]);
+          return {
+            ok: true, status: 200,
+            text: async () => JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Done.' } }] }),
+          };
+        },
+      },
+    });
+    assert.equal(res.testLogs[0].exitCode, 0, `devnull script failed: ${res.testLogs[0].stderr}`);
+    assert.match(res.testLogs[0].stdout, /DEVNULL_OK/);
+  } finally {
+    await fs.rm(ws, { recursive: true, force: true });
+  }
+});
+
+test('promote_artifact copies generated scratch file to declared output and rejects escapes or undeclared targets', async () => {
+  const ws = await mkWorkspace();
+  try {
+    const runDir = path.join(ws, '.formation', 'runs', 'promote-test');
+    await fs.mkdir(runDir, { recursive: true });
+    const toolErrors = [];
+    let step = 0;
+    const genCode = [
+      'import os',
+      'os.makedirs(".sandbox-tests/final", exist_ok=True)',
+      'with open(".sandbox-tests/final/table.csv", "w", encoding="utf-8", newline="\\n") as f:',
+      '    f.write("id,val\\n1,42.5\\n2,99.0\\n")',
+      'print("GENERATED")',
+      '',
+    ].join('\n');
+    const res = await runSandboxTask({
+      task: {
+        id: 'prom',
+        role: 'code',
+        instruction: 'generate csv in scratch and promote it',
+        outputs: [
+          { path: 'gen.py', format: 'python' },
+          { path: 'outputs/table.csv', format: 'text' },
+        ],
+      },
+      planName: 'promote-plan',
+      rootReal: await fs.realpath(ws),
+      runDir,
+      parts: [],
+      limits: { ...DEFAULT_LIMITS, maxCalls: 16 },
+      endpoint: {
+        baseUrl: 'https://mock.local/v1',
+        apiKey: 'k',
+        model: 'mock',
+        fetchImpl: async (_url, init) => {
+          const body = JSON.parse(init.body);
+          for (const m of body.messages) {
+            if (m.role === 'tool' && typeof m.content === 'string' && m.content.includes('"error"')) {
+              toolErrors.push(JSON.parse(m.content).error);
+            }
+          }
+          step += 1;
+          if (step === 1) return sandboxToolReply(step, ['write_file', { path: 'gen.py', content: genCode }]);
+          if (step === 2) return sandboxToolReply(step, ['run_test', { command: 'python', args: ['gen.py'] }]);
+          if (step === 3) {
+            return sandboxToolReply(
+              step,
+              ['promote_artifact', { from_path: 'gen.py', to_path: 'outputs/table.csv' }],
+              ['promote_artifact', { from_path: '.sandbox-tests/final/table.csv', to_path: 'undeclared.csv' }],
+              ['promote_artifact', { from_path: '.sandbox-tests/final/table.csv', to_path: 'outputs/table.csv' }],
+            );
+          }
+          return {
+            ok: true, status: 200,
+            text: async () => JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Promoted.' } }] }),
+          };
+        },
+      },
+    });
+    assert.equal(res.files.get('outputs/table.csv')?.content, 'id,val\n1,42.5\n2,99.0\n');
+    assert.ok(toolErrors.some((e) => /Source path must be inside \.sandbox-tests\//i.test(e)));
+    assert.ok(toolErrors.some((e) => /not a declared output/i.test(e)));
+    assert.equal(res.stats.toolCounts.promote_artifact, 3);
+    assert.ok(res.stats.avgToolsPerRound > 1);
+  } finally {
+    await fs.rm(ws, { recursive: true, force: true });
+  }
+});
+
+test('compactMessages drops payload below target budget while keeping system, initial user, and latest exchange', () => {
+  const messages = [
+    { role: 'system', content: 'SYSTEM PROMPT' },
+    { role: 'user', content: 'INITIAL TASK' },
+  ];
+  for (let i = 1; i <= 10; i++) {
+    messages.push({
+      role: 'assistant',
+      content: null,
+      reasoning_content: 'R'.repeat(6000),
+      tool_calls: [{ id: `tc-${i}`, type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: `f${i}.py` }) } }],
+    });
+    messages.push({
+      role: 'tool',
+      tool_call_id: `tc-${i}`,
+      content: JSON.stringify({ text: 'X'.repeat(8000) }),
+    });
+  }
+  const before = Buffer.byteLength(JSON.stringify(messages));
+  const target = Math.floor(before * 0.55);
+  compactMessages(messages, target);
+  const after = Buffer.byteLength(JSON.stringify(messages));
+  assert.ok(after <= target, `expected compacted size ${after} <= ${target}`);
+  assert.equal(messages[0].content, 'SYSTEM PROMPT');
+  assert.equal(messages[1].content, 'INITIAL TASK');
+  assert.equal(messages[messages.length - 1].tool_call_id, 'tc-10');
+});
+
+test('sandbox stall early-stops on repeated sandbox denials, saves scratch inventory + rule triage fallback, and injects handoff on resume', async () => {
+  const ws = await mkWorkspace();
+  try {
+    const runDir = path.join(ws, '.formation', 'runs', 'triage-test');
+    await fs.mkdir(runDir, { recursive: true });
+    let step = 0;
+    const denyScript = 'open("forbidden_root.txt", "w").write("no")\n';
+    await assert.rejects(
+      runSandboxTask({
+        task: { id: 'triage', role: 'code', instruction: 'produce out.txt', outputs: [{ path: 'out.txt', format: 'text' }] },
+        planName: 'triage-plan',
+        rootReal: await fs.realpath(ws),
+        runDir,
+        parts: [],
+        limits: { ...DEFAULT_LIMITS, maxCalls: 20 },
+        endpoint: {
+          baseUrl: 'https://mock.local/v1',
+          apiKey: 'k',
+          model: 'mock',
+          fetchImpl: async () => {
+            step += 1;
+            if (step === 1) return sandboxToolReply(step, ['write_file', { path: '.sandbox-tests/bad.py', content: denyScript }]);
+            return sandboxToolReply(step, ['run_test', { command: 'python', args: ['.sandbox-tests/bad.py'] }]);
+          },
+        },
+        triageEndpoint: {
+          baseUrl: 'https://triage.invalid/v1',
+          apiKey: 'k',
+          model: 'triage-mock',
+          fetchImpl: async () => { throw new Error('network down'); },
+        },
+      }),
+      (err) => {
+        assert.equal(err.code, 'EACCEPT');
+        assert.equal(err.diagnostics?.pauseCount, 1);
+        assert.equal(err.diagnostics?.totalRoundsUsed, 4);
+        assert.equal(err.diagnostics?.triage?.verdict, 'STUCK_ENVIRONMENT');
+        assert.equal(err.diagnostics?.triage?.source, 'rule');
+        assert.ok(err.diagnostics?.scratchFileCount >= 1);
+        return true;
+      },
+    );
+
+    let sawResumeContext = '';
+    step = 0;
+    const resumed = await runSandboxTask({
+      task: { id: 'triage', role: 'code', instruction: 'produce out.txt', outputs: [{ path: 'out.txt', format: 'text' }] },
+      planName: 'triage-plan',
+      rootReal: await fs.realpath(ws),
+      runDir,
+      parts: [],
+      limits: { ...DEFAULT_LIMITS, maxCalls: 20 },
+      isResume: true,
+      humanGuidance: 'Write directly via write_file or promote_artifact.',
+      endpoint: {
+        baseUrl: 'https://mock.local/v1',
+        apiKey: 'k',
+        model: 'mock',
+        fetchImpl: async (_url, init) => {
+          const body = JSON.parse(init.body);
+          if (!sawResumeContext) sawResumeContext = body.messages[1].content;
+          step += 1;
+          if (step === 1) return sandboxToolReply(step, ['write_file', { path: 'out.txt', content: 'ok\n' }]);
+          return {
+            ok: true, status: 200,
+            text: async () => JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Fixed.' } }] }),
+          };
+        },
+      },
+    });
+    assert.match(sawResumeContext, /RESUMED CHECKPOINT:/);
+    assert.match(sawResumeContext, /\.sandbox-tests\/bad\.py/);
+    assert.match(sawResumeContext, /HUMAN GUIDANCE/);
+    assert.match(sawResumeContext, /promote_artifact/);
+    assert.equal(resumed.stats.totalRoundsUsed, 6);
+    assert.equal(resumed.stats.pauseCount, 1);
+  } finally {
+    await fs.rm(ws, { recursive: true, force: true });
+  }
+});
+
+test('formation_resume forwards human guidance to sandbox without consuming reviewRepairs', async () => {
+  const ws = await mkWorkspace();
+  try {
+    let phase = 1;
+    let sawGuidance = '';
+    const fetchImpl = async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const userText = body.messages[1]?.content || '';
+      if (phase === 1) {
+        if (body.messages.length === 2) {
+          return sandboxToolReply(1, ['write_file', { path: '.sandbox-tests/bad.py', content: 'open("bad.txt", "w").write("x")\n' }]);
+        }
+        return sandboxToolReply(body.messages.length, ['run_test', { command: 'python', args: ['.sandbox-tests/bad.py'] }]);
+      }
+      if (!sawGuidance) sawGuidance = userText;
+      if (body.messages.length === 2) {
+        return sandboxToolReply(1, ['write_file', { path: 'out.py', content: 'x = 1\n' }]);
+      }
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Done with guidance.' } }] }),
+      };
+    };
+
+    const svc = createFormationService({ env: testEnv(ws), fetchImpl, codexImpl: async () => reviewReply() });
+    const locked = await svc.planLock({
+      workspaceRoot: ws,
+      plan: {
+        version: 1,
+        name: 'guidance-test',
+        tasks: [{ id: 't1', role: 'code', instruction: 'write out.py', outputs: [{ path: 'out.py', format: 'python' }] }],
+      },
+    });
+
+    const first = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId, enableSandbox: true });
+    assert.equal(first.ok, false);
+    const dashBefore = await svc.getDashboardView({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(dashBefore.run.reviewRepairs, 0);
+    assert.equal(dashBefore.run.nodes[0].diagnostics?.triage?.verdict, 'STUCK_ENVIRONMENT');
+
+    phase = 2;
+    const resumed = await svc.executeRun({
+      workspaceRoot: ws,
+      runId: locked.runId,
+      isResume: true,
+      enableSandbox: true,
+      guidance: 'Do not write to root from Python; write out.py via write_file.',
+    });
+    assert.equal(resumed.ok, true);
+    assert.equal(resumed.stage, 'EXECUTED');
+    assert.match(sawGuidance, /HUMAN GUIDANCE/);
+    assert.match(sawGuidance, /Do not write to root from Python/);
+    const dashAfter = await svc.getDashboardView({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(dashAfter.run.reviewRepairs, 0);
+    assert.equal(dashAfter.run.nodes[0].diagnostics, null);
+    assert.ok(dashAfter.run.nodes[0].sandboxStats?.totalRoundsUsed >= 5);
+    await svc.closeRun({ workspaceRoot: ws, runId: locked.runId });
+  } finally {
+    await fs.rm(ws, { recursive: true, force: true });
+  }
+});
+
+const acceptanceEndpoint = (fetchImpl) => ({
+  baseUrl: 'https://sandbox.mock/v1', apiKey: 'test', model: 'mock', fetchImpl,
+});
+const acceptanceRoles = Object.fromEntries(['code', 'write', 'research', 'figure', 'review']
+  .map((role) => [role, { provider: 'mock', model: 'mock' }]));
+const successfulTest = { exitCode: 0, stdout: '', stderr: '' };
+const testAction = ['run_test', { command: 'python', args: ['simulate.py'] }];
+
+test('acceptance A: host collects five CSVs from one batch and commits after two Markdown writes', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, '.formation/runs/acceptance-a');
+  const csvs = Array.from({ length: 5 }, (_, i) => ({
+    path: 'results/table-' + i + '.csv', format: 'text', mustContain: ['value'],
+    fromScratch: 'final/table-' + i + '.csv',
+  }));
+  const plan = { version: 1, name: 'Rerun simulation', tasks: [{
+    id: 'rerun', role: 'code', instruction: 'Run the simulation and document the results.',
+    outputs: [...csvs, ...['summary.md', 'method.md'].map((p) => ({ path: p, mustContain: ['#'], presentationOnly: true }))],
+  }] };
+  let requests = 0;
+  let runs = 0;
+  const result = await runPlan(plan, {
+    root: ws, runDir, roles: acceptanceRoles, generate: () => assert.fail('Expected sandbox execution'),
+    sandboxRunner: (opts) => runSandboxTask({
+      ...opts,
+      executeTest: async (sandbox, _command, _args, _signal, batch) => {
+        runs++;
+        const batchDir = path.join(sandbox, batch);
+        assert.deepEqual(await fs.readdir(batchDir), []);
+        await fs.mkdir(path.join(batchDir, 'final'));
+        for (const [i, output] of csvs.entries()) {
+          await fs.writeFile(path.join(batchDir, output.fromScratch), 'value\n' + i + '\n');
+        }
+        return successfulTest;
+      },
+      endpoint: acceptanceEndpoint(async (_url, { body }) => {
+        ++requests;
+        if (requests === 1) return sandboxToolReply(requests, testAction);
+        assert.equal(requests, 2, 'The host must finish without another model request');
+        const testResult = JSON.parse(JSON.parse(body).messages.at(-1).content);
+        assert.deepEqual(testResult.collected, csvs.map((o) => o.path));
+        assert.deepEqual(testResult.verification, { verifiedCount: 5, touchedCount: 5, totalOutputs: 7, testPassed: true });
+        const state = await readTestJson(path.join(runDir, 'state.json'));
+        assert.equal(state.nodes.rerun.verification.verifiedCount, 5);
+        assert.deepEqual(state.nodes.rerun.outputs, []);
+        return sandboxToolReply(requests,
+          ['write_file', { path: 'summary.md', content: '# Summary\n' }],
+          ['write_file', { path: 'method.md', content: '# Method\n' }]);
+      }),
+    }),
+  });
+  assert.equal(result.ok, true, JSON.stringify(result.nodes));
+  assert.equal(requests, 2);
+  assert.equal(runs, 1);
+  assert.equal(result.nodes[0].verification.verifiedCount, 7);
+  const evidence = await readTestJson(path.join(runDir, 'tasks/rerun/.sandbox_evidence.json'));
+  assert.equal(evidence.stats.toolCounts.promote_artifact, 0);
+  assert.equal(evidence.stats.toolCounts.write_file, 2);
+  for (const [i, output] of csvs.entries()) {
+    assert.equal(await fs.readFile(path.join(runDir, 'tasks/rerun', output.path), 'utf8'), 'value\n' + i + '\n');
+  }
+});
+
+test('acceptance B: interrupted generation and publishing recover only candidates from the current version', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, '.formation/runs/acceptance-b');
+  const checkpointPath = path.join(runDir, 'sandbox/rerun/.sandbox_checkpoint.json');
+  const publishedDoc = path.join(runDir, 'tasks/rerun/summary.md');
+  const inputFile = path.join(ws, '_work/spec.md');
+  const plan = { version: 1, name: 'Batch recovery', tasks: [{
+    id: 'rerun', role: 'code', instruction: 'Generate one table and describe it.',
+    inputs: [{ from: 'workspace', path: '_work/spec.md' }],
+    outputs: [{ path: 'table.csv', fromScratch: 'table.csv', mustContain: ['value'] }, { path: 'summary.md', presentationOnly: true }],
+  }, {
+    id: 'downstream', role: 'write', instruction: 'Read both results.', dependsOn: ['rerun'],
+    inputs: ['table.csv', 'summary.md'].map((p) => ({ from: 'task', task: 'rerun', path: p })),
+    outputs: [{ path: 'downstream.txt' }],
+  }] };
+  let phase = 'generate';
+  let requests = 0;
+  let downstream = 0;
+  const batches = [];
+  const options = {
+    root: ws, runDir, roles: acceptanceRoles,
+    generate: async () => {
+      downstream++;
+      return { text: JSON.stringify({ summary: '', files: [{ path: 'downstream.txt', content: 'done' }] }) };
+    },
+    sandboxRunner: (opts) => runSandboxTask({
+      ...opts,
+      executeTest: async (sandbox, _command, _args, _signal, batch) => {
+        batches.push(batch);
+        assert.deepEqual(await fs.readdir(path.join(sandbox, batch)), []);
+        if (phase === 'generate') await fs.writeFile(path.join(sandbox, batch, 'table.csv'), 'value\nold\n');
+        return successfulTest;
+      },
+      endpoint: acceptanceEndpoint(async (_url, { body }) => {
+        requests++;
+        const messages = JSON.parse(body).messages;
+        if (phase === 'generate') {
+          if (requests === 1) return sandboxToolReply(requests, testAction);
+          return new Response('Interrupted after generation', { status: 400 });
+        }
+        if (phase === 'publish') {
+          assert.match(messages[1].content, /RESUMED CHECKPOINT/);
+          assert.match(messages[1].content, /table\.csv/);
+          // Force a failure after the first declared output is written.
+          await fs.mkdir(publishedDoc, { recursive: true });
+          return sandboxToolReply(requests, ['write_file', { path: 'summary.md', content: '# Old result\n' }]);
+        }
+        if (phase === 'recover') assert.fail('Verified outputs must recover without another model call');
+        assert.doesNotMatch(messages[1].content, /RESUMED SANDBOX PROGRESS/);
+        if (messages.length === 2) {
+          return sandboxToolReply(requests,
+            ['promote_artifact', { from_path: batches[0] + '/table.csv', to_path: 'table.csv' }],
+            testAction, ['write_file', { path: 'summary.md', content: '# New result\n' }]);
+        }
+        assert.match(messages.find((message) => message.role === 'tool').content, /managed by the host/);
+        const testResult = messages.find((message) => message.role === 'tool' && JSON.parse(message.content).verification);
+        assert.equal(JSON.parse(testResult.content).verification.verifiedCount, 0);
+        return new Response('No current table was generated', { status: 400 });
+      }),
+    }),
+  };
+  assert.equal((await runPlan(plan, options)).ok, false);
+  const original = await readTestJson(checkpointPath);
+  assert.equal(original.version, 2);
+  assert.equal(original.verifiedCount, 1);
+  assert.ok(original.verified['table.csv'].sha256);
+  assert.equal(original.budget.calls, 2);
+
+  phase = 'publish';
+  const interrupted = await runPlan(plan, options);
+  assert.equal(interrupted.ok, false);
+  assert.deepEqual(interrupted.nodes[0].outputs, []);
+  assert.equal(downstream, 0);
+  assert.equal((await readTestJson(checkpointPath)).verifiedCount, 2);
+  await fs.rmdir(publishedDoc);
+  phase = 'recover';
+  const recovered = await runPlan(plan, options);
+  assert.equal(recovered.ok, true, JSON.stringify(recovered.nodes));
+  assert.equal(downstream, 1);
+  assert.equal(requests, 3);
+  assert.equal(await fs.readFile(path.join(runDir, 'tasks/rerun/table.csv'), 'utf8'), 'value\nold\n');
+
+  await fs.writeFile(inputFile, 'new input');
+  phase = 'new-version';
+  const stale = await runPlan(plan, options);
+  assert.equal(stale.ok, false);
+  assert.deepEqual(stale.nodes[0].outputs, []);
+  assert.equal(downstream, 1);
+  assert.equal(batches.length, 2);
+  assert.notEqual(batches[0], batches[1]);
+  const checkpoint = await readTestJson(checkpointPath);
+  assert.notEqual(checkpoint.generation, original.generation);
+  assert.equal(checkpoint.verified['table.csv'], undefined);
+
+  for (const mode of ['cancel', 'timeout']) {
+    const controller = new AbortController();
+    let turn = 0;
+    const task = { ...plan.tasks[0], id: mode };
+    await assert.rejects(runSandboxTask({
+      task, planName: plan.name, rootReal: await fs.realpath(ws), runDir, signal: controller.signal,
+      limits: { ...DEFAULT_LIMITS, callTimeoutMs: 100 },
+      executeTest: async (sandbox, _command, _args, _signal, batch) => {
+        await fs.writeFile(path.join(sandbox, batch, 'table.csv'), 'value\ncurrent\n');
+        return successfulTest;
+      },
+      endpoint: acceptanceEndpoint(async () => {
+        if (++turn === 1) return sandboxToolReply(turn, testAction);
+        if (mode === 'cancel') controller.abort({ code: 'ECANCEL', message: 'Stopped after generation' });
+        return new Promise((resolve) => setTimeout(() => resolve(sandboxToolReply(turn)), 200));
+      }),
+    }), { code: mode === 'cancel' ? 'ECANCEL' : 'ETIMEOUT_CALL' });
+    const saved = await readTestJson(path.join(runDir, 'sandbox', mode, '.sandbox_checkpoint.json'));
+    assert.equal(saved.verifiedCount, 1);
+    assert.equal(saved.lastTestPassed, true);
+    assert.equal(saved.totalRoundsUsed, 2);
+  }
+});
+
+test('acceptance C: host stops redundant testing, plan lock rejects path conflicts, and MCP gates blocked resumes', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = await fs.mkdtemp(path.join(ws, 'rerun-'));
+  let requests = 0;
+  let runs = 0;
+  const completed = await runSandboxTask({
+    task: { id: 'impl', role: 'code', instruction: 'Deliver checked content', requireTest: true,
+      outputs: [{ path: 'result.txt', format: 'text', mustContain: ['verified'] }] },
+    planName: 'Early acceptance', rootReal: await fs.realpath(ws), runDir, limits: DEFAULT_LIMITS,
+    executeTest: async () => { runs++; return successfulTest; },
+    endpoint: acceptanceEndpoint(async () => {
+      requests++;
+      return requests === 1 ? sandboxToolReply(requests, ['write_file', { path: 'result.txt', content: 'verified\n' }])
+        : sandboxToolReply(requests, testAction);
+    }),
+  });
+  assert.equal(completed.verification.testPassed, true);
+  assert.equal(requests, 2);
+  assert.equal(runs, 1);
+
+  let workerCalls = 0;
+  let recover = false;
+  const svc = createFormationService({
+    env: testEnv(ws), enableSandbox: true,
+    fetchImpl: async () => {
+      workerCalls++;
+      if (!recover) return sandboxToolReply(workerCalls, ['list_files', { dir: '' }]);
+      return workerCalls === 7 ? sandboxToolReply(workerCalls, ['write_file', { path: 'result.txt', content: 'done' }])
+        : sandboxToolReply(workerCalls);
+    },
+  });
+  const input = new PassThrough();
+  const output = new PassThrough();
+  startStdioServer({ svc, input, output });
+  const responses = output[Symbol.asyncIterator]();
+  t.after(() => { input.destroy(); output.destroy(); });
+  let id = 0;
+  async function call(name, args) {
+    input.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+    const { value } = await responses.next();
+    const response = JSON.parse(value.toString('utf8'));
+    assert.equal(response.id, id);
+    return response.result;
+  }
+  const task = { id: 'impl', role: 'code', instruction: 'Deliver the file.', outputs: [{ path: 'result.txt' }] };
+  const conflict = await call('formation_plan_lock', { workspaceRoot: ws, plan: {
+    version: 1, name: 'Conflict', tasks: [{ ...task, outputs: [{ path: 'compute_est/Summary.md' }, { path: 'COMPUTE_EST' }] }],
+  } });
+  assert.equal(conflict.isError, true);
+  assert.match(conflict.content[0].text, /file\/directory output conflict/);
+  const locked = await call('formation_plan_lock', {
+    workspaceRoot: ws, plan: { version: 1, name: 'Direct resume gate', tasks: [task] },
+  });
+  const { runId, runDir: lockedDir } = locked.structuredContent;
+  const args = { workspaceRoot: ws, runId };
+  assert.equal((await call('formation_run', args)).structuredContent.nodes[0].blockReason, 'BLOCKED_STALLED');
+  const statePath = path.join(lockedDir, 'state.json');
+  const state = await readTestJson(statePath);
+  assert.equal(workerCalls, 6);
+  for (const blockReason of ['BLOCKED_STALLED', 'BLOCKED_PLAN', 'BLOCKED_ENVIRONMENT']) {
+    state.nodes.impl.blockReason = blockReason;
+    const bytes = JSON.stringify(state);
+    await fs.writeFile(statePath, bytes);
+    const refused = await call('formation_resume', { ...args, async: true });
+    assert.equal(refused.isError, true);
+    assert.equal(refused.structuredContent.error.code, 'ERESUMEBLOCKED');
+    assert.equal(refused.structuredContent.blockers[0].blockReason, blockReason);
+    assert.equal(refused.structuredContent.blockers[0].verification.verifiedCount, 0);
+    assert.equal(await fs.readFile(statePath, 'utf8'), bytes);
+    assert.equal(workerCalls, 6);
+  }
+  const wrongGuidance = await call('formation_resume', { ...args, guidance: { another: 'Retry' } });
+  assert.equal(wrongGuidance.isError, true);
+  recover = true;
+  assert.equal((await call('formation_resume', { ...args, approveBlocked: true })).structuredContent.stage, 'EXECUTED');
+  assert.equal(workerCalls, 8);
+});
+
+test('mapped outputs require the latest complete passing batch and the final parameter revision', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, 'revision-tests');
+  await fs.mkdir(runDir);
+  const action = (name) => ['run_test', { command: 'python', args: [name + '.py'] }];
+  const write = (file, content) => ['write_file', { path: file, content }];
+  const outputs = [{ path: 'table.csv', format: 'text', fromScratch: 'table.csv', mustContain: ['value'] },
+    { path: 'case.md', format: 'text' }];
+  for (const scenario of ['failed-batch', 'changed-markdown', 'different-command', 'changed-input', 'legacy-batch']) {
+    const task = { id: scenario, role: 'code', instruction: 'Generate and verify the table', outputs };
+    if (scenario === 'different-command') task.testCommand = { command: 'python', args: ['combined.py'] };
+    let calls = 0;
+    const options = {
+      task, runDir, rootReal: await fs.realpath(ws), planName: 'revision binding', limits: DEFAULT_LIMITS,
+      parts: [{ label: 'workspace:settings.ini', text: 'value=5' }],
+      executeTest: async (sandbox, _command, [script], _signal, batch) => {
+        if (script === 'residual.py') return { ...successfulTest, exitCode: 1, stderr: 'Residual outside tolerance' };
+        if (script !== 'smoke.py') {
+          const value = await fs.readFile(path.join(sandbox, 'case.md'), 'utf8');
+          await fs.writeFile(path.join(sandbox, batch, 'table.csv'), 'value\n' + value + '\n');
+        }
+        return successfulTest;
+      },
+      endpoint: acceptanceEndpoint(async (_url, { body }) => {
+        const messages = JSON.parse(body).messages;
+        if (++calls === 1) {
+          const finalActions = {
+            'failed-batch': [action('residual'), action('smoke')],
+            'changed-markdown': [write('case.md', 'new')],
+            'different-command': [action('alternate')],
+            'changed-input': [],
+            'legacy-batch': [],
+          };
+          if (scenario === 'changed-input' || scenario === 'legacy-batch') {
+            return sandboxToolReply(calls, write('case.md', 'old'), action('combined'), write('case.md', 'old'));
+          }
+          return sandboxToolReply(calls, write('case.md', 'old'), action('combined'), ...finalActions[scenario]);
+        }
+        const lastTest = messages.filter((m) => m.role === 'tool').map((m) => JSON.parse(m.content)).findLast((r) => r.verification);
+        if (scenario === 'failed-batch') {
+          assert.equal(lastTest.exitCode, 0);
+          assert.equal(lastTest.verification.testPassed, false);
+          assert.match(lastTest.collectionErrors[0].error, /current test batch/);
+        }
+        return new Response('Stop before retrying', { status: 400 });
+      }),
+    };
+    if (scenario === 'changed-input' || scenario === 'legacy-batch') {
+      const completed = await runSandboxTask(options);
+      assert.equal(completed.files.get('table.csv').content, 'value\nold\n');
+      const checkpointPath = path.join(runDir, 'sandbox', scenario, '.sandbox_checkpoint.json');
+      if (scenario === 'legacy-batch') {
+        const checkpoint = await readTestJson(checkpointPath);
+        delete checkpoint.testBinding;
+        await fs.writeFile(checkpointPath, JSON.stringify(checkpoint));
+      } else {
+        options.parts = [{ label: 'workspace:settings.ini', text: 'value=7' }];
+      }
+      await assert.rejects(runSandboxTask({
+        ...options, isResume: true,
+        endpoint: acceptanceEndpoint(async () => new Response('A fresh batch is required', { status: 400 })),
+      }), (e) => e.diagnostics.testPassed === false && e.diagnostics.verifiedCount < 2);
+      continue;
+    }
+    await assert.rejects(runSandboxTask(options), (e) => e.diagnostics.testPassed === false && e.diagnostics.verifiedCount === 1);
+    assert.equal(calls, 2);
+    const checkpoint = await readTestJson(path.join(runDir, 'sandbox', scenario, '.sandbox_checkpoint.json'));
+    assert.equal(checkpoint.testBinding, null);
+    assert.equal(checkpoint.verified['table.csv'], undefined);
+  }
+});
+
+test('specPath rejects unsafe files at lock and review, and hanging spec I/O has a deadline', { timeout: 5000 }, async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const plan = { version: 1, name: 'Spec validation', tasks: [
+    { id: 'draft', role: 'research', instruction: 'Produce a text artifact', outputs: [{ path: 'out.txt' }] },
+  ] };
+  const spec = path.join(ws, '_work', 'spec.md');
+  const fetchImpl = makeMockFetch({ summary: '', files: [{ path: 'out.txt', content: 'done' }] }).fetchImpl;
+  const svc = createFormationService({ env: testEnv(ws), fetchImpl, reviewTimeoutMsOverride: 150,
+    codexImpl: async () => assert.fail('Unsafe or unread spec must prevent model review') });
+  const lockArgs = { workspaceRoot: ws, plan, specPath: '_work/spec.md' };
+  await fs.unlink(spec);
+  await assert.rejects(svc.planLock(lockArgs), { code: 'ESPECMISSING' });
+  await fs.mkdir(spec);
+  await assert.rejects(svc.planLock(lockArgs), { code: 'ESPECPATH' });
+  await fs.rmdir(spec);
+  await fs.writeFile(spec, Buffer.alloc(262145));
+  await assert.rejects(svc.planLock(lockArgs), { code: 'ESPECTOOBIG' });
+  await fs.unlink(spec);
+  await fs.symlink(path.join(ws, 'src'), path.join(ws, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(svc.planLock({ ...lockArgs, specPath: 'linked/orig.py' }), { code: 'ESPECPATH' });
+  if (process.platform !== 'win32') {
+    assert.equal(spawnSync('mkfifo', [spec], { stdio: 'inherit' }).status, 0);
+    await assert.rejects(svc.planLock(lockArgs), { code: 'ESPECPATH' });
+    await fs.unlink(spec);
+  }
+  await fs.writeFile(spec, 'requirements');
+  const locked = await svc.planLock(lockArgs);
+  const args = { workspaceRoot: ws, runId: locked.runId };
+  assert.equal((await svc.executeRun(args)).stage, 'EXECUTED');
+  await fs.writeFile(spec, Buffer.alloc(262145));
+  await assert.rejects(svc.reviewRun(args), { code: 'ESPECTOOBIG' });
+  if (process.platform !== 'win32') {
+    await fs.unlink(spec);
+    assert.equal(spawnSync('mkfifo', [spec], { stdio: 'inherit' }).status, 0);
+    await assert.rejects(svc.reviewRun(args), { code: 'ESPECPATH' });
+    await fs.unlink(spec);
+  }
+  await fs.writeFile(spec, 'valid spec');
+  const originalLstat = fs.lstat;
+  let entered = Promise.withResolvers();
+  let io = Promise.withResolvers();
+  t.mock.method(fs, 'lstat', async (file, ...rest) => {
+    if (path.normalize(file) === path.normalize(spec)) {
+      entered.resolve();
+      await io.promise;
+    }
+    return originalLstat(file, ...rest);
+  });
+  const timedOut = assert.rejects(svc.reviewRun(args), { code: 'ETIMEOUT' });
+  await entered.promise;
+  await timedOut;
+  assert.equal((await svc.getStatus(args)).stage, 'EXECUTED');
+  io.resolve();
+
+  entered = Promise.withResolvers();
+  io = Promise.withResolvers();
+  const cancelled = assert.rejects(svc.reviewRun(args), { code: 'ECANCEL' });
+  await entered.promise;
+  assert.equal((await svc.closeRun(args)).stage, 'CLOSED');
+  await cancelled;
+  io.resolve();
+  await assert.rejects(fs.access(path.join(locked.runDir, 'review_gate.json')), { code: 'ENOENT' });
+});
+
+test('execution lock publishes a full owner record and recovers a legacy empty lock safely', { timeout: 5000 }, async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, '.formation/runs/lock-regression');
+  const lock = path.join(runDir, 'lock');
+  await fs.mkdir(runDir, { recursive: true });
+  await fs.writeFile(lock, '');
+  const plan = { version: 1, name: 'Lock publication', tasks: [
+    { id: 'draft', role: 'research', instruction: 'Produce a text artifact', outputs: [{ path: 'out.txt' }] },
+  ] };
+  const entered = Promise.withResolvers();
+  const unblock = Promise.withResolvers();
+  const options = {
+    root: ws, runDir, roles: acceptanceRoles, runId: 'lock-regression',
+    generate: async () => {
+      entered.resolve();
+      await unblock.promise;
+      return { text: JSON.stringify({ summary: '', files: [{ path: 'out.txt', content: 'done' }] }) };
+    },
+  };
+  await assert.rejects(runPlan(plan, options), { code: 'ELOCKED' });
+  const old = new Date(Date.now() - 10000);
+  await fs.utimes(lock, old, old);
+  const running = runPlan(plan, options);
+  await entered.promise;
+  try {
+    const [owner] = await fs.readdir(lock);
+    const record = await readTestJson(path.join(lock, owner));
+    assert.equal(record.pid, process.pid);
+    assert.equal(record.runId, options.runId);
+    assert.ok(Number.isFinite(Date.parse(record.startedAt)));
+    await assert.rejects(runPlan(plan, options), { code: 'ELOCKED' });
+    assert.deepEqual(await readTestJson(path.join(lock, owner)), record);
+  } finally {
+    unblock.resolve();
+  }
+  assert.equal((await running).ok, true);
+  await assert.rejects(fs.access(lock), { code: 'ENOENT' });
+  assert.ok((await fs.readdir(runDir)).every((item) => !item.startsWith('lock-pending-')));
+});
+
+test('total budget exhaustion is terminal for all limits but preserves zero-call checkpoint sealing', async (t) => {
+  for (const [code, limit] of [
+    ['EMAXCALLS', { maxCalls: 1 }],
+    ['EINPUTTOTAL', { maxTotalInputBytes: 1 }],
+    ['EOUTPUTTOTAL', { maxTotalReservedOutputTokens: 1 }],
+    ['seal', { maxCalls: 1 }],
+  ]) {
+    const ws = await mkWorkspace();
+    t.after(() => fs.rm(ws, { recursive: true, force: true }));
+    let calls = 0;
+    const svc = createFormationService({ env: testEnv(ws), enableSandbox: true,
+      fetchImpl: async () => {
+        calls++;
+        return code === 'seal' ? sandboxToolReply(calls, ['write_file', { path: 'out.txt', content: 'valid' }])
+          : sandboxToolReply(calls, ['list_files', {}]);
+      } });
+    const locked = await svc.planLock({ workspaceRoot: ws, plan: { version: 1, name: 'Budget exhaustion', tasks: [
+      { id: 'impl', role: 'code', instruction: 'Produce one file', outputs: [{ path: 'out.txt' }] },
+    ] } });
+    const manifestFile = path.join(locked.runDir, 'manifest.json');
+    const manifest = await readTestJson(manifestFile);
+    Object.assign(manifest.limits, limit);
+    await fs.writeFile(manifestFile, JSON.stringify(manifest));
+    const args = { workspaceRoot: ws, runId: locked.runId };
+    const result = await svc.executeRun(args);
+    assert.equal(result.stage, 'BLOCKED_BUDGET_EXHAUSTED');
+    assert.equal(result.nodes[0].blockReason, 'BLOCKED_BUDGET_EXHAUSTED');
+    assert.equal(result.nodes[0].error.code, code === 'seal' ? 'EMAXCALLS' : code);
+    assert.equal((await svc.getDashboardView(args)).run.stage, result.stage);
+    const stateFile = path.join(locked.runDir, 'state.json');
+    const ledger = await readTestJson(stateFile);
+    assert.equal(ledger.status, 'BLOCKED_BUDGET_EXHAUSTED');
+    if (code === 'seal') {
+      assert.equal((await svc.executeRun({ ...args, isResume: true })).stage, 'EXECUTED');
+      const sealed = await readTestJson(stateFile);
+      assert.equal(sealed.nodes.impl.outputs.length, 1);
+      assert.deepEqual(sealed.budget, ledger.budget);
+      assert.equal(calls, 1);
+      continue;
+    }
+    for (let i = 0; i < 2; i++) {
+      await assert.rejects(svc.executeRun({ ...args, isResume: true, approveBlocked: true }), { code });
+    }
+    assert.deepEqual(await readTestJson(stateFile), ledger);
+    assert.equal(calls, Number(code === 'EMAXCALLS'));
+    if (code === 'EMAXCALLS') {
+      const legacy = { ...ledger, status: 'failed', nodes: { impl: { ...ledger.nodes.impl, status: 'paused', blockReason: 'PAUSED_BUDGET' } } };
+      delete legacy.budgetExhaustion;
+      await fs.writeFile(stateFile, JSON.stringify(legacy));
+      const savedManifest = await readTestJson(manifestFile);
+      await fs.writeFile(manifestFile, JSON.stringify({ ...savedManifest, stage: 'PAUSED' }));
+      assert.equal((await svc.getStatus(args)).stage, 'BLOCKED_BUDGET_EXHAUSTED');
+    }
+  }
+});
+
+test('sandbox searches safely, remembers ranged reads by hash and validates batch writes immediately', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, 'batch-tools');
+  await fs.mkdir(runDir);
+  let round = 0;
+  const fixedFiles = ['write_files', { files: [
+    { path: 'out.txt', edits: [{ old_text: 'needle', new_text: 'required!' }] }, { path: 'other.json', content: '{}' },
+  ] }];
+  const results = (body) => JSON.parse(body).messages.filter((m) => m.role === 'tool').map((m) => JSON.parse(m.content));
+  const res = await runSandboxTask({
+    task: { id: 'batch-tools', role: 'code', instruction: 'Search and repair two text artifacts', outputs: [
+      { path: 'out.txt', format: 'text', mustContain: ['required!'] }, { path: 'other.json', format: 'json' },
+    ] },
+    runDir, rootReal: await fs.realpath(ws), planName: 'Batch tool acceptance', limits: DEFAULT_LIMITS,
+    parts: [{ label: 'workspace:src/sample.txt', text: 'first\nneedle 42\nthird' }],
+    endpoint: acceptanceEndpoint(async (_url, { body }) => {
+      switch (++round) {
+        case 1:
+          await fs.symlink(path.join(ws, 'src'), path.join(runDir, 'sandbox/batch-tools', 'linked'),
+            process.platform === 'win32' ? 'junction' : 'dir');
+          return sandboxToolReply(round, ['search_files', { query: 'needle', max_matches: 5 }],
+            ['search_files', { query: 'old', dir: 'linked' }]);
+        case 2: {
+          const [search, escaped] = results(body);
+          assert.deepEqual(search.matches, [{ path: 'src/sample.txt', line: 2, excerpt: 'needle 42' }]);
+          assert.match(escaped.error, /ordinary directory/);
+          return sandboxToolReply(round, ['write_files', { files: [
+            { path: 'out.txt', content: 'bad\nneedle' }, { path: 'other.json', content: '{' },
+          ] }], ['read_files', { paths: [{ path: 'out.txt', start_line: 2, end_line: 2 }, 'src/sample.txt'], max_lines_per_file: 2 }]);
+        }
+        case 3: {
+          const [write, read] = results(body).slice(-2);
+          assert.equal(write.files[0].verified, false);
+          assert.match(write.files[0].validationError, /required!/);
+          assert.match(write.files[1].validationError, /not valid JSON/);
+          assert.equal(read.files[0].text, 'needle');
+          return sandboxToolReply(round, ['write_files', { files: [
+            { path: 'other.json', content: '{"unexpected":1}' }, { path: 'out.txt', edits: [{ old_text: 'absent', new_text: 'required!' }] },
+          ] }], ['read_file', { path: 'out.txt', start_line: 2, end_line: 2 }]);
+        }
+        case 4: {
+          const [write, read] = results(body).slice(-2);
+          assert.match(write.error, /not found/);
+          assert.match(read.note, /already read earlier/);
+          assert.equal(await fs.readFile(path.join(runDir, 'sandbox/batch-tools/other.json'), 'utf8'), '{');
+          const rename = fs.rename;
+          t.mock.method(fs, 'rename', async (source, dest) => {
+            if (dest === path.join(runDir, 'sandbox/batch-tools/other.json')) {
+              throw Object.assign(new Error('simulated write failure'), { code: 'EIO' });
+            }
+            return rename(source, dest);
+          }, { times: Infinity });
+          return sandboxToolReply(round, fixedFiles);
+        }
+        case 5: {
+          assert.match(results(body).at(-1).error, /simulated write failure/);
+          fs.rename.mock.restore();
+          assert.equal(await fs.readFile(path.join(runDir, 'sandbox/batch-tools/out.txt'), 'utf8'), 'bad\nneedle');
+          return sandboxToolReply(round, fixedFiles, ['read_file', { path: 'out.txt', start_line: 2, end_line: 2 }]);
+        }
+        case 6: {
+          const [write, read] = results(body).slice(-2);
+          assert.ok(write.files.every((file) => file.verified));
+          assert.equal(read.text, 'required!');
+          assert.equal(read.note, undefined);
+          return Response.json({ choices: [{ message: { content: 'truncated' }, finish_reason: 'length' }] });
+        }
+        default: assert.fail('Validated results should seal after length');
+      }
+    }),
+  });
+  assert.equal(res.files.get('out.txt').content, 'bad\nrequired!');
+  assert.equal(res.verification.verifiedCount, 2);
+  assert.equal(round, 6);
+});
+
+test('sandbox recognizes distinct directories and incremental edits, and allows Python after missing pytest', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, 'sandbox-progress');
+  await fs.mkdir(runDir);
+  let round = 0;
+  const timeout = 91000;
+  const res = await runSandboxTask({
+    task: { id: 'progress', role: 'code', instruction: 'Produce and validate two files', requireTest: true,
+      outputs: [{ path: 'out.txt', format: 'text' }, { path: 'other.txt', format: 'text' }] },
+    runDir, rootReal: await fs.realpath(ws), planName: 'Sandbox progress', limits: { ...DEFAULT_LIMITS, testTimeoutMs: timeout },
+    parts: Array.from({ length: 7 }, (_, i) => ({ label: `workspace:d${i}/readme.md`, text: 'input' })),
+    executeTest: async (_sandbox, command, _args, _signal, _batch, _python, timeoutMs) => {
+      assert.equal(timeoutMs, timeout);
+      return command === 'pytest' ? { ...successfulTest, exitCode: 1, stderr: 'ImportError: No module named pytest' } : successfulTest;
+    },
+    endpoint: acceptanceEndpoint(async (_url, { body }) => {
+      round++;
+      if (round <= 7) return sandboxToolReply(round, ['list_files', { dir: `d${round - 1}` }]);
+      if (round <= 36) return sandboxToolReply(round, ['write_file', { path: 'out.txt', content: `revision ${round}` }]);
+      if (round === 37) return sandboxToolReply(round, ['run_test', { command: 'pytest' }]);
+      assert.match(JSON.parse(JSON.parse(body).messages.at(-1).content).host_hint, /Use python with equivalent assertions/);
+      return sandboxToolReply(round, ['write_file', { path: 'other.txt', content: 'final' }],
+        ['run_test', { command: 'python', args: ['-c', 'assert True'] }]);
+    }),
+  });
+  assert.equal(round, 38);
+  assert.equal(res.files.get('out.txt').content, 'revision 36');
+  assert.equal(res.verification.testPassed, true);
+  let scratchRound = 0;
+  await assert.rejects(runSandboxTask({
+    task: { id: 'scratch', role: 'code', instruction: 'Produce one file', outputs: [{ path: 'out.txt', format: 'text' }] },
+    runDir, rootReal: await fs.realpath(ws), planName: 'Scratch churn', limits: DEFAULT_LIMITS,
+    endpoint: acceptanceEndpoint(async () => {
+      scratchRound++;
+      return sandboxToolReply(scratchRound, ['write_file', { path: '.sandbox-tests/tmp.txt', content: String(scratchRound) }]);
+    }),
+  }), { blockReason: 'BLOCKED_STALLED' });
+  assert.equal(scratchRound, 6);
+});
+
+test('sandbox preflight indexes large input sets and compacts an oversized latest exchange', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const inputs = await Promise.all(Array.from({ length: 21 }, async (_, i) => {
+    const file = `src/large-${i}.txt`;
+    await fs.writeFile(path.join(ws, file), 'x'.repeat(22500));
+    return { from: 'workspace', path: file };
+  }));
+  const task = { id: 'impl', role: 'code', instruction: 'Produce one file', outputs: [{ path: 'out.txt' }] };
+  let lockedCalls = 0;
+  const svc = createFormationService({ env: testEnv(ws), enableSandbox: true, fetchImpl: async (_url, { body }) => {
+    assert.ok(Buffer.byteLength(body) < 20000);
+    if (++lockedCalls === 1) return sandboxToolReply(1, ['write_file', { path: 'out.txt', content: 'ready' }]);
+    return sandboxToolReply(2);
+  } });
+  const locked = await svc.planLock({ workspaceRoot: ws, plan: { version: 1, name: 'Large index', tasks: [{ ...task, inputs }] } });
+  assert.equal((await svc.executeRun({ workspaceRoot: ws, runId: locked.runId })).ok, true);
+  let round = 0;
+  const res = await runSandboxTask({
+    task: { ...task, id: 'oversized-turn', outputs: [{ path: 'out.txt', format: 'text' }] },
+    runDir: locked.runDir, rootReal: await fs.realpath(ws), planName: 'Oversized exchange',
+    limits: { ...DEFAULT_LIMITS, maxInputBytesPerCall: 17000 },
+    endpoint: acceptanceEndpoint(async (_url, { body }) => {
+      assert.ok(Buffer.byteLength(body) <= 17000);
+      if (++round === 1) return sandboxToolReply(1, ['write_file', { path: '.sandbox-tests/staging.txt', content: 'x'.repeat(32000) }]);
+      if (round === 2) {
+        assert.match(JSON.parse(body).messages.at(-1).content, /compacted an oversized exchange/);
+        return sandboxToolReply(2, ['write_file', { path: 'out.txt', content: 'ready' }]);
+      }
+      return sandboxToolReply(3);
+    }),
+  });
+  assert.equal(res.files.get('out.txt').content, 'ready');
+});
+
+test('configured test timeout terminates Python and permits a subsequent passing test', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, 'test-timeout');
+  await fs.mkdir(runDir);
+  let calls = 0;
+  const res = await runSandboxTask({
+    task: { id: 'timeout', role: 'code', instruction: 'Produce and verify a file', requireTest: true,
+      outputs: [{ path: 'out.txt', format: 'text' }] },
+    planName: 'Configurable test deadline', runDir, rootReal: await fs.realpath(ws),
+    limits: { ...DEFAULT_LIMITS, testTimeoutMs: 400 },
+    endpoint: acceptanceEndpoint(async (_url, { body }) => {
+      if (++calls === 1) return sandboxToolReply(1,
+        ['write_file', { path: 'out.txt', content: 'ready' }],
+        ['run_test', { command: 'python', args: ['-c', 'import time; time.sleep(3)'] }]);
+      const failed = JSON.parse(JSON.parse(body).messages.at(-1).content);
+      assert.equal(failed.exitCode, null);
+      assert.match(failed.stderr, /timed out after 400 ms/);
+      return sandboxToolReply(2, ['run_test', { command: 'python', args: ['-c', "assert open('out.txt').read() == 'ready'"] }]);
+    }),
+  });
+  assert.equal(res.verification.testPassed, true);
+  assert.equal(calls, 2);
+});
+
+test('write_files rejects duplicates without creating stray directories, excludes scratch from delivery quota, and distinguishes edit failure args', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, 'write-batch-hardening');
+  await fs.mkdir(runDir);
+  let calls = 0;
+  const res = await runSandboxTask({
+    task: {
+      id: 'batch-check',
+      role: 'code',
+      instruction: 'Write declared output safely',
+      outputs: [{ path: 'nested/out.txt', format: 'text' }],
+    },
+    planName: 'Batch hardening',
+    runDir,
+    rootReal: await fs.realpath(ws),
+    limits: { ...DEFAULT_LIMITS, maxArtifactBytes: 120000, maxTaskArtifactBytes: 120000 },
+    endpoint: acceptanceEndpoint(async () => {
+      calls++;
+      if (calls === 1) {
+        return sandboxToolReply(1, ['write_files', {
+          files: [
+            { path: 'nested/out.txt', content: 'first' },
+            { path: 'nested/out.txt', content: 'dup' },
+          ],
+        }]);
+      }
+      if (calls === 2) {
+        const exists = await fs.access(path.join(runDir, 'sandbox', 'batch-check', 'nested')).then(() => true, () => false);
+        assert.equal(exists, false, 'failed write_files batch must not create parent directories');
+        return sandboxToolReply(2, ['write_files', {
+          files: [
+            { path: '.sandbox-tests/a.py', content: 'x'.repeat(80000) },
+            { path: '.sandbox-tests/b.py', content: 'y'.repeat(80000) },
+            { path: 'nested/out.txt', content: 'alpha beta' },
+          ],
+        }]);
+      }
+      if (calls === 3) {
+        return sandboxToolReply(3,
+          ['edit_file', { path: 'nested/out.txt', old_text: 'missing_1', new_text: 'z' }],
+          ['edit_file', { path: 'nested/out.txt', old_text: 'missing_2', new_text: 'z' }],
+          ['edit_file', { path: 'nested/out.txt', old_text: 'missing_3', new_text: 'z' }],
+          ['write_file', { path: 'nested/out.txt', content: 'final ok' }],
+        );
+      }
+      return sandboxToolReply(4);
+    }),
+  });
+  assert.equal(res.files.get('nested/out.txt').content, 'final ok');
+  assert.equal(calls, 4);
+});
+
+test('exhaustedRunBudget preserves persisted BLOCKED_BUDGET_EXHAUSTED even under legacy 32-call limits', () => {
+  const legacyLimits = {
+    ...DEFAULT_LIMITS,
+    maxCalls: 32,
+    maxTotalInputBytes: 2 * 1024 * 1024,
+    maxTotalReservedOutputTokens: 32 * DEFAULT_LIMITS.maxOutputTokensPerCall,
+  };
+  const persisted = {
+    status: BUDGET_EXHAUSTED,
+    budgetExhaustion: 'EMAXCALLS',
+    limits: legacyLimits,
+    budget: { calls: 32, inputBytes: 1000, outputTokensReserved: 1000 },
+    nodes: { t1: { status: 'failed', blockReason: BUDGET_EXHAUSTED, error: { code: 'EMAXCALLS', message: 'exhausted' } } },
+  };
+  assert.equal(exhaustedRunBudget(persisted, legacyLimits, true), 'EMAXCALLS');
 });

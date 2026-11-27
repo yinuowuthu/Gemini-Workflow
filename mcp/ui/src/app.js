@@ -176,6 +176,8 @@ let state = {
   dashRepairKey: '',
   dashRepairChecked: Object.create(null),
   dashRepairFeedback: Object.create(null),
+  dashResumeGuidance: '',
+  dashResumeConfirmed: false,
   dashArtifactPreview: null, // { taskId, outputPath, bytes, truncated, content }
   copiedPreview: false,
   copiedStage4: false,
@@ -192,6 +194,16 @@ function esc(str) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function resumeRiskNodes(run) {
+  if (!['PAUSED', 'FAILED', 'CANCELLED'].includes(run?.stage)) return [];
+  return (run.nodes || []).filter((n) => n.blockReason?.startsWith('BLOCKED_'));
+}
+
+function resumeDisabled(run, guarded = resumeRiskNodes(run).length > 0) {
+  return state.dashBusy || run.isInflight || run.stage === 'BLOCKED_BUDGET_EXHAUSTED' ||
+    (guarded && !state.dashResumeGuidance.trim() && !state.dashResumeConfirmed);
 }
 
 function setBanner(type, text) {
@@ -348,10 +360,15 @@ async function refreshDashboard(silent = false) {
     }
     state.dashRecentWorkspaces = Array.isArray(data.recentWorkspaces) ? data.recentWorkspaces : [];
     state.dashRecentRuns = Array.isArray(data.recentRuns) ? data.recentRuns : [];
-    state.dashRun = data.run || null;
     if (wsChanged || prevRunId !== nextRunId) {
       state.dashArtifactPreview = null;
+      state.dashResumeGuidance = '';
+      state.dashResumeConfirmed = false;
+    } else if (state.dashResumeConfirmed && (state.dashRun?.stage !== data.run?.stage ||
+        JSON.stringify(resumeRiskNodes(state.dashRun)) !== JSON.stringify(resumeRiskNodes(data.run)))) {
+      state.dashResumeConfirmed = false;
     }
+    state.dashRun = data.run || null;
     state.dashLastUpdated = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
     const repairKey = data.run?.stage === 'REVIEW_BLOCKED' && data.run.review
@@ -401,6 +418,11 @@ function syncPolling() {
 async function runIntervention(action) {
   const run = state.dashRun;
   if (!run || !state.dashWorkspace || state.dashBusy) return;
+  const approvedBlocked = action === 'resume' && state.dashResumeConfirmed;
+  if (action === 'resume') {
+    if (resumeDisabled(run)) return;
+    state.dashResumeConfirmed = false;
+  }
   const workspaceRoot = state.dashWorkspace;
   state.dashBusy = true;
   state.banner = null;
@@ -421,7 +443,10 @@ async function runIntervention(action) {
     } else if (action === 'resume') {
       toolName = 'formation_resume';
       args.async = true;
-      okMsg = '已接续执行，看板将自动实时更新进度。';
+      const g = String(state.dashResumeGuidance || '').trim();
+      if (g) args.guidance = g;
+      if (approvedBlocked) args.approveBlocked = true;
+      okMsg = g ? '已携带人工指导意见接续执行，看板将自动实时更新进度。' : '已接续执行，看板将自动实时更新进度。';
     } else if (action === 'auto-repair') {
       toolName = 'formation_resume';
       args.async = true;
@@ -487,6 +512,9 @@ async function runIntervention(action) {
       setBanner('info', `独立审查结论为 BLOCK（${(data.blocking_issues || []).length} 项阻断问题），可在下方填写意见并局部修复重跑。`);
     } else {
       setBanner('success', okMsg);
+    }
+    if (action === 'resume' && data.ok !== false && state.dashWorkspace === workspaceRoot && state.dashRun?.runId === run.runId) {
+      state.dashResumeGuidance = '';
     }
   } catch (e) {
     setBanner('error', `操作失败：${e.message}`);
@@ -633,7 +661,7 @@ async function copyPreviewContent() {
 
 function stageStepIndex(stage) {
   if (stage === 'PLANNED') return 1;
-  if (stage === 'RUNNING' || stage === 'PAUSED' || stage === 'FAILED' || stage === 'CANCELLED') return 2;
+  if (['RUNNING', 'PAUSED', 'FAILED', 'CANCELLED', 'BLOCKED_BUDGET_EXHAUSTED'].includes(stage)) return 2;
   if (stage === 'EXECUTED' || stage === 'REVIEWING' || stage === 'REVIEW_BLOCKED') return 3;
   if (stage === 'REVIEW_PASSED' || stage === 'CLOSED') return 4;
   return 0;
@@ -642,7 +670,7 @@ function stageStepIndex(stage) {
 function stageBadgeClass(stage) {
   if (stage === 'REVIEW_PASSED' || stage === 'CLOSED' || stage === 'completed') return 'badge-ok';
   if (stage === 'RUNNING' || stage === 'REVIEWING' || stage === 'running' || stage === 'EXECUTED') return 'badge-info';
-  if (stage === 'REVIEW_BLOCKED' || stage === 'FAILED' || stage === 'failed') return 'badge-danger';
+  if (['REVIEW_BLOCKED', 'FAILED', 'failed', 'BLOCKED_BUDGET_EXHAUSTED'].includes(stage)) return 'badge-danger';
   if (stage === 'CANCELLED' || stage === 'PAUSED' || stage === 'paused') return 'badge-warn';
   return 'badge-muted';
 }
@@ -650,7 +678,7 @@ function stageBadgeClass(stage) {
 function nodeAccentClass(status) {
   if (status === 'completed') return 'node-ok';
   if (status === 'running') return 'node-run';
-  if (status === 'failed') return 'node-err';
+  if (status === 'failed' || status === 'blocked') return 'node-err';
   return 'node-pending';
 }
 
@@ -659,6 +687,7 @@ function formatStageLabel(stage) {
     PLANNED: '已锁定',
     RUNNING: '执行中',
     PAUSED: '已暂停待续跑',
+    BLOCKED_BUDGET_EXHAUSTED: '累计预算已用尽',
     EXECUTED: '待审查',
     REVIEWING: '审查中',
     REVIEW_BLOCKED: '审查阻断',
@@ -670,6 +699,7 @@ function formatStageLabel(stage) {
     running: '运行中',
     paused: '已暂停',
     failed: '失败',
+    blocked: '已阻断',
     pending: '待执行',
   };
   return map[stage] ? `${map[stage]} · ${stage}` : stage;
@@ -822,7 +852,7 @@ function renderDashboardHtml() {
     .map((s) => {
       const isDone = stepIdx > s.idx || (run.stage === 'CLOSED' && s.idx === 4);
       const isCurrent = !isDone && stepIdx === s.idx;
-      const isErr = isCurrent && (run.stage === 'REVIEW_BLOCKED' || run.stage === 'FAILED');
+      const isErr = isCurrent && ['REVIEW_BLOCKED', 'FAILED', 'BLOCKED_BUDGET_EXHAUSTED'].includes(run.stage);
       let cls = 'step-item';
       if (isDone) cls += ' step-done';
       else if (isErr) cls += ' step-err';
@@ -852,20 +882,27 @@ function renderDashboardHtml() {
 
   const maxRepairs = Number(run.maxReviewRepairs || 3);
   const suggestedRepairs = Array.isArray(run.suggestedRepairs) ? run.suggestedRepairs : [];
-  const canRepair = run.stage === 'REVIEW_BLOCKED' && (run.reviewRepairs || 0) < maxRepairs && suggestedRepairs.length > 0;
+  const canRepair = run.stage === 'REVIEW_BLOCKED' && !run.budgetExhausted && (run.reviewRepairs || 0) < maxRepairs && suggestedRepairs.length > 0;
   const selectedRepairCount = (run.nodes || []).filter(
     (n) => state.dashRepairChecked[n.id] && String(state.dashRepairFeedback[n.id] || '').trim()
   ).length;
 
   const leftCtrls = [];
   const rightCtrls = [];
+  const resumable = run.stage === 'PAUSED' || run.stage === 'FAILED' || run.stage === 'CANCELLED';
+  const severe = resumeRiskNodes(run)[0];
+  const guardedResume = Boolean(severe);
+  const resumeButtonHtml = resumable
+    ? `<button type="button" class="btn btn-sm${guardedResume ? '' : ' btn-primary'}" data-dash-act="resume" ${resumeDisabled(run, guardedResume) ? 'disabled' : ''}>${icon('rotate')}<span>${run.stage === 'PAUSED' ? '继续执行' : '断点续跑'}</span></button>`
+    : '';
 
   if (run.stage === 'PLANNED') {
     leftCtrls.push(`<button class="btn btn-sm btn-primary" data-dash-act="run" ${(state.dashBusy || run.isInflight) ? 'disabled' : ''}>${icon('play')}<span>启动 Stage 2 执行</span></button>`);
   }
-  if (run.stage === 'PAUSED' || run.stage === 'FAILED' || run.stage === 'CANCELLED') {
-    leftCtrls.push(`<button class="btn btn-sm btn-primary" data-dash-act="resume" ${(state.dashBusy || run.isInflight) ? 'disabled' : ''}>${icon('rotate')}<span>${run.stage === 'PAUSED' ? '继续执行' : '断点续跑'}</span></button>`);
+  if (run.stage === 'BLOCKED_BUDGET_EXHAUSTED' && run.canSealBudget) {
+    leftCtrls.push(`<button type="button" class="btn btn-sm btn-primary" data-dash-act="resume" ${(state.dashBusy || run.isInflight) ? 'disabled' : ''}>${icon('checkCircle')}<span>封存已验齐产物（0 调用）</span></button>`);
   }
+  if (resumable && !guardedResume) leftCtrls.push(resumeButtonHtml);
   if (run.stage === 'EXECUTED' || run.stage === 'REVIEW_BLOCKED') {
     leftCtrls.push(`
       <select id="dash-effort-select" class="select-sm" title="独立审查推理深度">
@@ -880,7 +917,7 @@ function renderDashboardHtml() {
       }
       leftCtrls.push(`<button class="btn btn-sm" data-dash-act="review" ${(state.dashBusy || run.isInflight) ? 'disabled' : ''}>${icon('shield')}<span>仅重新审查</span></button>`);
     } else {
-      leftCtrls.push(`<button class="btn btn-sm btn-primary" data-dash-act="review" ${(state.dashBusy || run.isInflight) ? 'disabled' : ''}>${icon('shield')}<span>触发独立 Review</span></button>`);
+      leftCtrls.push(`<button class="btn btn-sm btn-primary" data-dash-act="review" ${(state.dashBusy || run.isInflight) ? 'disabled' : ''}>${icon('shield')}<span>${run.stage === 'REVIEW_BLOCKED' ? '仅重新审查' : '触发独立 Review'}</span></button>`);
     }
     leftCtrls.push(`<button class="btn btn-sm" data-dash-act="preview" ${(state.dashBusy || run.isInflight) ? 'disabled' : ''}>${icon('export')}<span>导出到 _work/preview</span></button>`);
   }
@@ -899,6 +936,12 @@ function renderDashboardHtml() {
     );
   }
 
+  const allNodes = run.nodes || [];
+  const diagNodes = allNodes.filter((n) => n.diagnostics && (n.status === 'paused' || n.status === 'failed'));
+  const diagToneOf = (diag) => {
+    if (diag?.triage?.verdict === 'STUCK_PLAN_MISMATCH') return 'callout-warn';
+    return 'callout-info';
+  };
   let nextStepText = '';
   let nextStepTone = 'callout-info';
   let elapsedHtml = '';
@@ -911,8 +954,20 @@ function renderDashboardHtml() {
     } else {
       nextStepText = 'Stage 2 正在并行执行中，完成后即可提交独立审查。';
     }
+  } else if (run.stage === 'BLOCKED_BUDGET_EXHAUSTED') {
+    nextStepTone = 'callout-err';
+    nextStepText = '本次运行的累计预算已用尽。请结束并解锁，再按任务规模调整限额后启动新运行。';
+  } else if (severe) {
+    nextStepTone = 'callout-err';
+    nextStepText = `节点 ${severe.id} 已阻断（${severe.blockReason}）。请查看下方诊断，填写补充指导意见或勾选确认后继续。`;
   } else if (run.stage === 'PAUSED') {
-    nextStepText = '这一步工作量较大，已稳步推进并保存检查点；点击「继续执行」即可接着收尾，前面完成的节点不会重跑。';
+    const warn = diagNodes.find((n) => diagToneOf(n.diagnostics) === 'callout-warn');
+    if (warn) {
+      nextStepTone = 'callout-warn';
+      nextStepText = `节点 ${warn.id} 触发暂停分诊 [${warn.diagnostics.triage?.verdict || 'STUCK_PLAN_MISMATCH'}]，请核查下方测试结果与滞留文件，可在下方补充指导意见后再点「继续执行」。`;
+    } else {
+      nextStepText = '节点已达到单段轮次上限并保存检查点与交接摘要；核对下方进度无误后可点击「继续执行」，或补充指导意见加速收尾。';
+    }
   } else if (run.stage === 'EXECUTED') {
     nextStepText = 'Stage 2 产物已全部就绪。下一步：点击「触发独立 Review」交由独立模型只读复核。';
     nextStepTone = 'callout-ok';
@@ -925,7 +980,10 @@ function renderDashboardHtml() {
   } else if (run.stage === 'REVIEW_BLOCKED') {
     const cnt = (run.review?.blocking_issues || []).length;
     const targets = suggestedRepairs.map((r) => r.id).join('、');
-    if (canRepair) {
+    if (run.review?.truncated?.length) {
+      nextStepTone = 'callout-err';
+      nextStepText = '本次 API 审查材料超出容量。请切换到 Codex CLI 渠道，再点击「仅重新审查」。';
+    } else if (canRepair) {
       nextStepText = `已定位 ${cnt} 项阻断问题${targets ? `（涉及 ${targets}）` : ''}。推荐直接点「自动修复并复审」，系统将接续沙箱成果增量修改并自动复审。`;
     } else if ((run.reviewRepairs || 0) >= maxRepairs) {
       nextStepText = `已用完本轮 ${maxRepairs} 次审查修复机会，请查看下方阻断项并决定是否重新规划。`;
@@ -937,8 +995,12 @@ function renderDashboardHtml() {
     nextStepText = '独立审查已通过！下一步：切回或新开 Gemini 会话完成 Stage 4 质检、成稿与落盘。';
     nextStepTone = 'callout-ok';
   } else if (run.stage === 'FAILED' || run.stage === 'CANCELLED') {
-    nextStepText = '执行已中断，已完成的节点与沙箱成果已保留；点击「断点续跑」可从断点继续。';
+    nextStepTone = run.stage === 'FAILED' ? 'callout-err' : 'callout-warn';
+    nextStepText = '执行已中断，已完成的节点与沙箱成果已保留；请查看下方诊断信息，必要时填写补充指导意见后再点「断点续跑」。';
   }
+  const resumeGuidanceHtml = resumable
+    ? `<div style="margin:6px 0 8px"><textarea id="dash-resume-guidance" aria-label="补充指导意见" rows="2" style="width:100%;box-sizing:border-box" placeholder="补充指导意见，例如说明应提交哪个已有产物，或指定下一步修改方向。">${esc(state.dashResumeGuidance)}</textarea></div>`
+    : '';
   const reviewEventsHtml =
     run.stage === 'REVIEWING' && Array.isArray(run.reviewProgress?.events) && run.reviewProgress.events.length
       ? `<div class="meta-text" style="margin-top:6px;line-height:1.5">${run.reviewProgress.events
@@ -951,7 +1013,6 @@ function renderDashboardHtml() {
     ? `<div class="callout ${nextStepTone}" style="margin:10px 0 8px;flex-direction:column;align-items:flex-start;gap:2px"><div><strong>${esc(nextStepText)}${elapsedHtml}</strong></div>${reviewEventsHtml}</div>`
     : '';
 
-  const allNodes = run.nodes || [];
   const completedCount = allNodes.filter((n) => n.status === 'completed').length;
 
   const nodesHtml = allNodes
@@ -971,11 +1032,28 @@ function renderDashboardHtml() {
         : `<span class="tag">声明输出: ${(n.declaredOutputs || []).map((p) => esc(p)).join(', ')}</span>`;
 
       const isPausedErr = n.status === 'paused' || n.error?.code === 'EPAUSED';
-      const errHtml = n.error
-        ? isPausedErr
-          ? `<div class="callout callout-info">${icon('rotate')}<span>${esc(n.error.message)}</span></div>`
-          : `<div class="callout callout-err">${icon('alert')}<span>[${esc(n.error.code)}] ${esc(n.error.message)}</span></div>`
-        : '';
+      const diag = n.diagnostics;
+      const errHtml = diag
+        ? (() => {
+            const tone = isPausedErr ? diagToneOf(diag) : 'callout-err';
+            const verdict = diag.triage?.verdict || 'UNKNOWN';
+            const summaryLine = `累计 ${diag.totalRoundsUsed ?? '?'} 轮 · 已写 ${diag.touchedCount ?? 0}/${diag.totalOutputs ?? '?'} · 暂存文件 ${diag.scratchFileCount ?? 0} 份`;
+            const triageLine = diag.triage?.reason
+              ? `<div><strong>[${esc(verdict)}]</strong> ${esc(diag.triage.reason)}${diag.triage.suggestedAction ? `（建议：${esc(diag.triage.suggestedAction)}）` : ''}</div>`
+              : '';
+            const testLine = diag.lastTestSummary
+              ? `<div class="meta-text">末次测试：${esc(diag.lastTestSummary)}</div>`
+              : '';
+            const testErrLine = diag.lastTestError
+              ? `<pre class="meta-text" style="margin:4px 0 0;white-space:pre-wrap;max-height:110px;overflow:auto">${esc(diag.lastTestError)}</pre>`
+              : '';
+            return `<div class="callout ${tone}" style="flex-direction:column;align-items:flex-start;gap:4px"><div>${icon(tone === 'callout-info' ? 'rotate' : 'alert')} <strong>${esc(summaryLine)}</strong></div>${triageLine}${testLine}${testErrLine}</div>`;
+          })()
+        : n.error
+          ? isPausedErr
+            ? `<div class="callout callout-info">${icon('rotate')}<span>${esc(n.error.message)}</span></div>`
+            : `<div class="callout callout-err">${icon('alert')}<span>[${esc(n.error.code)}] ${esc(n.error.message)}</span></div>`
+          : '';
       const sumHtml = n.summary ? `<div class="role-duty" style="margin:6px 0 4px">${esc(n.summary)}</div>` : '';
       const repairBox = canRepair && state.dashManualRepair
         ? `
@@ -996,6 +1074,8 @@ function renderDashboardHtml() {
               <strong class="role-name mono">${esc(n.id)}</strong>
               <code class="tag">${esc(n.role)}</code>
               <span class="badge ${stageBadgeClass(n.status)}">${n.status === 'running' ? '<span class="pulse-dot"></span>' : ''}${esc(n.status)}</span>
+              ${n.blockReason ? `<code class="tag">${esc(n.blockReason)}</code>` : ''}
+              ${n.verification ? `<span class="tag">已验证 ${esc(n.verification.verifiedCount)}/${esc(n.verification.totalOutputs)}</span>` : ''}
               <span class="tag tag-subtle">${esc(routeStr)}</span>
             </div>
             <span class="meta-text">${esc(depStr)} · ${esc(n.attempts)} 次</span>
@@ -1107,6 +1187,7 @@ function renderDashboardHtml() {
         ${renderMetricBar('审查修复', `${run.reviewRepairs || 0} / ${maxRepairs}`, run.reviewRepairs || 0, maxRepairs)}
       </div>
       ${nextStepBarHtml}
+      ${guardedResume ? '' : resumeGuidanceHtml}
       ${run.lastError && !allNodes.some((n) => n.error) ? `<div class="callout callout-err">${esc(run.lastError)}</div>` : ''}
       ${
         leftCtrls.length || rightCtrls.length
@@ -1124,6 +1205,12 @@ function renderDashboardHtml() {
         <span class="meta-text">${completedCount} / ${allNodes.length} 已完成</span>
       </div>
       <div class="node-list">${nodesHtml}</div>
+      ${guardedResume ? `
+        ${resumeGuidanceHtml}
+        <div class="actions">
+          <label><input type="checkbox" id="dash-resume-confirm" ${state.dashResumeConfirmed ? 'checked' : ''}> 我已核查上方卡点诊断，确认继续</label>
+          ${resumeButtonHtml}
+        </div>` : ''}
     </section>
     ${previewHtml}
     ${reviewHtml}
@@ -1746,6 +1833,18 @@ function render() {
   document.getElementById('btn-close-preview')?.addEventListener('click', () => {
     state.dashArtifactPreview = null;
     render();
+  });
+  const resumeButton = root.querySelector('[data-dash-act="resume"]');
+  const syncResumeButton = () => {
+    if (resumeButton && state.dashRun) resumeButton.disabled = resumeDisabled(state.dashRun);
+  };
+  document.getElementById('dash-resume-guidance')?.addEventListener('input', (e) => {
+    state.dashResumeGuidance = e.target.value;
+    syncResumeButton();
+  });
+  document.getElementById('dash-resume-confirm')?.addEventListener('change', (e) => {
+    state.dashResumeConfirmed = e.target.checked;
+    syncResumeButton();
   });
   root.querySelectorAll('[data-dash-act]').forEach((btn) => {
     btn.addEventListener('click', () => runIntervention(btn.dataset.dashAct));
