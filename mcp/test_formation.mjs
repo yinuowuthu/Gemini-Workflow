@@ -2019,14 +2019,7 @@ test('auto-route + auto-review closed loop repairs blocked node and reaches REVI
           ? { summary: 't1 ok', files: [{ path: 'base.json', content: '{"k":1}' }] }
           : {
               summary: 't2 ok',
-              files: [
-                {
-                  path: 'calc.py',
-                  content: userPrompt.includes('REVIEW_REPAIR_FEEDBACK')
-                    ? 'def calc(x): return max(0, x)\n'
-                    : 'def calc(x): return x\n',
-                },
-              ],
+              files: [{ path: 'cases.txt', content: 'Revision ' + t2Calls }],
             };
       return {
         ok: true,
@@ -2038,7 +2031,7 @@ test('auto-route + auto-review closed loop repairs blocked node and reaches REVI
     let reviewCalls = 0;
     const codexImpl = async () => {
       reviewCalls += 1;
-      if (reviewCalls === 2) return reviewReply([{ location: 't2/calc.py:1', issue: 'still needs contract checks', taskIds: ['t2'] }]);
+      if (reviewCalls === 2) return reviewReply([{ location: 't2/cases.txt:1', issue: 'still needs contract checks', taskIds: ['t2'] }]);
       return reviewCalls === 1
         ? {
             text: JSON.stringify({
@@ -2046,16 +2039,17 @@ test('auto-route + auto-review closed loop repairs blocked node and reaches REVI
               summary: 't2 缺少负数边界处理',
               blocking_issues: [
                 {
-                  location: 't2/calc.py:1',
+                  location: 't2/cases.txt:1',
                   issue: '未钳位负数',
                   impact: '越界',
                   fix: '使用 max(0, x)',
                   taskIds: ['t2'],
                   kind: 'logic',
                 },
+                { location: 't2/cases.txt:2', issue: '缺少边界校验', taskIds: ['t2'] },
               ],
               non_blocking: [],
-              evidence: ['checked calc.py'],
+              evidence: ['checked cases.txt'],
             }),
           }
         : {
@@ -2064,7 +2058,7 @@ test('auto-route + auto-review closed loop repairs blocked node and reaches REVI
               summary: '自动修复后全部通过',
               blocking_issues: [],
               non_blocking: [],
-              evidence: ['calc.py fixed'],
+            evidence: ['cases.txt fixed'],
             }),
           };
     };
@@ -2077,7 +2071,7 @@ test('auto-route + auto-review closed loop repairs blocked node and reaches REVI
         name: 'auto-repair-loop',
         tasks: [
           { id: 't1', role: 'write', instruction: 'write base.json', outputs: [{ path: 'base.json', format: 'json' }] },
-          { id: 't2', role: 'code', instruction: 'write calc.py', outputs: [{ path: 'calc.py', format: 'python' }] },
+          { id: 't2', role: 'code', instruction: 'write boundary cases', outputs: [{ path: 'cases.txt', format: 'text' }] },
         ],
       },
     });
@@ -2089,7 +2083,7 @@ test('auto-route + auto-review closed loop repairs blocked node and reaches REVI
 
     const st = await svc.getStatus({ workspaceRoot: ws, runId: locked.runId });
     assert.equal(st.reviewVerdict, 'BLOCK');
-    assert.equal(st.blockingIssues.length, 1);
+    assert.equal(st.blockingIssues.length, 2);
 
     const dash = await svc.getDashboardView({ workspaceRoot: ws, runId: locked.runId });
     assert.equal(dash.run.maxReviewRepairs, 3);
@@ -2121,6 +2115,133 @@ const reviewReply = (issues = []) => ({
     verdict: issues.length ? 'BLOCK' : 'PASS', summary: 'review result',
     blocking_issues: issues, non_blocking: [], evidence: [],
   }),
+});
+
+test('unchanged sandbox repair skips re-review and exposes live execution progress', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const release = Promise.withResolvers();
+  let workerCalls = 0;
+  let reviewCalls = 0;
+  const svc = createFormationService({
+    env: testEnv(ws), enableSandbox: true,
+    fetchImpl: async () => {
+      const call = ++workerCalls;
+      if (call === 4) await release.promise;
+      return call % 2 ? sandboxToolReply(call, ['write_file', { path: 'out.txt', content: 'same bytes' }])
+        : sandboxToolReply(call);
+    },
+    codexImpl: async () => {
+      reviewCalls++;
+      return reviewReply([{ location: 'out.txt:1', issue: 'check this result' }]);
+    },
+  });
+  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+    version: 1, name: 'unchanged sandbox repair',
+    tasks: [{ id: 'impl', role: 'code', instruction: 'Write a result', outputs: [{ path: 'out.txt', format: 'text' }] }],
+  } });
+  const args = { workspaceRoot: ws, runId: locked.runId };
+  assert.equal((await svc.executeRun(args)).stage, 'EXECUTED');
+  assert.equal((await svc.reviewRun(args)).verdict, 'BLOCK');
+  const gateFile = path.join(locked.runDir, 'review_gate.json');
+  const gateHash = await hashFile(gateFile);
+  const evidenceFile = path.join(locked.runDir, 'tasks/impl/.sandbox_evidence.json');
+  const evidenceHash = await hashFile(evidenceFile);
+  await svc.executeRun({ ...args, isResume: true, autoReview: true, async: true });
+  let finished;
+  try {
+    const running = await waitForDashboard(svc, args, (r) => r.execProgress?.verification.impl?.verifiedCount === 1);
+    assert.equal(running.stage, 'RUNNING');
+    assert.ok(running.execProgress.events.length <= 5);
+    assert.ok(running.execProgress.events.some(({ action }) => action === 'impl · 已验证 1/1 份产物'));
+    assert.equal(running.lastReviewSummary, 'review result');
+    assert.deepEqual(running.lastBlockingIssues, ['check this result']);
+  } finally {
+    release.resolve();
+    finished = await waitForDashboard(svc, args, (r) => !r.isInflight);
+  }
+  assert.equal(workerCalls, 4);
+  assert.equal(reviewCalls, 1, 'no additional Stage 3 call');
+  assert.equal(finished.stage, 'REVIEW_BLOCKED');
+  assert.equal(finished.reviewRepairs, 1);
+  assert.match(finished.lastError, /产物和测试证据均无变化.*跳过复审/);
+  assert.equal((await readTestJson(path.join(locked.runDir, 'manifest.json'))).lastError, finished.lastError);
+  assert.equal(await hashFile(gateFile), gateHash);
+  assert.notEqual(await hashFile(evidenceFile), evidenceHash, 'worker accounting changed even though test evidence did not');
+});
+
+test('automatic repair stops when reworded blockers still cover the same nodes', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  let workerCalls = 0;
+  let reviewCalls = 0;
+  const svc = createFormationService({
+    env: testEnv(ws),
+    fetchImpl: (url, init) => makeMockFetch({
+      summary: 'updated', files: [{ path: 'out.txt', content: 'revision ' + ++workerCalls }],
+    }).fetchImpl(url, init),
+    codexImpl: async () => reviewReply([++reviewCalls === 1
+      ? { location: 'out.txt:1', issue: 'Missing boundary case' }
+      : { location: 'out.txt:17', issue: 'Edge input still needs coverage' }]),
+  });
+  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+    version: 1, name: 'stalled automatic repair',
+    tasks: [{ id: 'impl', role: 'write', instruction: 'Write a result', outputs: [{ path: 'out.txt', format: 'text' }] }],
+  } });
+  const args = { workspaceRoot: ws, runId: locked.runId };
+  assert.equal((await svc.executeRun(args)).stage, 'EXECUTED');
+  assert.equal((await svc.reviewRun(args)).verdict, 'BLOCK');
+  const result = await svc.executeRun({ ...args, isResume: true, autoReview: true, maxAutoRounds: 2 });
+  assert.equal(result.stage, 'REVIEW_BLOCKED');
+  assert.equal(result.autoRepairRounds, 1);
+  assert.equal(result.review.blocking_issues[0].location, 'out.txt:17');
+  assert.equal(workerCalls, 2);
+  assert.equal(reviewCalls, 2);
+  const manifest = await readTestJson(path.join(locked.runDir, 'manifest.json'));
+  assert.equal(manifest.reviewRepairs, 1);
+  assert.match(manifest.lastError, /阻断项未减少.*节点范围也未缩小/);
+  assert.equal((await svc.getDashboardView(args)).run.lastError, manifest.lastError);
+  assert.equal(await fs.readFile(path.join(locked.runDir, 'tasks/impl/out.txt'), 'utf8'), 'revision 2');
+});
+
+test('automatic routing asks for a responsible node when every blocker is unassigned', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const workerCalls = [];
+  const svc = createFormationService({
+    env: testEnv(ws),
+    fetchImpl: (url, init) => {
+      const id = /^TASK: (\S+)/m.exec(JSON.parse(init.body).messages[1].content)[1];
+      workerCalls.push(id);
+      return makeMockFetch({ summary: 'done', files: [{ path: `${id}.txt`, content: 'result' }] }).fetchImpl(url, init);
+    },
+    codexImpl: async () => reviewReply([{ location: 'unknown.txt:42', issue: 'Unassigned issue', taskIds: ['missing'] }]),
+  });
+  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+    version: 1, name: 'unassigned review issue',
+    tasks: ['impl', 'peer'].map((id) => ({
+      id, role: 'write', instruction: 'Write a result', outputs: [{ path: `${id}.txt`, format: 'text' }],
+    })),
+  } });
+  const args = { workspaceRoot: ws, runId: locked.runId };
+  assert.equal((await svc.executeRun(args)).stage, 'EXECUTED');
+  assert.equal((await svc.reviewRun(args)).verdict, 'BLOCK');
+  for (const auto of [{ autoRoute: true }, { autoReview: true }]) {
+    await assert.rejects(svc.executeRun({ ...args, isResume: true, ...auto }), {
+      code: 'EUNROUTEDREPAIR', message: /手动指定负责节点/,
+    });
+  }
+  const blocked = (await svc.getDashboardView(args)).run;
+  assert.equal(blocked.stage, 'REVIEW_BLOCKED');
+  assert.deepEqual(blocked.suggestedRepairs, []);
+  assert.equal(blocked.reviewRepairs, 0);
+  assert.match(blocked.lastError, /手动指定负责节点/);
+  assert.deepEqual([...workerCalls].sort(), ['impl', 'peer']);
+  assert.equal((await svc.executeRun({ ...args, isResume: true,
+    repairTasks: [{ id: 'impl', feedback: 'Resolve the unassigned issue' }],
+  })).stage, 'EXECUTED');
+  assert.equal(workerCalls.at(-1), 'impl');
+  assert.equal(workerCalls.length, 3);
 });
 
 test('sandbox refreshes changed baselines and upstream inputs without losing unrelated edits', async (t) => {
@@ -2285,7 +2406,7 @@ async function waitForDashboard(svc, args, predicate) {
   assert.fail('dashboard did not reach the expected state');
 }
 
-test('repair routing respects explicit ownership, isolates ambiguous paths and retains all issue slots', async (t) => {
+test('repair routing respects explicit ownership, limits ambiguous paths to candidate owners and retains routed issue slots', async (t) => {
   const ws = await mkWorkspace();
   t.after(() => fs.rm(ws, { recursive: true, force: true }));
   const longPath = 'nested/' + 'x'.repeat(145) + '/result.txt';
@@ -2302,16 +2423,18 @@ test('repair routing respects explicit ownership, isolates ambiguous paths and r
     ...Array.from({ length: 7 }, (_, n) => ({
       issue: 'shared issue ' + n + ' ' + '说明😀'.repeat(100),
       fix: 'shared fix ' + n + ' ' + '修改😀'.repeat(100),
+      ...(n > 0 && { taskIds: ['a'] }),
     })),
   ];
   let reviews = 0;
-  let workerCalls = 0;
+  const workerCalls = new Map();
   const svc = createFormationService({
     env: testEnv(ws),
     fetchImpl: async (url, init) => {
-      workerCalls++;
       const id = /^TASK: (\S+)/m.exec(JSON.parse(init.body).messages[1].content)[1];
-      return makeMockFetch({ summary: 'done', files: [{ path: outputs.get(id), content: 'complete' }] }).fetchImpl(url, init);
+      const call = (workerCalls.get(id) || 0) + 1;
+      workerCalls.set(id, call);
+      return makeMockFetch({ summary: 'done', files: [{ path: outputs.get(id), content: 'complete ' + call }] }).fetchImpl(url, init);
     },
     codexImpl: async () => reviewReply(++reviews === 1 ? issues : [...issues].reverse()),
   });
@@ -2324,17 +2447,19 @@ test('repair routing respects explicit ownership, isolates ambiguous paths and r
   await svc.reviewRun(args);
   const before = (await svc.getDashboardView(args)).run;
   const routed = new Map(before.suggestedRepairs.map((r) => [r.id, r.feedback]));
-  assert.equal(routed.size, 10);
+  assert.deepEqual([...routed.keys()], ['a', 'aa', 'calc', 'other']);
   assert.match(routed.get('calc'), /explicit owner only/);
   assert.match(routed.get('calc'), /fix exact owner/);
   assert.doesNotMatch(routed.get('aa'), /explicit owner only|fix exact owner/);
   assert.match(routed.get('aa'), /long qualified path[\s\S]*fix long path/);
   assert.match(routed.get('a'), /跨节点对齐: 关联 aa/);
   assert.match(routed.get('other'), /归属待核对.*ambiguous basename/);
-  for (const feedback of routed.values()) {
+  for (const [id, feedback] of routed) {
     assert.ok(feedback.length <= 3900);
     assert.ok(feedback.isWellFormed());
-    assert.match(feedback, /shared fix 6/);
+    assert.doesNotMatch(feedback, /shared fix 0/);
+    if (id === 'a') assert.match(feedback, /shared fix 6/);
+    else assert.doesNotMatch(feedback, /shared fix/);
   }
 
   await assert.rejects(svc.executeRun({ ...args, isResume: true, autoReview: true, maxAutoRounds: 1.5 }), { code: 'EINVALIDARGS' });
@@ -2344,7 +2469,7 @@ test('repair routing respects explicit ownership, isolates ambiguous paths and r
   const rolledBack = (await svc.getDashboardView(args)).run;
   assert.equal(rolledBack.reviewRepairs, 0);
   assert.equal(rolledBack.stage, 'REVIEW_BLOCKED');
-  assert.equal(rolledBack.suggestedRepairs.length, 10);
+  assert.equal(rolledBack.suggestedRepairs.length, 4);
   await fs.unlink(coreLock);
 
   const launched = await svc.executeRun({ ...args, isResume: true, autoRoute: true, autoReview: true, async: true });
@@ -2352,8 +2477,9 @@ test('repair routing respects explicit ownership, isolates ambiguous paths and r
   const finished = await waitForDashboard(svc, args, (r) => !r.isInflight);
   assert.equal(finished.stage, 'REVIEW_BLOCKED');
   assert.equal(finished.reviewRepairs, 1);
-  assert.equal(workerCalls, 20);
+  for (const [id, calls] of workerCalls) assert.equal(calls, routed.has(id) ? 2 : 1, id);
   assert.equal(reviews, 2, 'reordered blocking issues must not trigger another round');
+  assert.match(finished.lastError, /相同的阻断项/);
 
   const gateFile = path.join(locked.runDir, 'review_gate.json');
   const gate = await readTestJson(gateFile);
@@ -2365,13 +2491,15 @@ test('repair routing respects explicit ownership, isolates ambiguous paths and r
 test('cancelling or closing an in-flight review cannot commit a late PASS', async (t) => {
   const ws = await mkWorkspace();
   t.after(() => fs.rm(ws, { recursive: true, force: true }));
-  const fetched = makeMockFetch({ summary: 'ok', files: [{ path: 'norm.py', content: 'def normalize(s): return s\n' }] });
+  let workerCalls = 0;
   let reviews = 0;
   let entered = Promise.withResolvers();
   let releaseReview = Promise.withResolvers();
   let aborted = Promise.withResolvers();
   const makeService = () => createFormationService({
-    env: testEnv(ws), fetchImpl: fetched.fetchImpl,
+    env: testEnv(ws), fetchImpl: (url, init) => makeMockFetch({
+      summary: 'ok', files: [{ path: 'norm.txt', content: 'revision ' + ++workerCalls }],
+    }).fetchImpl(url, init),
     codexImpl: async ({ signal, onProgress, images }) => {
       if (++reviews === 1) return reviewReply([{ location: 'impl', issue: 'fix result', fix: 'review again' }]);
       if (reviews === 2) assert.deepEqual(images, [await fs.realpath(path.join(ws, 'review.png'))]);
@@ -2384,7 +2512,9 @@ test('cancelling or closing an in-flight review cannot commit a late PASS', asyn
   });
   const svc = makeService();
   const other = makeService();
-  const locked = await svc.planLock({ workspaceRoot: ws, plan: SAMPLE_PLAN });
+  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+    ...SAMPLE_PLAN, tasks: [{ ...SAMPLE_PLAN.tasks[0], outputs: [{ path: 'norm.txt', format: 'text' }] }],
+  } });
   const args = { workspaceRoot: ws, runId: locked.runId };
   await fs.writeFile(path.join(ws, 'review.png'), 'mock image bytes');
   await svc.executeRun(args);
@@ -2396,6 +2526,8 @@ test('cancelling or closing an in-flight review cannot commit a late PASS', asyn
   const reviewing = (await svc.getDashboardView(args)).run;
   assert.equal(reviewing.stage, 'REVIEWING');
   assert.equal(reviewing.reviewProgress.lastAction, 'reading files');
+  assert.equal(reviewing.lastReviewSummary, 'review result');
+  assert.deepEqual(reviewing.lastBlockingIssues, ['fix result']);
   assert.equal((await other.getDashboardView(args)).run.stage, 'REVIEWING');
   await assert.rejects(svc.reviewRun(args), { code: 'ECONCURRENT' });
   await assert.rejects(other.reviewRun(args), { code: 'ELOCKED' });
@@ -2553,6 +2685,22 @@ test('dashboard keeps edits only for the current review and renders escaped prog
   core.state.dashRun.reviewProgress.startedAt = 'invalid';
   core.updateReviewElapsed();
   assert.equal(clock.textContent, '');
+
+  core.state.dashRun = { ...run, stage: 'RUNNING', review: null,
+    execProgress: { events: [{ action: 'impl · 已验证 1/1 份产物' }] },
+    lastReviewSummary: '检查失败', lastBlockingIssues: ['<audit-marker>'],
+  };
+  const runningHtml = core.renderDashboardHtml();
+  assert.match(runningHtml, /impl · 已验证 1\/1 份产物/);
+  assert.match(runningHtml, /上轮审查：检查失败/);
+  assert.match(runningHtml, /&lt;audit-marker&gt;/);
+  assert.doesNotMatch(runningHtml, /<audit-marker/);
+
+  core.state.dashRun = { ...run, suggestedRepairs: [], lastError: '请手动指定负责节点。' };
+  const blockedHtml = core.renderDashboardHtml();
+  assert.match(blockedHtml, /<strong>请手动指定负责节点。<\/strong>/);
+  assert.match(blockedHtml, /btn-toggle-manual-repair/);
+  assert.doesNotMatch(blockedHtml, /data-dash-act="auto-repair"/);
 });
 
 test('dashboard requires fresh confirmation or guidance for risky resumes and escapes its HTML', async () => {
@@ -2645,6 +2793,8 @@ test('dashboard requires fresh confirmation or guidance for risky resumes and es
   assert.match(script, /dash-resume-confirm/);
   assert.match(script, /BLOCKED_BUDGET_EXHAUSTED/);
   assert.match(script, /dashResumeConfirmed/);
+  assert.match(script, /execProgress/);
+  assert.match(script, /lastBlockingIssues/);
 });
 
 test('dashboard recovers interrupted execution and review without exposing a partial gate', async (t) => {

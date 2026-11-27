@@ -941,7 +941,9 @@ function renderDashboardHtml() {
 
   const maxRepairs = Number(run.maxReviewRepairs || 3);
   const suggestedRepairs = Array.isArray(run.suggestedRepairs) ? run.suggestedRepairs : [];
-  const canRepair = run.stage === 'REVIEW_BLOCKED' && !run.budgetExhausted && (run.reviewRepairs || 0) < maxRepairs && suggestedRepairs.length > 0;
+  const canManualRepair = run.stage === 'REVIEW_BLOCKED' && run.review?.verdict === 'BLOCK' &&
+    !run.budgetExhausted && (run.reviewRepairs || 0) < maxRepairs;
+  const canRepair = canManualRepair && suggestedRepairs.length > 0;
   const selectedRepairCount = (run.nodes || []).filter(
     (n) => state.dashRepairChecked[n.id] && String(state.dashRepairFeedback[n.id] || '').trim()
   ).length;
@@ -968,8 +970,10 @@ function renderDashboardHtml() {
         ${['low', 'medium', 'high', 'xhigh', 'max'].map((e) => `<option value="${e}" ${state.dashReviewEffort === e ? 'selected' : ''}>审查深度: ${e}</option>`).join('')}
       </select>
     `);
-    if (run.stage === 'REVIEW_BLOCKED' && canRepair) {
+    if (canRepair) {
       leftCtrls.push(`<button class="btn btn-sm btn-primary" data-dash-act="auto-repair" ${(state.dashBusy || run.isInflight) ? 'disabled' : ''}>${icon('wrench')}<span>自动修复并复审</span></button>`);
+    }
+    if (canManualRepair) {
       leftCtrls.push(`<button class="btn btn-sm" id="btn-toggle-manual-repair" type="button">${state.dashManualRepair ? '收起手动调整' : '手动调整'}</button>`);
       if (state.dashManualRepair) {
         leftCtrls.push(`<button class="btn btn-sm btn-accent" data-dash-act="repair" ${(state.dashBusy || run.isInflight) ? 'disabled' : ''}>${icon('wrench')}<span id="dash-submit-repair-label">提交手动修复${selectedRepairCount > 0 ? ` (${selectedRepairCount})` : ''}</span></button>`);
@@ -1012,7 +1016,7 @@ function renderDashboardHtml() {
   } else if (run.stage === 'RUNNING') {
     if (run.autoRepair?.active) {
       const targets = (Array.isArray(run.autoRepair.targetTasks) ? run.autoRepair.targetTasks.join('、') : '') || '受影响节点';
-      nextStepText = `自动修复闭环第 ${run.autoRepair.round}/${run.autoRepair.maxRounds} 轮 · 正在接续沙箱增量修复：${targets}（未受影响节点自动复用）。`;
+      nextStepText = `自动返修第 ${run.autoRepair.round}/${run.autoRepair.maxRounds} 轮 · 正在修复 ${targets}`;
     } else {
       nextStepText = 'Stage 2 正在并行执行中，完成后即可提交独立审查。';
     }
@@ -1042,7 +1046,10 @@ function renderDashboardHtml() {
   } else if (run.stage === 'REVIEW_BLOCKED') {
     const cnt = (run.review?.blocking_issues || []).length;
     const targets = suggestedRepairs.map((r) => r.id).join('、');
-    if (run.review?.truncated?.length) {
+    if (run.lastError) {
+      nextStepTone = 'callout-warn';
+      nextStepText = run.lastError;
+    } else if (run.review?.truncated?.length) {
       nextStepTone = 'callout-err';
       nextStepText = '本次 API 审查材料超出容量。请切换到 Codex CLI 渠道，再点击「仅重新审查」。';
     } else if (canRepair) {
@@ -1050,6 +1057,8 @@ function renderDashboardHtml() {
     } else if ((run.reviewRepairs || 0) >= maxRepairs) {
       nextStepText = `已用完本轮 ${maxRepairs} 次审查修复机会，请查看下方阻断项并决定是否重新规划。`;
       nextStepTone = 'callout-err';
+    } else if (canManualRepair) {
+      nextStepText = '请查看阻断项并手动指定负责节点。';
     } else {
       nextStepText = '当前阻断意见不可用，请重新审查后再发起修复。';
     }
@@ -1063,14 +1072,17 @@ function renderDashboardHtml() {
   const resumeGuidanceHtml = resumable
     ? `<div style="margin:6px 0 8px"><textarea id="dash-resume-guidance" aria-label="补充指导意见" rows="2" style="width:100%;box-sizing:border-box" placeholder="补充指导意见，例如说明应提交哪个已有产物，或指定下一步修改方向。">${esc(state.dashResumeGuidance)}</textarea></div>`
     : '';
-  const reviewEventsHtml =
-    run.stage === 'REVIEWING' && Array.isArray(run.reviewProgress?.events) && run.reviewProgress.events.length
-      ? `<div class="meta-text" style="margin-top:6px;line-height:1.5">${run.reviewProgress.events
-          .filter((ev) => typeof ev?.action === 'string' && ev.action)
-          .slice(-4)
-          .map((ev) => `<div>· ${esc(ev.action)}</div>`)
-          .join('')}</div>`
-      : '';
+  const running = run.stage === 'RUNNING' || run.stage === 'REVIEWING';
+  const events = running ? [...(run.execProgress?.events || []), ...(run.reviewProgress?.events || [])] : [];
+  const actionsHtml = events.filter((ev) => typeof ev?.action === 'string' && ev.action).slice(-5)
+    .map((ev) => `<div>· ${esc(ev.action)}</div>`).join('');
+  const previousReviewHtml = running && run.lastReviewSummary
+    ? `<div style="margin-top:4px">上轮审查：${esc(run.lastReviewSummary)}${(run.lastBlockingIssues || [])
+        .map((issue) => `<div>· ${esc(issue)}</div>`).join('')}</div>`
+    : '';
+  const reviewEventsHtml = actionsHtml || previousReviewHtml
+    ? `<div class="meta-text" style="margin-top:6px;line-height:1.5">${actionsHtml}${previousReviewHtml}</div>`
+    : '';
   const nextStepBarHtml = nextStepText
     ? `<div class="callout ${nextStepTone}" style="margin:10px 0 8px;flex-direction:column;align-items:flex-start;gap:2px"><div><strong>${esc(nextStepText)}${elapsedHtml}</strong></div>${reviewEventsHtml}</div>`
     : '';
@@ -1117,7 +1129,7 @@ function renderDashboardHtml() {
             : `<div class="callout callout-err">${icon('alert')}<span>[${esc(n.error.code)}] ${esc(n.error.message)}</span></div>`
           : '';
       const sumHtml = n.summary ? `<div class="role-duty" style="margin:6px 0 4px">${esc(n.summary)}</div>` : '';
-      const repairBox = canRepair && state.dashManualRepair
+      const repairBox = canManualRepair && state.dashManualRepair
         ? `
           <div class="repair-box">
             <label class="check-row" style="margin-top:0">
@@ -1250,7 +1262,7 @@ function renderDashboardHtml() {
       </div>
       ${nextStepBarHtml}
       ${guardedResume ? '' : resumeGuidanceHtml}
-      ${run.lastError && !allNodes.some((n) => n.error) ? `<div class="callout callout-err">${esc(run.lastError)}</div>` : ''}
+      ${run.lastError && run.stage !== 'REVIEW_BLOCKED' && !allNodes.some((n) => n.error) ? `<div class="callout callout-err">${esc(run.lastError)}</div>` : ''}
       ${
         leftCtrls.length || rightCtrls.length
           ? `<div class="action-bar">

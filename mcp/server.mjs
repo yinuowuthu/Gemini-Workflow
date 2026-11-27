@@ -317,6 +317,32 @@ async function computeArtifactsDigest(runDir, state, plan = null) {
   };
 }
 
+async function readSandboxEvidence(runDir, taskId, hash) {
+  if (!/^[a-z][a-z0-9-]{0,31}$/.test(taskId)) throw fail('ETAMPER', `invalid evidence task id: ${taskId}`);
+  const file = `tasks/${taskId}/.sandbox_evidence.json`;
+  const source = path.join(runDir, file);
+  const st = await fs.lstat(source);
+  if (st.isSymbolicLink() || !st.isFile() || !inside(runDir, await fs.realpath(source))) {
+    throw fail('ETAMPER', `invalid sandbox evidence: ${file}`);
+  }
+  const evidence = await fs.readFile(source);
+  if (sha256(evidence) !== hash) throw fail('ETAMPER', `sandbox evidence hash mismatch: ${file}`);
+  return evidence;
+}
+
+async function repairEvidenceHash(runDir, state) {
+  const evidence = [];
+  for (const [id, node] of Object.entries(state?.nodes || {}).sort(([a], [b]) => cmpAscii(a, b))) {
+    if (!node.sandboxEvidenceHash) continue;
+    const record = JSON.parse(await readSandboxEvidence(runDir, id, node.sandboxEvidenceHash));
+    const { batch, ...binding } = record.testBinding || {};
+    // Repeating the same test can add a log entry and change batch IDs and call accounting.
+    const tests = (record.testLogs || []).map(({ batch, ...test }) => JSON.stringify(test));
+    evidence.push([id, record.inputDigest, record.verification, binding, tests.at(-1), [...new Set(tests)].sort()]);
+  }
+  return sha256(JSON.stringify(evidence));
+}
+
 function parseJsonObjectLoose(text) {
   const trimmed = text.trim();
   try {
@@ -406,7 +432,7 @@ function routeBlockingIssuesToTasks(plan, review) {
   const hasRef = (text, ref) => new RegExp(
     '(?<![a-z0-9_./-])' + RegExp.escape(ref) + '(?![a-z0-9_/-]|\\.[a-z0-9])'
   ).test(text);
-  const infer = (value, location = false) => {
+  const infer = (value, location = false, ambiguous = false) => {
     const text = String(value || '').toLowerCase().replaceAll('\\', '/');
     const ids = new Set(tasks.filter((t) =>
       (location && (text === t.id || text.startsWith(t.id + ':'))) ||
@@ -416,8 +442,9 @@ function routeBlockingIssuesToTasks(plan, review) {
     ).map((t) => t.id));
     if (ids.size) return [...ids];
     for (const [alias, owners] of artifacts) {
-      if (owners.size === 1 && (location || alias.length >= 5 || /[./]/.test(alias)) && hasRef(text, alias)) {
-        ids.add(owners.values().next().value);
+      if ((ambiguous ? owners.size > 1 : owners.size === 1) &&
+          (location || alias.length >= 5 || /[./]/.test(alias)) && hasRef(text, alias)) {
+        for (const id of owners) ids.add(id);
       }
     }
     return [...ids];
@@ -430,17 +457,19 @@ function routeBlockingIssuesToTasks(plan, review) {
     let owners = [...new Set(explicit.filter((id) => byTask.has(id)))];
     if (!owners.length) owners = infer(issue.location, true);
     if (!owners.length) owners = infer([issue.issue, issue.fix].join('\n'));
-    for (const id of owners.length ? owners : byTask.keys()) {
-      byTask.get(id).push({ issue, peers: owners.filter((peer) => peer !== id), shared: !owners.length });
+    const ambiguous = !owners.length;
+    if (ambiguous) owners = infer(issue.location, true, true);
+    for (const id of owners) {
+      byTask.get(id).push({ issue, peers: owners.filter((peer) => peer !== id), ambiguous });
     }
   }
 
   const header = '请仅针对以下独立审查阻断项在现有沙箱产物上增量修复并跑通测试，不要推倒重写：';
   return [...byTask].filter(([, items]) => items.length).map(([id, items]) => {
     const lineCap = Math.floor((3900 - header.length - items.length) / items.length);
-    const lines = items.map(({ issue, peers, shared }, idx) => {
-      const tag = peers.length ? '[跨节点对齐: 关联 ' + clipText(peers.join(', '), 70) + '] '
-        : shared ? '[归属待核对] ' : issue.kind === 'contract' ? '[接口对齐] ' : '';
+    const lines = items.map(({ issue, peers, ambiguous }, idx) => {
+      const tag = ambiguous ? '[归属待核对] ' : peers.length ? '[跨节点对齐: 关联 ' + clipText(peers.join(', '), 70) + '] '
+        : issue.kind === 'contract' ? '[接口对齐] ' : '';
       const prefix = (idx + 1) + '. ' + tag;
       const repairLabel = '\n   修复要求：';
       const remaining = lineCap - prefix.length - repairLabel.length;
@@ -462,6 +491,46 @@ function blockingIssueFingerprint(review) {
 function hasPlanLevelBlockingIssues(review) {
   return (review?.blocking_issues || []).some((i) => i && (String(i.kind || '').toLowerCase() === 'plan' ||
     (i.location === 'review_packet' && review.sandbox === 'preflight')));
+}
+
+const UNROUTED_REPAIR = '无法确定阻断项归属，请手动指定负责节点。';
+
+function trackExecutionProgress(entry) {
+  const progress = { events: [], verification: {}, lastTest: null };
+  entry.execProgress = progress;
+  return ({ type, taskId, verification, tool, ok, exitCode }) => {
+    let action;
+    switch (type) {
+      case 'task-start': action = '开始执行'; break;
+      case 'call-start': action = '正在生成产物'; break;
+      case 'task-repair': action = '正在修正未通过校验的产物'; break;
+      case 'sandbox-call-start': action = '正在分析下一步'; break;
+      case 'sandbox-tool-end':
+        if (tool === 'run_test') {
+          progress.lastTest = { taskId, exitCode: exitCode ?? null };
+          action = exitCode == null ? '测试未能完成' : `测试结束，退出码 ${exitCode}`;
+        } else if (!ok) {
+          action = '沙箱操作未成功';
+        } else if (['write_file', 'write_files', 'edit_file', 'promote_artifact'].includes(tool)) {
+          action = '已处理产物文件';
+        } else {
+          action = '已检查沙箱文件';
+        }
+        break;
+      case 'sandbox-verification':
+        progress.verification[taskId] = verification;
+        action = `已验证 ${verification.verifiedCount}/${verification.totalOutputs} 份产物`;
+        break;
+      case 'task-done': action = '已完成并封存产物'; break;
+      case 'task-failed': action = '本次执行停在此节点'; break;
+      default: return;
+    }
+    const label = `${taskId} · ${action}`;
+    if (progress.events.at(-1)?.action !== label) {
+      progress.events.push({ at: nowIso(), action: label });
+      if (progress.events.length > 5) progress.events.shift();
+    }
+  };
 }
 
 function clipText(value, max) {
@@ -824,6 +893,16 @@ export function createFormationService({
     return gate;
   }
 
+  async function repairBaseline(paths, manifest, state, review, targets) {
+    return {
+      artifactsHash: manifest.artifactsHash,
+      evidenceHash: state ? await repairEvidenceHash(paths.runDir, state).catch(() => null) : null,
+      gateHash: manifest.reviewBlockedHash,
+      issueCount: review.blocking_issues.length,
+      targetIds: targets.map(({ id }) => id),
+    };
+  }
+
   function startReviewProgress(entry) {
     const progress = { startedAt: nowIso(), lastAction: '正在打包审查材料…', events: [] };
     entry.reviewProgress = progress;
@@ -909,8 +988,13 @@ export function createFormationService({
             '独立审查包含计划级阻断项（kind=plan），自动修复无法修改已锁定的计划；请查看审查意见，先结束并解锁后回到 Stage 1 修订计划，或使用「手动调整」定向修复节点。'
           );
         }
-        const targets = isAutoSelection
-          ? routeBlockingIssuesToTasks(plan, gate) : repairTasks;
+        const routed = (isAutoSelection || autoReview) ? routeBlockingIssuesToTasks(plan, gate) : [];
+        const targets = isAutoSelection ? routed : repairTasks;
+        if (isAutoSelection && !targets.length) {
+          manifest.lastError = UNROUTED_REPAIR;
+          await persistRun(paths, manifest);
+          throw fail('EUNROUTEDREPAIR', UNROUTED_REPAIR);
+        }
         if (!Array.isArray(targets) || !targets.length || targets.length > plan.tasks.length) {
           throw fail('EINVALIDARGS', 'repairTasks must contain one entry per selected plan task');
         }
@@ -935,6 +1019,7 @@ export function createFormationService({
           maxRounds: autoReview ? Math.min(maxAutoRounds, MAX_REVIEW_REPAIRS - used) : 1,
           issueFingerprints: [blockingIssueFingerprint(gate)],
           focus, images, reasoningEffort,
+          ...(autoReview && { baseline: await repairBaseline(paths, manifest, saved?.data, gate, routed.length ? routed : targets) }),
         };
         manifest.pendingRepair = pending;
         manifest.reviewRepairs = used + 1;
@@ -1007,6 +1092,7 @@ export function createFormationService({
             generate,
             sandboxRunner,
             signal: controller.signal,
+            onProgress: trackExecutionProgress(entry),
           });
           const reply = () => ({ ...result, runId, stage: manifest.stage, resumed: isResume || result.resumed });
           if (!(await isOwner())) throw fail('ECANCEL', 'run was closed');
@@ -1025,8 +1111,27 @@ export function createFormationService({
           const { data: state } = await readJsonSafe(paths.stateFile);
           const digest = await computeArtifactsDigest(paths.runDir, state, plan);
           controller.signal.throwIfAborted();
-          manifest.stage = pending?.autoReview ? 'REVIEWING' : 'EXECUTED';
           delete manifest.budgetSealRejected;
+          const baseline = pending?.baseline;
+          if (pending?.autoReview && baseline?.artifactsHash === digest.artifactsHash && baseline.evidenceHash &&
+              baseline.evidenceHash === await repairEvidenceHash(paths.runDir, state)) {
+            const review = await readBoundReview(paths, {
+              ...manifest, artifactsHash: digest.artifactsHash, reviewBlockedHash: baseline.gateHash,
+            }, 'REVIEW_BLOCKED');
+            controller.signal.throwIfAborted();
+            entry.committing = true;
+            manifest.stage = 'REVIEW_BLOCKED';
+            manifest.artifactsHash = digest.artifactsHash;
+            manifest.reviewBlockedHash = baseline.gateHash;
+            manifest.lastError = '返修后产物和测试证据均无变化，已停止自动返修并跳过复审。';
+            delete manifest.pendingRepair;
+            await persistRun(paths, manifest);
+            return {
+              ...reply(), autoRepairRounds: pending.round,
+              review: { ...review, ok: false, stage: manifest.stage }, lastError: manifest.lastError,
+            };
+          }
+          manifest.stage = pending?.autoReview ? 'REVIEWING' : 'EXECUTED';
           entry.committing = !pending?.autoReview;
           manifest.artifactsHash = digest.artifactsHash;
           delete manifest.pendingRepair;
@@ -1045,23 +1150,38 @@ export function createFormationService({
             onProgress: startReviewProgress(entry),
             onCommit: () => { entry.committing = true; },
           });
-          entry.committing = false;
           entry.reviewProgress = null;
           const response = { ...reply(), autoRepairRounds: pending.round, review };
-          if (review.verdict === 'PASS' || hasPlanLevelBlockingIssues(review) ||
-              pending.round >= pending.maxRounds ||
-              manifest.reviewRepairs >= MAX_REVIEW_REPAIRS || controller.signal.aborted) return response;
-
+          if (review.verdict === 'PASS' || controller.signal.aborted) return response;
           const issueFingerprint = blockingIssueFingerprint(review);
-          if (pending.issueFingerprints.includes(issueFingerprint)) return response;
           const nextRoute = routeBlockingIssuesToTasks(plan, review);
-          if (!nextRoute.length) return response;
+          const targetsNarrowed = baseline && nextRoute.length < baseline.targetIds.length &&
+            nextRoute.every(({ id }) => baseline.targetIds.includes(id));
+          let stopReason;
+          if (hasPlanLevelBlockingIssues(review)) {
+            stopReason = '复审发现计划级阻断项，已停止自动返修，请查看审查意见。';
+          } else if (!nextRoute.length) {
+            stopReason = UNROUTED_REPAIR;
+          } else if (pending.issueFingerprints.includes(issueFingerprint)) {
+            stopReason = '复审仍发现相同的阻断项，已停止自动返修并保留现有产物。';
+          } else if (baseline && review.blocking_issues.length >= baseline.issueCount && !targetsNarrowed) {
+            stopReason = '复审后阻断项未减少，涉及节点范围也未缩小，已停止自动返修并保留现有产物。';
+          }
+          if (stopReason) {
+            manifest.lastError = stopReason;
+            await persistRun(paths, manifest);
+            return { ...response, lastError: stopReason };
+          }
+          if (pending.round >= pending.maxRounds || manifest.reviewRepairs >= MAX_REVIEW_REPAIRS) return response;
+
           rollback = structuredClone(manifest);
           pending = {
             ...pending, id: randomUUID(), round: pending.round + 1,
             issueFingerprints: [...pending.issueFingerprints, issueFingerprint],
             notes: Object.fromEntries(nextRoute.map(({ id, feedback }) => [id, feedback])),
+            baseline: await repairBaseline(paths, manifest, state, review, nextRoute),
           };
+          controller.signal.throwIfAborted();
           manifest.pendingRepair = pending;
           manifest.reviewRepairs += 1;
           manifest.stage = 'RUNNING';
@@ -1069,6 +1189,7 @@ export function createFormationService({
           manifest.reviewGateHash = null;
           delete manifest.reviewBlockedHash;
           await persistRun(paths, manifest);
+          entry.committing = false;
         }
       } catch (e) {
         if (await isOwner()) {
@@ -1197,13 +1318,7 @@ export function createFormationService({
       for (const [taskId, node] of Object.entries(state.nodes)) {
         if (!node.sandboxEvidenceHash) continue;
         const file = `tasks/${taskId}/.sandbox_evidence.json`;
-        const source = path.join(runDir, file);
-        const st = await fs.lstat(source);
-        if (st.isSymbolicLink() || !st.isFile() || !inside(runDir, await fs.realpath(source))) {
-          throw fail('ETAMPER', `invalid sandbox evidence: ${file}`);
-        }
-        const evidence = await fs.readFile(source);
-        if (sha256(evidence) !== node.sandboxEvidenceHash) throw fail('ETAMPER', `sandbox evidence hash mismatch: ${file}`);
+        const evidence = await readSandboxEvidence(runDir, taskId, node.sandboxEvidenceHash);
         await write(file, evidence);
         index.push(file);
       }
@@ -2046,8 +2161,20 @@ export function createFormationService({
     const effectiveStage = effectiveRunStage(manifest, state, inflightEntry, active,
       enableSandbox && state?.plan?.tasks?.some((task) => task.role === 'code'));
     let review = null;
+    let lastReviewSummary = null;
+    let lastBlockingIssues = [];
     if (['REVIEW_PASSED', 'REVIEW_BLOCKED', 'CLOSED'].includes(effectiveStage)) {
       review = await readBoundReview(paths, manifest, effectiveStage).catch(() => null);
+    } else if (['RUNNING', 'REVIEWING'].includes(effectiveStage)) {
+      const previous = await readJsonSafe(paths.reviewGateFile).catch(() => null);
+      const gate = previous?.data;
+      if (gate?.runId === selectedRunId && gate.planHash === manifest.planHash &&
+          gate.status === 'REVIEW_BLOCKED' && gate.verdict === 'BLOCK' &&
+          (!manifest.reviewBlockedHash || sha256(previous.raw) === manifest.reviewBlockedHash)) {
+        lastReviewSummary = clipText(gate.summary, 200);
+        lastBlockingIssues = (Array.isArray(gate.blocking_issues) ? gate.blocking_issues : [])
+          .slice(0, 3).map((issue) => clipText(issue?.issue, 140)).filter(Boolean);
+      }
     }
 
     const planTasks = Array.isArray(plan?.tasks) ? plan.tasks : [];
@@ -2103,7 +2230,10 @@ export function createFormationService({
         specPath: manifest.specPath || null,
         reviewRepairs: Number(manifest.reviewRepairs || 0),
         maxReviewRepairs: MAX_REVIEW_REPAIRS,
+        execProgress: inflightEntry?.execProgress || null,
         reviewProgress: inflightEntry?.reviewProgress || null,
+        lastReviewSummary,
+        lastBlockingIssues,
         autoRepair: inflightEntry?.autoRepair || null,
         budgetExhausted: Boolean(exhaustedCode),
         canSealBudget,
