@@ -1,18 +1,19 @@
 # Gemini Workflow Plugin
 
-面向科研与工程协作的 Antigravity 多模型编队插件。内置四阶段硬权限编队引擎、可视化控制台 **Formation Console**，以及 6 套可直接复用的科研写作与出图技能。
+面向科研与工程任务的 Antigravity 多模型编队插件，包含四阶段硬权限编队引擎、可视化控制台 **Formation Console**，以及 6 套科研写作、排版与出图技能。
 
 ## 核心能力
 
-- **四阶段硬权限编队**：
-  1. **Stage 1 · 规划与拆解（跟随对话模型，锁完即停）**：按需派低成本只读 `scout`（`flash`）摸底大文件后与用户对齐方案；Claude 主会话单循环硬限 ≤ 5 次调用（`hooks/claude_turn_guard.mjs`），且无活跃编队时同样禁止越权写业务代码。确认后调用 `formation_plan_lock` 锁定中文命名计划、路径白名单与 SHA256 指纹，**锁完即停交棒给控制台**。
-  2. **Stage 2 · 隔离沙箱执行（外部 API）**：`code` 节点在独立副本沙箱（`mcp/sandbox_agent.mjs`）内使用原生 5 工具（`list_files` / `read_file` / `write_file` / `edit_file` / `run_test`）自修自测，并发上限 4，单节点默认 **50 轮**温和暂停（`paused` 保存检查点可一键续跑），内置 `plot_kit.py` / `docx_kit.py`、系统字体只读放行、Python AST 语法与中文硬红线零 token 预检，绝不触碰原工作区。
-  3. **Stage 3 · 独立审查与自动修复闭环（只读沙箱）**：`formation_review` 默认调用本机 OpenAI Codex CLI 只读沙箱（`-s read-only` + `--json`，`gpt-6.2-sol`，看板实时显示已耗时与检查动态），读取完整 `review_bundle/`，出具结构化 `PASS` / `BLOCK` 并写入哈希校验的 `review_gate.json`。遇到 `BLOCK` 可在看板一键触发 **「自动修复并复审」**（按 `taskIds`/文件归属自动拆单、保留沙箱改稿并刷新上游输入，最多 3 次修复）。
-  4. **Stage 4 · 报告与交付（一键切 Gemini）**：审查通过后通过看板 **「一键交给对话完成 Stage 4」** 交由 Gemini 完成中文正式成稿、质检与 `formation_apply` 合并；跨平台 Node.js `PreToolUse` 钩子（`hooks/formation_guard.mjs`）核验 `REVIEW_PASSED` 与产物 SHA256 后仅放行白名单路径，全部验收后再 `formation_close` 解锁。
-- **可视化控制台 Formation Console（MCP App）**：
-  - **运行看板**：每阶段顶部提供一句话「下一步引导条」与单一主按钮；实时同步四阶段进度、预算遥测、Stage 3 已耗时与 Codex 读取动态、DAG 节点状态与产物预览；支持一键启动 Stage 2、暂停（保留进度）、断点续跑、一键「自动修复并复审」（手动勾选收纳在「手动调整」中）、导出 `_work/preview` 审图、二次确认「结束并解锁」以及一键交给对话完成 Stage 4。
-  - **渠道与模型**：管理外部 API Key、添加自定义 OpenAI 兼容渠道、一键拉取可用模型并测试连通性，为 Stage 2 / 3 的 5 个执行与审查角色分配渠道和模型。
-- **本地密钥隔离**：所有 API Key 与个性化配置仅保存在本机 `${PLUGIN_DATA}/settings.json`，不写入插件仓库，不进入模型上下文。
+- **四阶段硬权限编队**
+  1. **Stage 1 · 对齐方向与锁计划（跟随对话模型，锁完即停）**：大文件先派低成本只读 `scout`（`flash`）摸底，再给用户看一张两列对照表，列出识别到的问题或需求点，以及每条的拟定处理方向。你确认方向后，主控调用 `formation_plan_lock` 锁定中文命名计划、路径白名单与 SHA256 指纹，随后停手交给控制台。Claude 主会话单循环限 5 次以内调用（`hooks/claude_turn_guard.mjs`），且无活跃编队时拦截越权改业务代码。
+  2. **Stage 2 · 隔离沙箱执行（外部 API）**：`code` 节点在独立副本沙箱（`mcp/sandbox_agent.mjs`）内写代码并自测，支持并发 4 个节点，不触碰原工作区。沙箱提供文件检索（`search_files`）、批量读写（`read_files` / `write_files`）与受控产物提交（`promote_artifact` / `fromScratch` 自动采集），Python 仿真产出的 CSV、JSON 与文本文件可直接由宿主核验落盘，跳过 stdout 手抄。上下文达到 85% 时一次压回 55% 以保护缓存命中；单节点默认 50 轮保存版本化检查点并做本地分诊，遇到权限撞墙、连续失败或空转会提前止损，满足全部验收条件时由宿主主动结案。内置 `plot_kit.py`、`docx_kit.py`、系统字体只读放行，以及 Python 语法和中文写作红线预检。
+  3. **Stage 3 · 独立审查与自动止损闭环（只读沙箱）**：`formation_review` 默认调用本机 OpenAI Codex CLI 只读沙箱（`gpt-6.2-sol`）读取完整 `review_bundle/`，出具结构化 `PASS` 或 `BLOCK` 并写入哈希校验的 `review_gate.json`。遇到 `BLOCK` 可在看板一键触发 **「自动修复并复审」**，最多 3 轮。若返修后产物与测试证据没有变化，跳过付费复审直接停下。若复审仍为 `BLOCK` 且阻断项与涉及节点都没有缩减，提前止损并给出停机原因。阻断项归属不明时提示手动指定节点。
+  4. **Stage 4 · 报告与交付（一键切 Gemini）**：审查通过后，在看板点 **「一键交给对话完成 Stage 4」**，由 Gemini 完成中文正式成稿、脚本质检与 `formation_apply` 合并。跨平台 `PreToolUse` 钩子（`hooks/formation_guard.mjs`）核验 `REVIEW_PASSED` 与产物 SHA256 后仅放行白名单路径，全部验收通过后再调用 `formation_close` 解锁。
+- **跨人 / 跨额度无缝交接**：支持在看板一键导出脱敏交接包（`.formation-handoff.json.gz`，通过 `mcp/handoff.mjs` 打包计划、已完成节点产物、沙箱检查点与输入快照，不含 API Key 与本地锁）。换另一台电脑、换成员或换有额度的渠道时，导入交接包即可保留已完成节点与已验证产物，重签本地模型配置并开启新一棒预算继续执行。
+- **可视化控制台 Formation Console（MCP App）**
+  - **运行看板**：顶部显示当前阶段引导、最近 5 条实时执行或审查动态，以及上一轮审查摘要和阻断项。看板支持一键启动 Stage 2、暂停保留进度、附带人工指导意见续跑、一键「自动修复并复审」、导出 `_work/preview` 审图、导出和导入交接包、二次确认「结束并解锁」与一键交给对话完成 Stage 4。多次暂停、累计超 100 轮或环境阻断时，面板要求先填写指导意见或勾选确认才放行续跑。总预算耗尽后进入终态，检查点已验齐时提供零调用封存入口。
+  - **渠道与模型**：管理外部 API Key、添加自定义 OpenAI 兼容渠道、拉取模型列表并测试连通性，为 Stage 2 与 Stage 3 的各角色分别指定渠道和模型。
+- **本地密钥隔离**：所有 API Key 与个性化配置只保存在本机 `${PLUGIN_DATA}/settings.json`，不写入插件仓库，也不进入模型上下文。
 
 ## 内置技能一览（下载即用）
 
@@ -66,7 +67,7 @@ git clone https://github.com/yinuowuthu/Gemini-Workflow.git "$HOME\.gemini\confi
 - `plugin.json`：插件清单
 - `mcp_config.json`：跨平台 MCP Server 配置（`${PLUGIN_ROOT}` + `node`）
 - `hooks.json` + `hooks/formation_guard.mjs` + `hooks/claude_turn_guard.mjs`：跨平台硬权限 `PreToolUse` 与 Claude 5 轮硬熔断 `PreInvocation` 钩子
-- `mcp/server.mjs` / `mcp/core.mjs` / `mcp/sandbox_agent.mjs` / `mcp/providers.mjs` / `mcp/config.mjs`：零依赖编队 MCP Server、隔离沙箱引擎与配置引擎
+- `mcp/server.mjs` / `mcp/core.mjs` / `mcp/sandbox_agent.mjs` / `mcp/handoff.mjs` / `mcp/providers.mjs` / `mcp/config.mjs`：零依赖编队 MCP Server、隔离沙箱引擎、交接包与配置引擎
 - `mcp/ui/settings.html`：自包含 MCP App 面板（源码见 `mcp/ui/src/app.js`）
 - `rules/AGENTS.md`：常驻中文写作规范与编队路由规则
 - `agents/`：受限子代理（`scout.md`、`gemini-reporter.md`、`local-verifier.md`）
