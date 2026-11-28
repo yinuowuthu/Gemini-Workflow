@@ -11,8 +11,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { callCodexCli, resolveParateraApiKey } from './providers.mjs';
-import { BUDGET_EXHAUSTED, DEFAULT_LIMITS, exhaustedRunBudget, runPlan } from './core.mjs';
-import { compactMessages, runSandboxTask } from './sandbox_agent.mjs';
+import { BUDGET_EXHAUSTED, DEFAULT_LIMITS, exhaustedRunBudget, runPlan, validateOutput, validatePlan } from './core.mjs';
+import { compactMessages, estimateSandboxInputBytes, runSandboxTask } from './sandbox_agent.mjs';
 import { createFormationService, startStdioServer } from './server.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
@@ -34,6 +34,9 @@ const testEnv = (ws, extra = {}) => ({
   PARATERA_API_KEY: 'test-key',
   ...extra,
 });
+
+const lockTestPlan = (svc, args) => svc.planLock({ userGoal: '完成各节点声明的交付物。', ...args });
+const smokeTestAction = ['run_test', { command: 'python', args: ['-c', 'assert True'] }];
 
 const SAMPLE_PLAN = {
   version: 1,
@@ -118,7 +121,7 @@ test('Stage 2 repairs a real Python test failure in a copy and seals test eviden
   const originalHashes = await Promise.all([source, testPath].map(hashFile));
   const steps = [
     { name: 'read_file', args: { path: 'src/orig.py' } },
-    { name: 'run_test', args: { command: 'python', args: ['test_orig.py'] } },
+    { name: 'run_test', args: { command: 'python', args: ['.\\test_orig.py'] } },
     { name: 'edit_file', args: { path: 'src/orig.py', old_text: 'def answer():\n    return 0', new_text: 'def answer():\n    return 42' } },
     { name: 'run_test', args: { command: 'python', args: ['test_orig.py'] } },
   ];
@@ -170,10 +173,11 @@ test('Stage 2 repairs a real Python test failure in a copy and seals test eviden
       return { text: JSON.stringify({ verdict: 'PASS', summary: 'checked', blocking_issues: [], non_blocking: [], evidence: [] }) };
     },
   });
-  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: {
     version: 1, name: 'Sandbox repair',
     tasks: [{
       id: 'impl', role: 'code', instruction: 'Make answer return 42.',
+      testCommand: { command: 'python', args: ['./test_orig.py'] },
       inputs: ['src/orig.py', 'test_orig.py'].map((p) => ({ from: 'workspace', path: p })),
       outputs: [{ path: 'src/orig.py', format: 'python', mustContain: ['return 42'] }],
     }],
@@ -229,7 +233,7 @@ test('Stage 3 Codex CLI receives complete >256 KiB artifacts in review_bundle', 
       return { text: JSON.stringify({ verdict: 'PASS', summary: 'checked', blocking_issues: [], non_blocking: [], evidence: [] }) };
     },
   });
-  locked = await svc.planLock({ workspaceRoot: ws, userGoal: 'Review all three artifacts.', plan: {
+  locked = await lockTestPlan(svc, { workspaceRoot: ws, userGoal: 'Review all three artifacts.', plan: {
     version: 1, name: 'Large CLI review',
     tasks: files.map((file, i) => ({
       id: `job-${i}`, role: 'research', instruction: 'Generate an artifact.', outputs: [{ path: file.path }],
@@ -273,7 +277,7 @@ test('parallel sandbox tasks get separate copies and repair rejected Python synt
       }) };
     },
   });
-  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: {
     version: 1,
     name: 'parallel syntax repair',
     tasks: ['first', 'second'].map((id) => ({
@@ -284,7 +288,7 @@ test('parallel sandbox tasks get separate copies and repair rejected Python synt
   const result = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
   assert.equal(result.ok, true, JSON.stringify(result.nodes));
   for (const id of ['first', 'second']) {
-    assert.equal(seen.get(id), 4);
+    assert.equal(seen.get(id), 3);
     assert.equal(await fs.readFile(path.join(locked.runDir, 'sandbox', id, 'out.py'), 'utf8'), `value = "${id}"\n`);
   }
 });
@@ -325,7 +329,7 @@ test('sandbox nudges on declared-output stalls despite green tests, then checkpo
         assert.equal(last.exitCode, 0);
         if (last.host_hint) {
           nudges.push(round);
-          assert.match(last.host_hint, /out\.txt.*promote_artifact.*write_file/);
+          assert.match(last.host_hint, /out\.txt.*write_file.*FORMATION_TEST_OUTPUT_DIR.*promote_artifact/);
           assert.ok(last.scratch_files.some((file) => file.path === `.sandbox-tests/build-${round}.py`));
           assert.ok(last.scratch_files.every((file) => !/cache|\.pyc$/.test(file.path)));
         }
@@ -362,7 +366,7 @@ test('sandbox nudges on declared-output stalls despite green tests, then checkpo
     } },
   });
   assert.equal(resumed.files.get('out.txt').content, 'ready\n');
-  assert.equal(resumed.stats.totalRoundsUsed, 27);
+  assert.equal(resumed.stats.totalRoundsUsed, 26);
 });
 
 test('sandbox allows incremental edits and bounds repeated identical writes and failures', async (t) => {
@@ -477,7 +481,7 @@ test('plan lock warns about code node output load and disjoint top-level directo
   const outputs = (directory, count) => Array.from({ length: count }, (_, i) => ({ path: `${directory}/out-${i}.txt` }));
   const input = [{ from: 'workspace', path: 'src/orig.py' }];
   const bounded = { id: 'aligned', role: 'code', instruction: 'Update source', inputs: input, outputs: outputs('src', 5) };
-  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: {
     version: 1, name: '规划静态体检', tasks: [
       { ...bounded, id: 'overloaded', outputs: outputs('src', 6) },
       { ...bounded, id: 'mapped', outputs: outputs('results', 1) },
@@ -491,7 +495,7 @@ test('plan lock warns about code node output load and disjoint top-level directo
   assert.match(locked.planWarnings[1], /mapped.*src.*results.*路径映射/);
   assert.equal(await hashFile(path.join(locked.runDir, 'plan.json')), locked.planHash);
   await svc.closeRun({ workspaceRoot: ws, runId: locked.runId });
-  const aligned = await svc.planLock({ workspaceRoot: ws, plan: { version: 1, name: '目录对齐', tasks: [bounded] } });
+  const aligned = await lockTestPlan(svc, { workspaceRoot: ws, plan: { version: 1, name: '目录对齐', tasks: [bounded] } });
   assert.equal(aligned.planWarnings, undefined);
 });
 
@@ -540,14 +544,14 @@ test('sandbox compacts old reasoning and tool output through all 24 rounds', asy
       return sandboxToolReply(round);
     },
   });
-  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: {
     version: 1, name: 'Sandbox context compaction',
     tasks: [{ id: 'impl', role: 'code', instruction: 'Read the input and write the answer.',
-      inputs: [{ from: 'workspace', path: 'large.txt' }], outputs: [{ path: 'out.txt', format: 'text' }] }],
+      inputs: [{ from: 'workspace', path: 'large.txt' }], outputs: [{ path: 'out.txt', format: 'text', mustContain: ['value = 42'] }] }],
   } });
   const result = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
   assert.equal(result.ok, true, JSON.stringify(result.nodes));
-  assert.equal(round, 24);
+  assert.equal(round, 23);
   assert.ok(removedReasoning);
   assert.ok(compactedRead);
   assert.ok(removedWriteExchange);
@@ -572,11 +576,8 @@ test('legacy sandbox resume keeps partial outputs, sealed nodes and the original
     steps.set(id, round);
     if (id !== 't1') {
       if (resuming) assert.equal(id, 't2', 'Completed nodes must be reused');
-      if (round === 1) return sandboxToolReply(round, ['write_file', { path: `${id}.txt`, content: 'value = 1\n' }]);
-      if (id !== 't2' && round < 15) {
-        return sandboxToolReply(round, ['read_file', { path: 'details.txt', start_line: round, end_line: round }]);
-      }
-      return sandboxToolReply(round);
+      if (id === 't2' || round === 15) return sandboxToolReply(round, ['write_file', { path: `${id}.txt`, content: 'value = 1\n' }]);
+      return sandboxToolReply(round, ['read_file', { path: 'details.txt', start_line: round, end_line: round }]);
     }
     if (!resuming) {
       if (round === 1) return sandboxToolReply(round,
@@ -592,7 +593,7 @@ test('legacy sandbox resume keeps partial outputs, sealed nodes and the original
     if (round === 2) assert.equal(last.text, updated);
     else assert.ok(last.text.startsWith('测'), 'Missing declared input should be copied again');
     if (round <= 23) return sandboxToolReply(round, ['read_file', sandboxReadArgs(round - 1)]);
-    return sandboxToolReply(round);
+    return sandboxToolReply(round, ['write_file', { path: 'final.txt', content: 'complete' }]);
   };
   const makeService = () => createFormationService({ env: testEnv(ws), enableSandbox: true, fetchImpl });
   const svc = makeService();
@@ -601,12 +602,12 @@ test('legacy sandbox resume keeps partial outputs, sealed nodes and the original
     inputs: [{ from: 'workspace', path: 'details.txt' }],
     outputs: [{ path: `${id}.txt`, format: 'text' }],
   });
-  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: {
     version: 1, name: 'Legacy sandbox resume',
     tasks: [makeTask('t3'), makeTask('t4'), {
       id: 't1', role: 'code', instruction: 'Update the source and add a second file.', dependsOn: ['t3', 't4'],
       inputs: ['src/orig.txt', 'large.txt'].map((p) => ({ from: 'workspace', path: p })),
-      outputs: ['src/orig.txt', 'new.txt'].map((p) => ({ path: p, format: 'text' })),
+      outputs: ['src/orig.txt', 'new.txt', 'final.txt'].map((p) => ({ path: p, format: 'text' })),
     }, makeTask('t2', ['t1'])],
   } });
   const manifestFile = path.join(locked.runDir, 'manifest.json');
@@ -631,7 +632,7 @@ test('legacy sandbox resume keeps partial outputs, sealed nodes and the original
   assert.equal(await fs.readFile(path.join(sandbox, 'src/orig.txt'), 'utf8'), updated);
   assert.equal(await fs.readFile(path.join(sandbox, 'new.txt'), 'utf8'), added);
   await fs.writeFile(path.join(sandbox, '.sandbox_checkpoint.json'), JSON.stringify({
-    roundsUsed: 2, totalRoundsUsed: 2, touchedCount: 2, totalOutputs: 2, outputHashes: {},
+    roundsUsed: 2, totalRoundsUsed: 2, touchedCount: 2, totalOutputs: 3, outputHashes: {},
   }));
   await fs.unlink(path.join(sandbox, 'large.txt'));
 
@@ -640,19 +641,19 @@ test('legacy sandbox resume keeps partial outputs, sealed nodes and the original
   const result = await makeService().executeRun({ workspaceRoot: ws, runId: locked.runId, isResume: true });
   assert.equal(result.ok, true, JSON.stringify(result.nodes));
   assert.equal(result.resumed, true);
-  assert.deepEqual(Object.fromEntries(steps), { t3: 15, t4: 15, t1: 24, t2: 2 });
+  assert.deepEqual(Object.fromEntries(steps), { t3: 15, t4: 15, t1: 24, t2: 1 });
   const after = await readJson(stateFile);
   assert.equal(after.fingerprint, oldFingerprint);
   assert.deepEqual(after.limits, legacyLimits);
   assert.deepEqual((await readJson(manifestFile)).limits, legacyLimits);
-  assert.equal(after.budget.calls, 58);
-  assert.equal(after.budget.outputTokensReserved, 58 * 65536);
+  assert.equal(after.budget.calls, 57);
+  assert.equal(after.budget.outputTokensReserved, 57 * 65536);
   for (const id of ['t3', 't4']) assert.deepEqual(after.nodes[id], before.nodes[id]);
   const taskDir = path.join(locked.runDir, 'tasks/t1');
   assert.equal(await fs.readFile(path.join(taskDir, 'src/orig.txt'), 'utf8'), updated);
   assert.equal(await fs.readFile(path.join(taskDir, 'new.txt'), 'utf8'), added);
   const evidence = await readJson(path.join(taskDir, '.sandbox_evidence.json'));
-  assert.deepEqual(evidence.diffSummary.map((diff) => diff.change), ['modified', 'added']);
+  assert.deepEqual(evidence.diffSummary.map((diff) => diff.change), ['modified', 'added', 'added']);
   assert.ok(evidence.calls.reduce((bytes, call) => bytes + call.inputBytes, 0) > oldLimits.maxTotalInputBytes);
 });
 
@@ -703,7 +704,7 @@ test('full 4-stage pipeline: planLock -> DeepSeek run -> Codex GPT Sol review PA
     });
 
     // Stage 1: Opus plan lock
-    const locked = await svc.planLock({
+    const locked = await lockTestPlan(svc, {
       workspaceRoot: ws,
       userGoal: '实现字符串空白归一化并保留 2 位小数口径',
       plan: SAMPLE_PLAN,
@@ -829,7 +830,7 @@ test('hard permission checks: reject plan overrides, BLOCK review keeps gate loc
     // Reject provider/model injection in plan
     await assert.rejects(
       () =>
-        svc.planLock({
+        lockTestPlan(svc, {
           workspaceRoot: ws,
           plan: {
             ...SAMPLE_PLAN,
@@ -842,7 +843,7 @@ test('hard permission checks: reject plan overrides, BLOCK review keeps gate loc
     // Reject path escape in allowedReportOutputs
     await assert.rejects(
       () =>
-        svc.planLock({
+        lockTestPlan(svc, {
           workspaceRoot: ws,
           plan: SAMPLE_PLAN,
           allowedReportOutputs: ['../outside.md'],
@@ -853,7 +854,7 @@ test('hard permission checks: reject plan overrides, BLOCK review keeps gate loc
     // Reject .formation target in allowedReportOutputs
     await assert.rejects(
       () =>
-        svc.planLock({
+        lockTestPlan(svc, {
           workspaceRoot: ws,
           plan: SAMPLE_PLAN,
           allowedReportOutputs: ['.formation/review_gate.json'],
@@ -861,14 +862,14 @@ test('hard permission checks: reject plan overrides, BLOCK review keeps gate loc
       (e) => e.code === 'EINVALIDPATH'
     );
 
-    const locked = await svc.planLock({
+    const locked = await lockTestPlan(svc, {
       workspaceRoot: ws,
       plan: SAMPLE_PLAN,
       allowedApplyTargets: ['src/orig.py'],
     });
 
     // Second active run rejected while first is still open
-    await assert.rejects(() => svc.planLock({ workspaceRoot: ws, plan: SAMPLE_PLAN }), (e) => e.code === 'EACTIVERUN');
+    await assert.rejects(() => lockTestPlan(svc, { workspaceRoot: ws, plan: SAMPLE_PLAN }), (e) => e.code === 'EACTIVERUN');
 
     await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
 
@@ -940,6 +941,10 @@ test('MCP stdio JSON-RPC handshake and tools/list over real child process', asyn
     assert.equal(responses[0].result.serverInfo.name, 'gemini-workflow-formation');
     assert.ok(responses[0].result.capabilities.resources);
     const toolNames = responses[1].result.tools.map((t) => t.name);
+    const lockSchema = responses[1].result.tools.find(({ name }) => name === 'formation_plan_lock').inputSchema;
+    assert.ok(lockSchema.required.includes('userGoal'));
+    assert.equal(lockSchema.properties.inheritFromRunId.type, 'string');
+    assert.match(lockSchema.properties.plan.description, /256 KiB.*UTF-8/);
     assert.deepEqual(
       toolNames,
       [
@@ -1064,7 +1069,7 @@ test('custom channels and per-role models persist masked and drive Stage 2 + API
     assert.equal(saved.channels.custom.apiKeyPreview, 'sk-c••••9876');
     assert.equal('apiKey' in saved.channels.custom, false);
 
-    const locked = await svc.planLock({
+    const locked = await lockTestPlan(svc, {
       workspaceRoot: ws,
       plan: {
         version: 1,
@@ -1136,7 +1141,7 @@ test('DEFAULT_LIMITS output budget covers maxCalls without deadlock and API revi
       codexImpl,
     });
     await svc.saveUserSettings({ roles: { review: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' } } });
-    const locked = await svc.planLock({
+    const locked = await lockTestPlan(svc, {
       workspaceRoot: ws,
       plan: {
         version: 1,
@@ -1250,7 +1255,7 @@ test('loose JSON extraction avoids wasted repair and review injects LOCAL_PRECHE
       fetchImpl,
       codexImpl,
     });
-    const locked = await svc.planLock({
+    const locked = await lockTestPlan(svc, {
       workspaceRoot: ws,
       plan: {
         version: 1,
@@ -1341,7 +1346,7 @@ test('handoff fixes: previewToWork before review, targeted BLOCK repair reuses c
       fetchImpl,
       codexImpl,
     });
-    const locked = await svc.planLock({
+    const locked = await lockTestPlan(svc, {
       workspaceRoot: ws,
       plan: {
         version: 1,
@@ -1485,7 +1490,7 @@ test('large-context & upstream limit hardening: ETRUNCATED skips wasted repair, 
       };
     };
     const svc1 = createFormationService({ env: testEnv(ws), fetchImpl: truncFetch });
-    const lock1 = await svc1.planLock({
+    const lock1 = await lockTestPlan(svc1, {
       workspaceRoot: ws,
       plan: {
         version: 1,
@@ -1507,7 +1512,7 @@ test('large-context & upstream limit hardening: ETRUNCATED skips wasted repair, 
       text: async () => JSON.stringify({ error: { message: 'This model maximum context length is 65536 tokens.' } }),
     });
     const svc2 = createFormationService({ env: testEnv(ws), fetchImpl: ctxFetch });
-    const lock2 = await svc2.planLock({
+    const lock2 = await lockTestPlan(svc2, {
       workspaceRoot: ws,
       plan: {
         version: 1,
@@ -1570,7 +1575,7 @@ test('large-context & upstream limit hardening: ETRUNCATED skips wasted repair, 
       };
     };
     const svc3 = createFormationService({ env: testEnv(ws), fetchImpl: okFetch, codexImpl: mockCodex });
-    const lock3 = await svc3.planLock({
+    const lock3 = await lockTestPlan(svc3, {
       workspaceRoot: ws,
       plan: {
         version: 1,
@@ -1650,7 +1655,7 @@ test('gpt-6.2-sol audit fixes: apply source binding, truncated PASS override, AP
       codexImpl: optimisticCodex,
     });
     await svc.saveUserSettings({ roles: { review: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' } } });
-    const locked = await svc.planLock({
+    const locked = await lockTestPlan(svc, {
       workspaceRoot: ws,
       plan: {
         version: 1,
@@ -1789,7 +1794,7 @@ test('gpt-6.2-sol audit fixes: apply source binding, truncated PASS override, AP
         review: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' },
       },
     });
-    const lockImg = await svcImg.planLock({ workspaceRoot: ws, plan: SAMPLE_PLAN });
+    const lockImg = await lockTestPlan(svcImg, { workspaceRoot: ws, plan: SAMPLE_PLAN });
     await svcImg.executeRun({ workspaceRoot: ws, runId: lockImg.runId });
     await assert.rejects(
       () => svcImg.reviewRun({ workspaceRoot: ws, runId: lockImg.runId, images: ['_work/fig.png'] }),
@@ -1809,7 +1814,7 @@ test('gpt-6.2-sol audit fixes: apply source binding, truncated PASS override, AP
       };
     };
     const svcQuota = createFormationService({ env: testEnv(ws), fetchImpl: quotaFetch });
-    const lockQuota = await svcQuota.planLock({ workspaceRoot: ws, plan: SAMPLE_PLAN });
+    const lockQuota = await lockTestPlan(svcQuota, { workspaceRoot: ws, plan: SAMPLE_PLAN });
     const resQuota = await svcQuota.executeRun({ workspaceRoot: ws, runId: lockQuota.runId });
     assert.equal(resQuota.ok, false);
     assert.equal(quotaCalls, 1, 'insufficient_quota must not retry');
@@ -1856,7 +1861,7 @@ test('efficiency upgrades: concurrency=4, Stage 2 Python AST syntax & write Chin
     };
 
     const svc = createFormationService({ env: testEnv(ws), fetchImpl });
-    const locked = await svc.planLock({
+    const locked = await lockTestPlan(svc, {
       workspaceRoot: ws,
       plan: {
         version: 1,
@@ -1958,6 +1963,7 @@ test('sandbox agent stops re-read loops with diagnostics and finishes after pass
         id: 'nudge-ok',
         role: 'code',
         instruction: 'write ok.py and test it',
+        requireTest: true,
         outputs: [{ path: 'ok.py', format: 'python' }],
       },
       planName: 'nudge-test',
@@ -2064,7 +2070,7 @@ test('auto-route + auto-review closed loop repairs blocked node and reaches REVI
     };
 
     const svc = createFormationService({ env: testEnv(ws), fetchImpl, codexImpl });
-    const locked = await svc.planLock({
+    const locked = await lockTestPlan(svc, {
       workspaceRoot: ws,
       plan: {
         version: 1,
@@ -2129,22 +2135,22 @@ test('unchanged sandbox repair skips re-review and exposes live execution progre
       const call = ++workerCalls;
       if (call === 4) await release.promise;
       return call % 2 ? sandboxToolReply(call, ['write_file', { path: 'out.txt', content: 'same bytes' }])
-        : sandboxToolReply(call);
+        : sandboxToolReply(call, smokeTestAction);
     },
     codexImpl: async () => {
       reviewCalls++;
       return reviewReply([{ location: 'out.txt:1', issue: 'check this result' }]);
     },
   });
-  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: {
     version: 1, name: 'unchanged sandbox repair',
-    tasks: [{ id: 'impl', role: 'code', instruction: 'Write a result', outputs: [{ path: 'out.txt', format: 'text' }] }],
+    tasks: [{ id: 'impl', role: 'code', instruction: 'Write a result', requireTest: true, outputs: [{ path: 'out.txt', format: 'text' }] }],
   } });
   const args = { workspaceRoot: ws, runId: locked.runId };
   assert.equal((await svc.executeRun(args)).stage, 'EXECUTED');
   assert.equal((await svc.reviewRun(args)).verdict, 'BLOCK');
   const gateFile = path.join(locked.runDir, 'review_gate.json');
-  const gateHash = await hashFile(gateFile);
+  const originalGate = await readTestJson(gateFile);
   const evidenceFile = path.join(locked.runDir, 'tasks/impl/.sandbox_evidence.json');
   const evidenceHash = await hashFile(evidenceFile);
   await svc.executeRun({ ...args, isResume: true, autoReview: true, async: true });
@@ -2166,7 +2172,10 @@ test('unchanged sandbox repair skips re-review and exposes live execution progre
   assert.equal(finished.reviewRepairs, 1);
   assert.match(finished.lastError, /产物和测试证据均无变化.*跳过复审/);
   assert.equal((await readTestJson(path.join(locked.runDir, 'manifest.json'))).lastError, finished.lastError);
-  assert.equal(await hashFile(gateFile), gateHash);
+  const updatedGate = await readTestJson(gateFile);
+  assert.deepEqual(updatedGate.blocking_issues, originalGate.blocking_issues);
+  assert.equal(updatedGate.reviewedAt, originalGate.reviewedAt);
+  assert.notEqual(updatedGate.sandboxEvidenceDigest, originalGate.sandboxEvidenceDigest);
   assert.notEqual(await hashFile(evidenceFile), evidenceHash, 'worker accounting changed even though test evidence did not');
 });
 
@@ -2184,7 +2193,7 @@ test('automatic repair stops when reworded blockers still cover the same nodes',
       ? { location: 'out.txt:1', issue: 'Missing boundary case' }
       : { location: 'out.txt:17', issue: 'Edge input still needs coverage' }]),
   });
-  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: {
     version: 1, name: 'stalled automatic repair',
     tasks: [{ id: 'impl', role: 'write', instruction: 'Write a result', outputs: [{ path: 'out.txt', format: 'text' }] }],
   } });
@@ -2217,7 +2226,7 @@ test('automatic routing asks for a responsible node when every blocker is unassi
     },
     codexImpl: async () => reviewReply([{ location: 'unknown.txt:42', issue: 'Unassigned issue', taskIds: ['missing'] }]),
   });
-  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: {
     version: 1, name: 'unassigned review issue',
     tasks: ['impl', 'peer'].map((id) => ({
       id, role: 'write', instruction: 'Write a result', outputs: [{ path: `${id}.txt`, format: 'text' }],
@@ -2313,7 +2322,7 @@ test('a paused repair resumes the same round, retains unchanged written outputs 
       }) } }] });
     }
     calls++;
-    if (phase === 'initial' && calls === 2) return sandboxToolReply(calls);
+    if (phase === 'initial' && calls === 2) return sandboxToolReply(calls, smokeTestAction);
     if (phase === 'repair') assert.match(prompt, /REVIEW REPAIR FEEDBACK:[\s\S]*adjust edge/);
     if (phase === 'resume') {
       assert.match(prompt, /RESUMED CHECKPOINT:/);
@@ -2324,7 +2333,7 @@ test('a paused repair resumes the same round, retains unchanged written outputs 
         assert.doesNotMatch(feedback, /src\/orig\.py: output was not written/);
         return sandboxToolReply(calls, ['write_file', { path: 'reset.txt', content: 'reset_value = 2\n' }]);
       }
-      return sandboxToolReply(calls);
+      return calls === 55 ? sandboxToolReply(calls, smokeTestAction) : sandboxToolReply(calls);
     }
     if (phase === 'repair') {
       if (calls === 3) return sandboxToolReply(calls, ['write_file', { path: 'src/orig.txt', content: original }]);
@@ -2344,9 +2353,9 @@ test('a paused repair resumes the same round, retains unchanged written outputs 
       : reviewReply(),
   });
   const svc = makeService();
-  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: {
     version: 1, name: 'pause repair', tasks: [
-      { ...SAMPLE_PLAN.tasks[0], inputs: ['src/orig.txt', 'reset.txt', 'details.txt'].map((p) => ({ from: 'workspace', path: p })),
+      { ...SAMPLE_PLAN.tasks[0], requireTest: true, inputs: ['src/orig.txt', 'reset.txt', 'details.txt'].map((p) => ({ from: 'workspace', path: p })),
         outputs: ['src/orig.txt', 'partial.txt', 'reset.txt'].map((p) => ({ path: p, format: 'text' })) },
       { id: 'peer', role: 'write', instruction: 'Write peer output', outputs: [{ path: 'peer.txt', format: 'text' }] },
     ],
@@ -2438,7 +2447,7 @@ test('repair routing respects explicit ownership, limits ambiguous paths to cand
     },
     codexImpl: async () => reviewReply(++reviews === 1 ? issues : [...issues].reverse()),
   });
-  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: {
     version: 1, name: 'routing boundaries',
     tasks: [...outputs].map(([id, p]) => ({ id, role: 'write', instruction: 'Write the artifact', outputs: [{ path: p, format: 'text' }] })),
   } });
@@ -2512,7 +2521,7 @@ test('cancelling or closing an in-flight review cannot commit a late PASS', asyn
   });
   const svc = makeService();
   const other = makeService();
-  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: {
     ...SAMPLE_PLAN, tasks: [{ ...SAMPLE_PLAN.tasks[0], outputs: [{ path: 'norm.txt', format: 'text' }] }],
   } });
   const args = { workspaceRoot: ws, runId: locked.runId };
@@ -2781,12 +2790,20 @@ test('dashboard requires fresh confirmation or guidance for risky resumes and es
   run = setRun('BLOCKED_BUDGET_EXHAUSTED', 'BLOCKED_BUDGET_EXHAUSTED', null);
   await core.refreshDashboard(false);
   const terminal = core.renderDashboardHtml();
-  assert.match(terminal, /累计预算已用尽.*结束并解锁/);
+  assert.match(terminal, /累计预算已用尽.*增量重锁/);
   assert.doesNotMatch(terminal, /data-dash-act="resume"/);
   await core.runIntervention('resume');
   assert.equal(requests.length, 2);
 
+  run.canSealBudget = true;
+  await core.refreshDashboard(false);
+  assert.match(core.renderDashboardHtml(), /data-dash-act="resume"[^>]*>[\s\S]*封存已验齐产物/);
+  await core.runIntervention('resume');
+  assert.equal(requests[2].name, 'formation_resume');
+  assert.equal(requests[2].arguments.guidance, undefined);
+
   const packaged = await fs.readFile(new URL('ui/settings.html', import.meta.url), 'utf8');
+  assert.ok(packaged.includes('app.js sha256=' + createHash('sha256').update(source.replace(/\r\n/g, '\n')).digest('hex')));
   assert.equal([...packaged.matchAll(/<\/?script(?=[\s/>])/gi)].length, 2);
   const script = /<script>([\s\S]+)<\/script>/i.exec(packaged)[1];
   assert.doesNotThrow(() => new vm.Script(script));
@@ -2803,7 +2820,7 @@ test('dashboard recovers interrupted execution and review without exposing a par
   const fetched = makeMockFetch({ summary: 'ok', files: [{ path: 'norm.py', content: 'def normalize(s): return s\n' }] });
   let reply = reviewReply([{ location: 'norm.py', issue: 'review issue' }]);
   const svc = createFormationService({ env: testEnv(ws), fetchImpl: fetched.fetchImpl, codexImpl: async () => reply });
-  const locked = await svc.planLock({ workspaceRoot: ws, plan: SAMPLE_PLAN });
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: SAMPLE_PLAN });
   const args = { workspaceRoot: ws, runId: locked.runId };
   const manifestFile = path.join(locked.runDir, 'manifest.json');
   const stateFile = path.join(locked.runDir, 'state.json');
@@ -2875,7 +2892,7 @@ test('dashboard artifact preview confines intermediate paths and bounds UTF-8 re
     env: testEnv(ws),
     fetchImpl: makeMockFetch({ summary: 'ok', files: [{ path: 'doc.txt', content: text }] }).fetchImpl,
   });
-  const locked = await svc.planLock({ workspaceRoot: ws, plan: {
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: {
     version: 1, name: 'preview bounds',
     tasks: [{ id: 'doc', role: 'write', instruction: 'Write a document', outputs: [{ path: 'doc.txt', format: 'text' }] }],
   } });
@@ -2925,7 +2942,7 @@ test('sandbox run_test allows read-only system fonts and matplotlib cache in scr
     '    fig, ax = plt.subplots(figsize=(4, 3), dpi=150)',
     '    ax.bar(["常态", "突发"], [12.3, 45.6])',
     '    ax.set_ylabel("端到端时延 (ms)")',
-    '    out = ".sandbox-tests/test_zh.png"',
+    '    out = os.path.join(os.environ["FORMATION_TEST_OUTPUT_DIR"], "test_zh.png")',
     '    fig.savefig(out)',
     '    plt.close(fig)',
     '    missing = [str(x.message) for x in w if "missing from font" in str(x.message).lower()]',
@@ -2940,6 +2957,7 @@ test('sandbox run_test allows read-only system fonts and matplotlib cache in scr
       id: 'mpl-font',
       role: 'code',
       instruction: 'write plot.py and verify Chinese font rendering',
+      requireTest: true,
       outputs: [{ path: 'plot.py', format: 'python' }],
     },
     planName: 'mpl-font-test',
@@ -2976,8 +2994,8 @@ test('sandbox run_test allows read-only system fonts and matplotlib cache in scr
                 message: {
                   role: 'assistant', content: null,
                   tool_calls: [
-                    { id: 'c2', type: 'function', function: { name: 'run_test', arguments: JSON.stringify({ command: 'python', args: ['plot.py'] }) } },
-                    { id: 'c3', type: 'function', function: { name: 'run_test', arguments: JSON.stringify({ command: 'python', args: ['-c', 'open("../escape.txt","w").write("x")'] }) } },
+                    { id: 'c2', type: 'function', function: { name: 'run_test', arguments: JSON.stringify({ command: 'python', args: ['-c', 'open("../escape.txt","w").write("x")'] }) } },
+                    { id: 'c3', type: 'function', function: { name: 'run_test', arguments: JSON.stringify({ command: 'python', args: ['plot.py'] }) } },
                   ],
                 },
               }],
@@ -2991,7 +3009,7 @@ test('sandbox run_test allows read-only system fonts and matplotlib cache in scr
       },
     },
   });
-  const [mplLog, escapeLog] = res.testLogs;
+  const [escapeLog, mplLog] = res.testLogs;
   assert.equal(mplLog.exitCode, 0, `matplotlib Chinese render failed: ${mplLog.stderr}`);
   assert.match(mplLog.stdout, /MPL_ZH_OK|NO_MPL/);
   assert.notEqual(escapeLog.exitCode, 0, 'writing outside .sandbox-tests must still be denied');
@@ -3045,7 +3063,7 @@ test('Stage 3 prompt states Stage 4 binary delivery boundary and auto-repair hal
         };
       },
     });
-    const locked = await svc.planLock({
+    const locked = await lockTestPlan(svc, {
       workspaceRoot: ws,
       userGoal: '生成包含一图一表的 Word 报告',
       plan: SAMPLE_PLAN,
@@ -3095,14 +3113,15 @@ test('sandbox Python can import builtin plot_kit and docx_kit read-only and gene
       maxTaskArtifactBytes: 512 * 1024,
     };
     const kitScript = [
-      'import warnings, plot_kit, docx_kit, metrics_kit',
+      'import os, warnings, plot_kit, docx_kit, metrics_kit',
+      'out_dir = os.path.join(os.environ["FORMATION_TEST_OUTPUT_DIR"], "out")',
       'with warnings.catch_warnings(record=True) as w:',
       '    warnings.simplefilter("always")',
       '    fig, ax = plot_kit.create_figure(width_cm=15.0, height_cm=6.5)',
       '    ax.plot([1, 2, 4], [10.0, 7.5, 6.2], color=plot_kit.OKABE_ITO[0], marker="o", label="TensorRT")',
       '    plot_kit.style_axes(ax, xlabel="批量大小", ylabel="单帧耗时 / ms", panel_label="(a)")',
       '    ax.legend(frameon=False)',
-      '    png, pdf = plot_kit.save_figure(fig, ".sandbox-tests/out", "fig1")',
+      '    png, pdf = plot_kit.save_figure(fig, out_dir=out_dir, stem="fig1")',
       '    bad = [str(x.message) for x in w if "missing from font" in str(x.message).lower() or "bold" in str(x.message).lower()]',
       '    assert not bad, f"font warnings: {bad}"',
       's = metrics_kit.summarize_series([10.0, 7.5, 6.2], digits=1)',
@@ -3113,9 +3132,11 @@ test('sandbox Python can import builtin plot_kit and docx_kit read-only and gene
       'docx_kit.add_heading_cn(doc, "1 对比结果", level=1)',
       'docx_kit.add_body(doc, "吞吐量定义见式（1），对比结果如图 1 所示，指标汇总如表 1 所示。")',
       'docx_kit.add_equation(doc, r"T = \\frac{1000}{t_{f}}", eq_num=1, note_symbols="式中：T 为吞吐量，t 为单帧耗时。")',
-      'docx_kit.add_figure(doc, png, "测试图", width_cm=15.0, seq_num=1)',
-      'docx_kit.add_three_line_table(doc, ["批量", "耗时 / ms"], [["1", metrics_kit.round_half_up(156.25, 1)]], "测试表", seq_num=1)',
-      'doc.save(".sandbox-tests/out/test.docx")',
+      'docx_kit.add_figure(doc, image_path=png, caption_text="测试图", width_cm=15.0, seq_num=1)',
+      'docx_kit.add_three_line_table(doc, ["批量", "耗时 / ms"], [["1", metrics_kit.round_half_up(156.25, 1)]], caption_text="测试表", seq_num=1)',
+      'docx_kit.add_markdown_body(doc, md_text="一段文字")',
+      'assert metrics_kit.pct_change(baseline=10, current=15)["pct"] == 50',
+      'doc.save(os.path.join(out_dir, "test.docx"))',
       'print("KIT_OK", metrics_kit.round_half_up(156.25, 1), chk["label"])',
     ].join('\n') + '\n';
 
@@ -3125,6 +3146,7 @@ test('sandbox Python can import builtin plot_kit and docx_kit read-only and gene
         id: 'kit-test',
         role: 'code',
         instruction: 'use plot_kit and docx_kit',
+        requireTest: true,
         outputs: [{ path: 'run_kit.py', format: 'python' }],
       },
       planName: 'kit-test',
@@ -3197,7 +3219,7 @@ test('sandbox run_test allows os.devnull and resolved devnull writes without san
       '',
     ].join('\n');
     const res = await runSandboxTask({
-      task: { id: 'devnull', role: 'code', instruction: 'test devnull', outputs: [{ path: 'check.py', format: 'python' }] },
+      task: { id: 'devnull', role: 'code', instruction: 'test devnull', requireTest: true, outputs: [{ path: 'check.py', format: 'python' }] },
       planName: 'devnull-plan',
       rootReal: await fs.realpath(ws),
       runDir,
@@ -3234,8 +3256,9 @@ test('promote_artifact copies generated scratch file to declared output and reje
     let step = 0;
     const genCode = [
       'import os',
-      'os.makedirs(".sandbox-tests/final", exist_ok=True)',
-      'with open(".sandbox-tests/final/table.csv", "w", encoding="utf-8", newline="\\n") as f:',
+      'out_dir = os.path.join(os.environ["FORMATION_TEST_OUTPUT_DIR"], "final")',
+      'os.makedirs(out_dir, exist_ok=True)',
+      'with open(os.path.join(out_dir, "table.csv"), "w", encoding="utf-8", newline="\\n") as f:',
       '    f.write("id,val\\n1,42.5\\n2,99.0\\n")',
       'print("GENERATED")',
       '',
@@ -3274,13 +3297,9 @@ test('promote_artifact copies generated scratch file to declared output and reje
               step,
               ['promote_artifact', { from_path: 'gen.py', to_path: 'outputs/table.csv' }],
               ['promote_artifact', { from_path: '.sandbox-tests/final/table.csv', to_path: 'undeclared.csv' }],
-              ['promote_artifact', { from_path: '.sandbox-tests/final/table.csv', to_path: 'outputs/table.csv' }],
             );
           }
-          return {
-            ok: true, status: 200,
-            text: async () => JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Promoted.' } }] }),
-          };
+          return sandboxToolReply(step, ['promote_artifact', { from_path: '.sandbox-tests/final/table.csv', to_path: 'outputs/table.csv' }]);
         },
       },
     });
@@ -3396,7 +3415,7 @@ test('sandbox stall early-stops on repeated sandbox denials, saves scratch inven
     assert.match(sawResumeContext, /\.sandbox-tests\/bad\.py/);
     assert.match(sawResumeContext, /HUMAN GUIDANCE/);
     assert.match(sawResumeContext, /promote_artifact/);
-    assert.equal(resumed.stats.totalRoundsUsed, 6);
+    assert.equal(resumed.stats.totalRoundsUsed, 5);
     assert.equal(resumed.stats.pauseCount, 1);
   } finally {
     await fs.rm(ws, { recursive: true, force: true });
@@ -3428,7 +3447,7 @@ test('formation_resume forwards human guidance to sandbox without consuming revi
     };
 
     const svc = createFormationService({ env: testEnv(ws), fetchImpl, codexImpl: async () => reviewReply() });
-    const locked = await svc.planLock({
+    const locked = await lockTestPlan(svc, {
       workspaceRoot: ws,
       plan: {
         version: 1,
@@ -3700,7 +3719,7 @@ test('acceptance C: host stops redundant testing, plan lock rejects path conflic
   assert.equal(conflict.isError, true);
   assert.match(conflict.content[0].text, /file\/directory output conflict/);
   const locked = await call('formation_plan_lock', {
-    workspaceRoot: ws, plan: { version: 1, name: 'Direct resume gate', tasks: [task] },
+    workspaceRoot: ws, userGoal: '完成交付物。', plan: { version: 1, name: 'Direct resume gate', tasks: [task] },
   });
   const { runId, runDir: lockedDir } = locked.structuredContent;
   const args = { workspaceRoot: ws, runId };
@@ -3724,7 +3743,7 @@ test('acceptance C: host stops redundant testing, plan lock rejects path conflic
   assert.equal(wrongGuidance.isError, true);
   recover = true;
   assert.equal((await call('formation_resume', { ...args, approveBlocked: true })).structuredContent.stage, 'EXECUTED');
-  assert.equal(workerCalls, 8);
+  assert.equal(workerCalls, 7);
 });
 
 test('mapped outputs require the latest complete passing batch and the final parameter revision', async (t) => {
@@ -3812,22 +3831,22 @@ test('specPath rejects unsafe files at lock and review, and hanging spec I/O has
     codexImpl: async () => assert.fail('Unsafe or unread spec must prevent model review') });
   const lockArgs = { workspaceRoot: ws, plan, specPath: '_work/spec.md' };
   await fs.unlink(spec);
-  await assert.rejects(svc.planLock(lockArgs), { code: 'ESPECMISSING' });
+  await assert.rejects(lockTestPlan(svc, lockArgs), { code: 'ESPECMISSING' });
   await fs.mkdir(spec);
-  await assert.rejects(svc.planLock(lockArgs), { code: 'ESPECPATH' });
+  await assert.rejects(lockTestPlan(svc, lockArgs), { code: 'ESPECPATH' });
   await fs.rmdir(spec);
   await fs.writeFile(spec, Buffer.alloc(262145));
-  await assert.rejects(svc.planLock(lockArgs), { code: 'ESPECTOOBIG' });
+  await assert.rejects(lockTestPlan(svc, lockArgs), { code: 'ESPECTOOBIG' });
   await fs.unlink(spec);
   await fs.symlink(path.join(ws, 'src'), path.join(ws, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
-  await assert.rejects(svc.planLock({ ...lockArgs, specPath: 'linked/orig.py' }), { code: 'ESPECPATH' });
+  await assert.rejects(lockTestPlan(svc, { ...lockArgs, specPath: 'linked/orig.py' }), { code: 'ESPECPATH' });
   if (process.platform !== 'win32') {
     assert.equal(spawnSync('mkfifo', [spec], { stdio: 'inherit' }).status, 0);
-    await assert.rejects(svc.planLock(lockArgs), { code: 'ESPECPATH' });
+    await assert.rejects(lockTestPlan(svc, lockArgs), { code: 'ESPECPATH' });
     await fs.unlink(spec);
   }
   await fs.writeFile(spec, 'requirements');
-  const locked = await svc.planLock(lockArgs);
+  const locked = await lockTestPlan(svc, lockArgs);
   const args = { workspaceRoot: ws, runId: locked.runId };
   assert.equal((await svc.executeRun(args)).stage, 'EXECUTED');
   await fs.writeFile(spec, Buffer.alloc(262145));
@@ -3909,7 +3928,7 @@ test('execution lock publishes a full owner record and recovers a legacy empty l
 test('total budget exhaustion is terminal for all limits but preserves zero-call checkpoint sealing', async (t) => {
   for (const [code, limit] of [
     ['EMAXCALLS', { maxCalls: 1 }],
-    ['EINPUTTOTAL', { maxTotalInputBytes: 1 }],
+    ['EINPUTTOTAL', {}],
     ['EOUTPUTTOTAL', { maxTotalReservedOutputTokens: 1 }],
     ['seal', { maxCalls: 1 }],
   ]) {
@@ -3922,23 +3941,38 @@ test('total budget exhaustion is terminal for all limits but preserves zero-call
         return code === 'seal' ? sandboxToolReply(calls, ['write_file', { path: 'out.txt', content: 'valid' }])
           : sandboxToolReply(calls, ['list_files', {}]);
       } });
-    const locked = await svc.planLock({ workspaceRoot: ws, plan: { version: 1, name: 'Budget exhaustion', tasks: [
+    const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: { version: 1, name: 'Budget exhaustion', tasks: [
       { id: 'impl', role: 'code', instruction: 'Produce one file', outputs: [{ path: 'out.txt' }] },
     ] } });
     const manifestFile = path.join(locked.runDir, 'manifest.json');
     const manifest = await readTestJson(manifestFile);
     Object.assign(manifest.limits, limit);
+    if (code === 'EINPUTTOTAL') {
+      const plan = await readTestJson(path.join(locked.runDir, 'plan.json'));
+      manifest.limits.maxTotalInputBytes = estimateSandboxInputBytes(plan.name, plan.tasks[0], [], manifest.limits, manifest.roles.code.model);
+    }
     await fs.writeFile(manifestFile, JSON.stringify(manifest));
     const args = { workspaceRoot: ws, runId: locked.runId };
-    const result = await svc.executeRun(args);
+    const rename = fs.rename;
+    if (code === 'seal') {
+      fs.rename = async (from, to) => {
+        if (to === path.join(locked.runDir, 'tasks', 'impl', 'out.txt')) {
+          throw Object.assign(new Error('Simulated interruption while publishing the verified output'), { code: 'EIO' });
+        }
+        return rename(from, to);
+      };
+    }
+    let result;
+    try { result = await svc.executeRun(args); } finally { fs.rename = rename; }
     assert.equal(result.stage, 'BLOCKED_BUDGET_EXHAUSTED');
     assert.equal(result.nodes[0].blockReason, 'BLOCKED_BUDGET_EXHAUSTED');
-    assert.equal(result.nodes[0].error.code, code === 'seal' ? 'EMAXCALLS' : code);
+    assert.equal(result.nodes[0].error.code, code === 'seal' ? 'EIO' : code);
     assert.equal((await svc.getDashboardView(args)).run.stage, result.stage);
     const stateFile = path.join(locked.runDir, 'state.json');
     const ledger = await readTestJson(stateFile);
     assert.equal(ledger.status, 'BLOCKED_BUDGET_EXHAUSTED');
     if (code === 'seal') {
+      assert.equal((await svc.getDashboardView(args)).run.canSealBudget, true);
       assert.equal((await svc.executeRun({ ...args, isResume: true })).stage, 'EXECUTED');
       const sealed = await readTestJson(stateFile);
       assert.equal(sealed.nodes.impl.outputs.length, 1);
@@ -3950,7 +3984,7 @@ test('total budget exhaustion is terminal for all limits but preserves zero-call
       await assert.rejects(svc.executeRun({ ...args, isResume: true, approveBlocked: true }), { code });
     }
     assert.deepEqual(await readTestJson(stateFile), ledger);
-    assert.equal(calls, Number(code === 'EMAXCALLS'));
+    assert.equal(calls, 1);
     if (code === 'EMAXCALLS') {
       const legacy = { ...ledger, status: 'failed', nodes: { impl: { ...ledger.nodes.impl, status: 'paused', blockReason: 'PAUSED_BUDGET' } } };
       delete legacy.budgetExhaustion;
@@ -4036,7 +4070,7 @@ test('sandbox searches safely, remembers ranged reads by hash and validates batc
   });
   assert.equal(res.files.get('out.txt').content, 'bad\nrequired!');
   assert.equal(res.verification.verifiedCount, 2);
-  assert.equal(round, 6);
+  assert.equal(round, 5);
 });
 
 test('sandbox recognizes distinct directories and incremental edits, and allows Python after missing pytest', async (t) => {
@@ -4058,15 +4092,15 @@ test('sandbox recognizes distinct directories and incremental edits, and allows 
     endpoint: acceptanceEndpoint(async (_url, { body }) => {
       round++;
       if (round <= 7) return sandboxToolReply(round, ['list_files', { dir: `d${round - 1}` }]);
-      if (round <= 36) return sandboxToolReply(round, ['write_file', { path: 'out.txt', content: `revision ${round}` }]);
-      if (round === 37) return sandboxToolReply(round, ['run_test', { command: 'pytest' }]);
+      if (round <= 11) return sandboxToolReply(round, ['write_file', { path: 'out.txt', content: `revision ${round}` }]);
+      if (round === 12) return sandboxToolReply(round, ['run_test', { command: 'pytest' }]);
       assert.match(JSON.parse(JSON.parse(body).messages.at(-1).content).host_hint, /Use python with equivalent assertions/);
       return sandboxToolReply(round, ['write_file', { path: 'other.txt', content: 'final' }],
         ['run_test', { command: 'python', args: ['-c', 'assert True'] }]);
     }),
   });
-  assert.equal(round, 38);
-  assert.equal(res.files.get('out.txt').content, 'revision 36');
+  assert.equal(round, 13);
+  assert.equal(res.files.get('out.txt').content, 'revision 11');
   assert.equal(res.verification.testPassed, true);
   let scratchRound = 0;
   await assert.rejects(runSandboxTask({
@@ -4077,7 +4111,7 @@ test('sandbox recognizes distinct directories and incremental edits, and allows 
       return sandboxToolReply(scratchRound, ['write_file', { path: '.sandbox-tests/tmp.txt', content: String(scratchRound) }]);
     }),
   }), { blockReason: 'BLOCKED_STALLED' });
-  assert.equal(scratchRound, 6);
+  assert.equal(scratchRound, 7);
 });
 
 test('sandbox preflight indexes large input sets and compacts an oversized latest exchange', async (t) => {
@@ -4095,7 +4129,7 @@ test('sandbox preflight indexes large input sets and compacts an oversized lates
     if (++lockedCalls === 1) return sandboxToolReply(1, ['write_file', { path: 'out.txt', content: 'ready' }]);
     return sandboxToolReply(2);
   } });
-  const locked = await svc.planLock({ workspaceRoot: ws, plan: { version: 1, name: 'Large index', tasks: [{ ...task, inputs }] } });
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: { version: 1, name: 'Large index', tasks: [{ ...task, inputs }] } });
   assert.equal((await svc.executeRun({ workspaceRoot: ws, runId: locked.runId })).ok, true);
   let round = 0;
   const res = await runSandboxTask({
@@ -4151,7 +4185,7 @@ test('write_files rejects duplicates without creating stray directories, exclude
       id: 'batch-check',
       role: 'code',
       instruction: 'Write declared output safely',
-      outputs: [{ path: 'nested/out.txt', format: 'text' }],
+      outputs: [{ path: 'nested/out.txt', format: 'text', mustContain: ['final ok'] }],
     },
     planName: 'Batch hardening',
     runDir,
@@ -4190,7 +4224,7 @@ test('write_files rejects duplicates without creating stray directories, exclude
     }),
   });
   assert.equal(res.files.get('nested/out.txt').content, 'final ok');
-  assert.equal(calls, 4);
+  assert.equal(calls, 3);
 });
 
 test('exhaustedRunBudget preserves persisted BLOCKED_BUDGET_EXHAUSTED even under legacy 32-call limits', () => {
@@ -4243,6 +4277,7 @@ test('cross-user handoff bundle transfers completed nodes, sandbox checkpoints a
         outputs: [
           { path: 'a.py', format: 'python' },
           { path: 'b.py', format: 'python' },
+          { path: 'summary.md', presentationOnly: true },
         ],
       },
     ],
@@ -4263,13 +4298,14 @@ test('cross-user handoff bundle transfers completed nodes, sandbox checkpoints a
         });
       }
       if (callsA === 2) {
-        return sandboxToolReply(1, ['write_file', { path: 'a.py', content: 'A = 42\n' }]);
+        return sandboxToolReply(1, ['write_file', { path: 'a.py', content: 'A = 42\n' }],
+          ['write_file', { path: 'summary.md', content: '# Interim presentation\n' }]);
       }
       return sandboxToolReply(2, ['read_file', { path: 'src/params.txt' }]);
     },
   });
 
-  const lockedA = await svcA.planLock({ workspaceRoot: wsA, plan });
+  const lockedA = await lockTestPlan(svcA, { workspaceRoot: wsA, plan });
   const manifestFileA = path.join(lockedA.runDir, 'manifest.json');
   const mA = await readTestJson(manifestFileA);
   await fs.writeFile(manifestFileA, JSON.stringify({ ...mA, limits: { ...mA.limits, maxCalls: 2 } }));
@@ -4287,6 +4323,10 @@ test('cross-user handoff bundle transfers completed nodes, sandbox checkpoints a
   assert.equal(exported.ok, true);
   assert.ok(exported.bytes > 0);
   assert.equal(exported.counts.workspaceInputs, 1);
+  assert.equal(exported.counts.presentationFiles, 1);
+  const presentationFile = path.join(lockedA.runDir, 'sandbox-presentation/impl/summary.md');
+  await fs.appendFile(presentationFile, 'Changed after the checkpoint.\n');
+  await assert.rejects(svcA.exportHandoff({ workspaceRoot: wsA, runId: lockedA.runId }), { code: 'EHASH' });
 
   // Machine B: configure a completely different custom channel & model
   const svcBInit = createFormationService({ env: testEnv(wsB), enableSandbox: true });
@@ -4319,7 +4359,7 @@ test('cross-user handoff bundle transfers completed nodes, sandbox checkpoints a
         throw new Error('completed prep node must NOT be re-executed after handoff import');
       }
       implCallsB += 1;
-      if (userPrompt.includes('a.py')) sawPreservedA = true;
+      sawPreservedA ||= /RESUMED SANDBOX PROGRESS:[^\n]*\na\.py\nsummary\.md/.test(userPrompt);
       if (implCallsB === 1) {
         return sandboxToolReply(1, ['write_file', { path: 'b.py', content: 'B = 99\n' }]);
       }
@@ -4342,6 +4382,8 @@ test('cross-user handoff bundle transfers completed nodes, sandbox checkpoints a
   assert.deepEqual(imported.restoredCompletedNodes, ['prep']);
   assert.equal(imported.restoredInputs, 1);
   assert.equal(await fs.readFile(path.join(wsB, 'src', 'params.txt'), 'utf8'), 'alpha=0.42\n');
+  assert.equal(await fs.readFile(path.join(wsB, '.formation/runs', imported.runId, 'sandbox-presentation/impl/summary.md'), 'utf8'),
+    '# Interim presentation\n');
 
   const dashB = await svcB.getDashboardView({ workspaceRoot: wsB, runId: imported.runId });
   assert.equal(dashB.run.handoffHistory.length, 1);
@@ -4353,7 +4395,645 @@ test('cross-user handoff bundle transfers completed nodes, sandbox checkpoints a
   assert.equal(resumedB.ok, true, JSON.stringify(resumedB.nodes));
   assert.equal(resumedB.stage, 'EXECUTED');
   assert.equal(prepCallsB, 0);
-  assert.equal(implCallsB, 2);
+  assert.equal(implCallsB, 1);
   assert.equal(sawPreservedA, true);
   await svcB.closeRun({ workspaceRoot: wsB, runId: imported.runId });
+});
+
+const planOf = (...tasks) => ({ version: 1, name: '编队契约验证', tasks });
+const textTask = (id, fields = {}) => ({
+  id, role: 'write', instruction: `Produce ${id}`, outputs: [{ path: `${id}.txt` }], ...fields,
+});
+const workerReply = (files) => Response.json({
+  choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+    summary: 'written', files: Object.entries(files).map(([path, content]) => ({ path, content })),
+  }) } }],
+});
+const promptTask = (prompt) => /^TASK: ([a-z][a-z0-9-]*)$/m.exec(prompt)?.[1];
+
+test('incremental relock inherits a verified DAG prefix, then CLI and API review and apply use the complete run', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const args = { workspaceRoot: ws, userGoal: '生成并复核数据及说明。', allowedApplyTargets: ['reports/result.csv'] };
+  const calls = [];
+  let stageTwoFix = false;
+  let cliReviews = 0;
+  let apiReviews = 0;
+  let sourceEvidence;
+  const svc = createFormationService({
+    env: testEnv(ws), enableSandbox: true,
+    fetchImpl: async (_url, { body }) => {
+      const { messages } = JSON.parse(body);
+      const prompt = messages[1].content;
+      const id = promptTask(prompt);
+      if (!id) {
+        apiReviews++;
+        assert.match(prompt, /TEST_EVIDENCE tasks\/prep\/\.sandbox_evidence\.json/);
+        assert.ok(prompt.includes(sourceEvidence));
+        for (const id of ['prep', 'note', 'extra', 'draft', 'final']) assert.match(prompt, new RegExp('ARTIFACT ' + id + '/'));
+        return Response.json({ choices: [{ finish_reason: 'stop', message: { content: reviewReply().text } }] });
+      }
+      calls.push(id);
+      if (id === 'prep') {
+        const script = 'import os\nfrom pathlib import Path\nPath(os.environ["FORMATION_TEST_OUTPUT_DIR"], "result.csv").write_text("answer\\n42\\n")\n';
+        return sandboxToolReply(1, ['write_file', { path: 'gen.py', content: script }],
+          ['run_test', { command: 'python', args: ['./gen.py'] }]);
+      }
+      if (id === 'note') assert.match(prompt, /<<<task:prep:result\.csv>>>\nanswer\r?\n42/);
+      if (id === 'draft' && !stageTwoFix) return new Response('mock route rejected the original request', { status: 403 });
+      return workerReply({ [id === 'draft' ? 'fixed.txt' : `${id}.txt`]: 'reviewed content' });
+    },
+    codexImpl: async ({ cwd }) => {
+      cliReviews++;
+      assert.equal(await fs.readFile(path.join(cwd, 'tasks/prep/.sandbox_evidence.json'), 'utf8'), sourceEvidence);
+      const index = await fs.readFile(path.join(cwd, 'INDEX.txt'), 'utf8');
+      for (const id of ['prep', 'note', 'extra', 'draft', 'final']) assert.match(index, new RegExp('tasks/' + id + '/'));
+      return reviewReply();
+    },
+  });
+  const prep = textTask('prep', { role: 'code', inputs: [{ from: 'workspace', path: '_work/spec.md' }],
+    testCommand: { command: 'python', args: ['gen.py'] },
+    outputs: [{ path: 'gen.py', format: 'python' }, { path: 'result.csv', fromScratch: 'result.csv' }] });
+  const note = textTask('note', { dependsOn: ['prep'], inputs: [{ from: 'task', task: 'prep', path: 'result.csv' }] });
+  const extra = textTask('extra', { role: 'research', dependsOn: ['prep'] });
+  const draft = textTask('draft', { dependsOn: ['note'] });
+  const final = textTask('final', { dependsOn: ['draft'], inputs: [{ from: 'task', task: 'draft', path: 'draft.txt' }] });
+  const first = await svc.planLock({ ...args, plan: planOf(final, note, prep, extra, draft) });
+  assert.equal((await svc.executeRun({ workspaceRoot: ws, runId: first.runId })).stage, 'FAILED');
+  sourceEvidence = await fs.readFile(path.join(first.runDir, 'tasks/prep/.sandbox_evidence.json'), 'utf8');
+  const fixedPlan = planOf(
+    { ...final, inputs: [{ from: 'task', task: 'draft', path: 'fixed.txt' }] },
+    note, prep, extra, { ...draft, instruction: 'Use the corrected deliverable', outputs: [{ path: 'fixed.txt' }] },
+  );
+  stageTwoFix = true;
+  calls.length = 0;
+  const next = await svc.planLock({ ...args, plan: fixedPlan, inheritFromRunId: first.runId });
+  assert.deepEqual(next.inheritedTasks, ['note', 'prep', 'extra']);
+  assert.deepEqual(next.pendingTasks, ['final', 'draft']);
+  assert.equal(next.stage, 'PLANNED');
+  const nextArgs = { workspaceRoot: ws, runId: next.runId };
+  const before = (await svc.getDashboardView(nextArgs)).run;
+  assert.equal(before.isActive, true);
+  assert.equal(before.budget.calls, 0);
+  assert.ok(before.nodes.filter(({ status }) => status === 'completed').every((node) => node.inheritedFrom === first.runId));
+  await assert.rejects(svc.reviewRun(nextArgs), { code: 'ESTAGE' });
+  assert.equal((await svc.executeRun(nextArgs)).stage, 'EXECUTED');
+  assert.deepEqual(calls, ['draft', 'final']);
+  const state = await readTestJson(path.join(next.runDir, 'state.json'));
+  assert.equal(state.budget.calls, 2);
+  assert.equal(state.nodes.prep.attempts, 0);
+  assert.equal(await fs.readFile(path.join(next.runDir, 'tasks/prep/.sandbox_evidence.json'), 'utf8'), sourceEvidence);
+  assert.equal((await svc.reviewRun(nextArgs)).verdict, 'PASS');
+  assert.equal(cliReviews, 1);
+  const mappings = [{ taskId: 'prep', outputPath: 'result.csv', targetPath: 'reports/result.csv' }];
+  assert.equal((await svc.applyOutputs({ ...nextArgs, mappings, dryRun: false })).ok, true);
+  assert.match(await fs.readFile(path.join(ws, 'reports/result.csv'), 'utf8'), /answer\r?\n42/);
+
+  await svc.saveUserSettings({ roles: { review: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' } } });
+  const all = await svc.planLock({ ...args, plan: fixedPlan, inheritFromRunId: next.runId });
+  assert.deepEqual(all.pendingTasks, []);
+  assert.equal(all.stage, 'EXECUTED');
+  const allArgs = { workspaceRoot: ws, runId: all.runId };
+  await assert.rejects(svc.applyOutputs({ ...nextArgs, mappings }), { code: 'EGATELOCKED' });
+  assert.equal((await svc.reviewRun(allArgs)).verdict, 'PASS');
+  assert.equal(apiReviews, 1);
+  await fs.appendFile(path.join(all.runDir, 'tasks/prep/.sandbox_evidence.json'), '\n');
+  await assert.rejects(svc.applyOutputs({ ...allArgs, mappings }), { code: 'ETAMPER' });
+});
+
+test('incremental relock rejects unsafe sources and reruns nodes with changed inputs, contracts or hashes', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const root = await fs.realpath(ws);
+  let calls = 0;
+  const svc = createFormationService({
+    env: testEnv(ws), enableSandbox: true,
+    fetchImpl: async (_url, { body }) => {
+      calls++;
+      const id = promptTask(JSON.parse(body).messages[1].content);
+      return id === 'checked' ? sandboxToolReply(calls, ['write_file', { path: 'checked.txt', content: 'valid' }], smokeTestAction)
+        : workerReply({ [`${id}.txt`]: 'valid' });
+    },
+  });
+  const a = textTask('source', { inputs: [{ from: 'workspace', path: '_work/spec.md' }] });
+  const b = textTask('child', { dependsOn: ['source'], inputs: [{ from: 'task', task: 'source', path: 'source.txt' }] });
+  const c = textTask('checked', { role: 'code', requireTest: true });
+  const d = textTask('product');
+  const e = textTask('stable');
+  const plan = planOf(b, a, c, d, e);
+  const args = { workspaceRoot: ws, userGoal: '验证工作区材料与依赖。', plan };
+  const first = await svc.planLock(args);
+  assert.equal((await svc.executeRun({ workspaceRoot: ws, runId: first.runId })).ok, true);
+  const previous = await fs.readFile(path.join(root, '.formation/active_run.json'), 'utf8');
+  await assert.rejects(svc.planLock({ ...args, inheritFromRunId: '../outside' }), { code: 'EINVALIDRUN' });
+  await assert.rejects(svc.planLock({ ...args, inheritFromRunId: 'missing' }), { code: 'ERUNNOTFOUND' });
+  await fs.symlink(first.runDir, path.join(first.runDir, '..', 'linked-run'), 'junction');
+  await assert.rejects(svc.planLock({ ...args, inheritFromRunId: 'linked-run' }), { code: 'EESCAPE' });
+  assert.equal(await fs.readFile(path.join(root, '.formation/active_run.json'), 'utf8'), previous);
+
+  const changed = await svc.planLock({ ...args, inheritFromRunId: first.runId,
+    plan: planOf(b, { ...a, instruction: 'Use a different source contract.' }, c, d, e) });
+  assert.deepEqual(changed.pendingTasks, ['child', 'source']);
+  await svc.closeRun({ workspaceRoot: ws, runId: changed.runId });
+  await fs.appendFile(path.join(ws, '_work/spec.md'), '\nChanged input');
+  await fs.appendFile(path.join(first.runDir, 'tasks/checked/.sandbox_evidence.json'), '\n');
+  await fs.writeFile(path.join(first.runDir, 'tasks/product/product.txt'), 'other');
+  const dirty = await svc.planLock({ ...args, inheritFromRunId: first.runId });
+  assert.deepEqual(dirty.inheritedTasks, ['stable']);
+  assert.deepEqual(dirty.pendingTasks, ['child', 'source', 'checked', 'product']);
+  assert.equal(calls, 5);
+});
+
+test('lock rejects binary output, unsafe script paths and sandbox mapping conflicts before execution', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const svc = createFormationService({ env: testEnv(ws), enableSandbox: true });
+  const code = textTask('impl', { role: 'code' });
+  for (const suffix of ['.PDF', '.PNG', '.docx', '.tgz', '.whl', '.woff2', '.so', '.mp4']) {
+    assert.throws(() => validatePlan(planOf({ ...code, outputs: [{ path: 'artifact' + suffix }] })), /Stage 2.*UTF-8.*Stage 4/);
+  }
+  for (const script of ['../verify.py', 'C:/verify.py', './.formation/verify.py']) {
+    assert.throws(() => validatePlan(planOf({ ...code, testCommand: { command: 'python', args: [script] } })), { code: 'EINVALIDPLAN' });
+  }
+  const lock = (...tasks) => lockTestPlan(svc, { workspaceRoot: ws, plan: planOf(...tasks) });
+  await assert.rejects(lock({ ...code, outputs: [{ path: 'nested/.sandbox-tests/out.txt' }] }), /unavailable sandbox path/);
+  await assert.rejects(lock({ ...code, outputs: [{ path: 'src/orig.py/out.txt' }],
+    inputs: [{ from: 'workspace', path: 'src/orig.py' }] }), /sandbox file\/directory conflict/);
+  const upstream = ['first', 'second'].map((id) => textTask(id, { outputs: [{ path: 'shared.txt' }] }));
+  await assert.rejects(lock(...upstream, { ...code, dependsOn: ['first', 'second'],
+    inputs: upstream.map(({ id }) => ({ from: 'task', task: id, path: 'shared.txt' })) }), /sandbox input collision/);
+  await assert.rejects(lock({ ...code, outputs: [{ path: 'bad.csv', fromScratch: '.sandbox_inputs.json' }] }), /unavailable sandbox path/);
+
+  await svc.saveUserSettings({ roles: { code: { channel: 'openai-codex-cli', model: 'gpt-6.2-sol' } } });
+  for (const fields of [
+    { requireTest: true }, { testCommand: { command: 'python', args: ['verify.py'] } },
+    { outputs: [{ path: 'data.csv', fromScratch: 'data.csv' }] },
+  ]) {
+    await assert.rejects(lock({ ...code, ...fields }), { code: 'ESANDBOXENV' });
+  }
+  await svc.saveUserSettings({ roles: { code: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' } } });
+  const result = await lock({ ...code, requireTest: true, outputs: [{ path: 'data.csv' }] });
+  assert.ok(result.planWarnings.some((warning) => /fromScratch.*FORMATION_TEST_OUTPUT_DIR/.test(warning)));
+});
+
+test('lock requires userGoal, estimates non-sandbox upstream inputs and preflights the selected review channel', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const svc = createFormationService({ env: testEnv(ws), enableSandbox: false });
+  const simple = { workspaceRoot: ws, plan: planOf(textTask('simple')) };
+  await assert.rejects(svc.planLock(simple), /userGoal/);
+  await assert.rejects(svc.planLock({ ...simple, userGoal: '   ' }), /userGoal/);
+  await assert.rejects(svc.planLock({ ...simple, userGoal: '长'.repeat(6001) }), /6000.*specPath/);
+  const upstream = ['one', 'two', 'three'].map((id) => textTask(id));
+  const downstream = textTask('merge', { dependsOn: upstream.map(({ id }) => id),
+    inputs: upstream.map(({ id }) => ({ from: 'task', task: id, path: id + '.txt' })) });
+  await assert.rejects(lockTestPlan(svc, { workspaceRoot: ws, plan: planOf(...upstream, downstream) }), /inline upstream artifacts/);
+
+  const specPath = '_work/large-spec.txt';
+  await fs.writeFile(path.join(ws, specPath), 'S'.repeat(259000));
+  await svc.saveUserSettings({ roles: { review: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' } } });
+  await assert.rejects(lockTestPlan(svc, { ...simple, specPath }), { code: 'EREVIEWBUDGET' });
+  const warned = await lockTestPlan(svc, { ...simple, plan: planOf(textTask('a'), textTask('b')) });
+  assert.ok(warned.planWarnings.some((warning) => /API Review.*262144/.test(warning)));
+  await svc.closeRun({ workspaceRoot: ws, runId: warned.runId });
+  await svc.saveUserSettings({ roles: { review: { channel: 'openai-codex-cli', model: 'gpt-6.2-sol' } } });
+  assert.equal((await svc.planLock({ ...simple, specPath, userGoal: '🌐'.repeat(3500) })).ok, true);
+});
+
+test('a request can exceed the remaining input budget while smaller ready tasks still run', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const calls = [];
+  const svc = createFormationService({
+    env: testEnv(ws), limits: { concurrency: 1 },
+    fetchImpl: async (_url, { body }) => {
+      const id = promptTask(JSON.parse(body).messages[1].content);
+      calls.push(id);
+      return workerReply({ [id + '.txt']: 'ready' });
+    },
+  });
+  const plan = planOf(textTask('large', { instruction: 'X'.repeat(4800) }), textTask('small'));
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan });
+  const manifestFile = path.join(locked.runDir, 'manifest.json');
+  const manifest = await readTestJson(manifestFile);
+  manifest.limits.maxTotalInputBytes = 3600;
+  await fs.writeFile(manifestFile, JSON.stringify(manifest));
+  const args = { workspaceRoot: ws, runId: locked.runId };
+  assert.equal((await svc.executeRun(args)).stage, 'PAUSED');
+  assert.deepEqual(calls, ['small']);
+  const { run } = await svc.getDashboardView(args);
+  assert.equal(run.budgetExhausted, false);
+  assert.equal(run.nodes[0].error.code, 'EINPUTREMAINING');
+  assert.equal(run.nodes[0].blockReason, 'PAUSED_BUDGET');
+  assert.equal(run.nodes[1].status, 'completed');
+  const oldState = { status: BUDGET_EXHAUSTED, budgetExhaustion: 'EINPUTTOTAL', budget: run.budget };
+  assert.equal(exhaustedRunBudget(oldState, manifest.limits), null);
+});
+
+test('API Review charges the full test evidence and declines an oversized packet before dispatch', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  let logBytes = 1;
+  let apiCalls = 0;
+  const svc = createFormationService({
+    env: testEnv(ws), enableSandbox: true,
+    fetchImpl: async (_url, { body }) => {
+      const request = JSON.parse(body);
+      if (!request.tools) {
+        apiCalls++;
+        assert.match(request.messages[1].content, /TEST_EVIDENCE tasks\/impl\/\.sandbox_evidence\.json/);
+        const bytes = request.messages.reduce((sum, message) => sum + Buffer.byteLength(message.content), 0);
+        assert.ok(bytes <= 256 * 1024);
+        return Response.json({ choices: [{ finish_reason: 'stop', message: { content: reviewReply().text } }] });
+      }
+      return sandboxToolReply(1,
+        ['write_files', { files: ['first.txt', 'second.txt'].map((path) => ({ path, content: 'A'.repeat(124000) })) }],
+        ['run_test', { command: 'python', args: ['-c', `print("L" * ${logBytes})`] }],
+      );
+    },
+  });
+  await svc.saveUserSettings({ roles: { review: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' } } });
+  const plan = planOf(textTask('impl', { role: 'code', requireTest: true,
+    outputs: [{ path: 'first.txt' }, { path: 'second.txt' }] }));
+  for (const size of [1, 12000]) {
+    logBytes = size;
+    const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan });
+    const args = { workspaceRoot: ws, runId: locked.runId };
+    assert.equal((await svc.executeRun(args)).stage, 'EXECUTED');
+    const review = await svc.reviewRun(args);
+    assert.equal(review.verdict, size === 1 ? 'PASS' : 'BLOCK');
+    if (size > 1) assert.ok(review.truncated.length);
+    await svc.closeRun(args);
+  }
+  assert.equal(apiCalls, 1);
+});
+
+test('sandbox compacts a second request to the remaining run input bytes', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, '_work');
+  const task = textTask('impl', { role: 'code' });
+  const parts = [{ label: 'workspace:reference.txt', text: 'X'.repeat(14000) }];
+  const budget = { calls: 0, inputBytes: 0, outputTokensReserved: 0 };
+  const planName = 'Test remaining input';
+  const first = estimateSandboxInputBytes(planName, task, parts, DEFAULT_LIMITS, 'mock');
+  const limits = { ...DEFAULT_LIMITS, maxTotalInputBytes: first * 2 + 700 };
+  const sealed = await runSandboxTask({
+    rootReal: await fs.realpath(ws), runDir, task, planName, parts, limits,
+    getBudget: () => budget,
+    onStep: (step) => {
+      if (step.type !== 'call-start') return;
+      budget.calls++;
+      budget.inputBytes += step.inputBytes;
+      budget.outputTokensReserved += step.maxTokens;
+    },
+    endpoint: acceptanceEndpoint(async (_url, { body }) => {
+      assert.ok(budget.inputBytes <= limits.maxTotalInputBytes);
+      if (budget.calls === 1) return sandboxToolReply(1, ['read_file', { path: 'reference.txt' }]);
+      assert.ok(Buffer.byteLength(body) <= first + 700);
+      return sandboxToolReply(2, ['write_file', { path: 'impl.txt', content: 'sealed' }]);
+    }),
+  });
+  assert.equal(budget.calls, 2);
+  assert.equal(sealed.files.get('impl.txt').content, 'sealed');
+});
+
+test('HTTP retries and output-cap downgrade each reserve a request and persist their actual cap', async (t) => {
+  for (const maxCalls of [3, 1]) {
+    const ws = await mkWorkspace();
+    t.after(() => fs.rm(ws, { recursive: true, force: true }));
+    const requestedCaps = [];
+    const svc = createFormationService({
+      env: testEnv(ws), limits: { maxCalls },
+      fetchImpl: async (_url, { body }) => {
+        requestedCaps.push(JSON.parse(body).max_tokens);
+        if (requestedCaps.length === 1) return new Response('busy', { status: 429, headers: { 'Retry-After': '0.01' } });
+        if (requestedCaps.length === 2) return new Response('max_tokens must be <= 32768', { status: 400 });
+        return workerReply({ 'impl.txt': 'done' });
+      },
+    });
+    const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: planOf(textTask('impl')) });
+    const result = await svc.executeRun({ workspaceRoot: ws, runId: locked.runId });
+    assert.equal(result.stage, maxCalls === 3 ? 'EXECUTED' : BUDGET_EXHAUSTED);
+    assert.deepEqual(requestedCaps, maxCalls === 3 ? [65536, 65536, 32768] : [65536]);
+    const state = await readTestJson(path.join(locked.runDir, 'state.json'));
+    assert.equal(state.budget.calls, requestedCaps.length);
+    assert.equal(state.budget.outputTokensReserved, requestedCaps.reduce((sum, cap) => sum + cap, 0));
+    assert.equal(state.nodes.impl.attempts, requestedCaps.length);
+    assert.deepEqual(state.nodes.impl.calls.map(({ httpStatus }) => httpStatus), maxCalls === 3 ? [429, 400, 200] : [429]);
+    assert.equal(state.budget.inputBytes, state.nodes.impl.calls[0].inputBytes * requestedCaps.length);
+  }
+});
+
+test('each non-sandbox role gets its own resume guidance and pays for the full prompt', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  let continuing = false;
+  const roles = ['code', 'write', 'research', 'figure'];
+  const guidance = Object.fromEntries(roles.map((role) => [role, `Only ${role} receives this user direction.`]));
+  let chargedBytes = 0;
+  const seen = [];
+  const validatePrompt = (system, prompt) => {
+    const role = promptTask(prompt);
+    assert.match(prompt, /HUMAN GUIDANCE/);
+    for (const [id, note] of Object.entries(guidance)) assert.equal(prompt.includes(note), id === role);
+    chargedBytes += Buffer.byteLength(system + prompt);
+    seen.push(role);
+    return role;
+  };
+  const svc = createFormationService({
+    env: testEnv(ws), enableSandbox: false,
+    fetchImpl: async (_url, { body }) => {
+      if (!continuing) return new Response('failed', { status: 403 });
+      const { messages } = JSON.parse(body);
+      const id = validatePrompt(messages[0].content, messages[1].content);
+      return workerReply({ [id + '.txt']: 'fixed' });
+    },
+    codexImpl: async ({ system, prompt }) => {
+      if (!continuing) throw new Error('offline');
+      const id = validatePrompt(system, prompt);
+      return { text: JSON.stringify({ summary: 'fixed', files: [{ path: id + '.txt', content: 'fixed' }] }) };
+    },
+  });
+  const plan = planOf(...roles.map((role) => textTask(role, { role })));
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan });
+  const args = { workspaceRoot: ws, runId: locked.runId };
+  assert.equal((await svc.executeRun(args)).stage, 'FAILED');
+  const file = path.join(locked.runDir, 'state.json');
+  const before = await readTestJson(file);
+  continuing = true;
+  assert.equal((await svc.executeRun({ ...args, guidance, isResume: true })).stage, 'EXECUTED');
+  assert.deepEqual([...seen].sort(), [...roles].sort());
+  assert.equal((await readTestJson(file)).budget.inputBytes - before.budget.inputBytes, chargedBytes);
+  await svc.closeRun(args);
+
+  const constrained = createFormationService({
+    env: testEnv(ws), enableSandbox: false, limits: { maxInputBytesPerCall: 4500 },
+    fetchImpl: async () => assert.fail('the guidance exceeds the per-call limit'),
+  });
+  const small = await lockTestPlan(constrained, { workspaceRoot: ws, plan: planOf(textTask('impl', { instruction: 'X'.repeat(1600) })) });
+  const tooBig = await constrained.executeRun({ workspaceRoot: ws, runId: small.runId, guidance: 'Y'.repeat(1800), isResume: true });
+  assert.equal(tooBig.nodes[0].error.code, 'EINPUTPERCALL');
+  assert.equal(tooBig.usage.calls, 0);
+});
+
+test('sandbox reports original test output and per-artifact errors when a passing process fails collection', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  let calls = 0;
+  const svc = createFormationService({
+    env: testEnv(ws), enableSandbox: true,
+    fetchImpl: async (_url, { body }) => {
+      const { messages } = JSON.parse(body);
+      assert.match(messages[0].content, /os\.environ\["FORMATION_TEST_OUTPUT_DIR"\]/);
+      assert.match(messages[0].content, /fromScratch.*passing test batch/);
+      assert.match(messages[0].content, /add_figure\(doc, image_path, caption_text/);
+      assert.match(messages[0].content, /create_figure\(width_cm=15\.0, height_cm=6\.5.*\*\*kwargs/);
+      assert.match(messages[0].content, /pct_change\(baseline, current/);
+      calls++;
+      return sandboxToolReply(calls, ['run_test', { command: 'python', args: ['-c', [
+        'import os', 'from pathlib import Path', 'print("original test stdout")',
+        'Path(os.environ["FORMATION_TEST_OUTPUT_DIR"],"table.csv").write_text("unexpected header")',
+      ].join('\n')] }]);
+    },
+  });
+  const plan = planOf(textTask('impl', { role: 'code', outputs: [{ path: 'table.csv', fromScratch: 'table.csv', mustContain: ['expected,header'] }] }));
+  const lock = await lockTestPlan(svc, { workspaceRoot: ws, plan });
+  const args = { workspaceRoot: ws, runId: lock.runId };
+  assert.equal((await svc.executeRun(args)).stage, 'FAILED');
+  const [node] = (await svc.getDashboardView(args)).run.nodes;
+  assert.equal(node.error.code, 'EACCEPT');
+  assert.match(node.error.message, /Sandbox task impl stopped/);
+  const { lastFailedTest, lastTestError, outputChecks } = node.diagnostics;
+  assert.equal(lastFailedTest.exitCode, 0);
+  assert.equal(lastFailedTest.command, 'python');
+  assert.match(lastFailedTest.stdout, /original test stdout/);
+  assert.match(lastTestError, /table\.csv:.*missing required text/);
+  assert.equal(lastFailedTest.collectionErrors[0].path, 'table.csv');
+  assert.match(outputChecks[0].stagingPath, /sandbox\/impl\/\.sandbox-tests\/\.runs\/test-.+\/table\.csv$/);
+  assert.equal(outputChecks[0].error, lastFailedTest.collectionErrors[0].error);
+  assert.equal(calls, 3);
+});
+
+test('new scratch fixtures keep preparation active and repeated output rewrites stop before the round ceiling', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const rootReal = await fs.realpath(ws);
+  const runDir = path.join(rootReal, '_work');
+  let round = 0;
+  const completed = await runSandboxTask({
+    rootReal, runDir, task: textTask('fixtures', { role: 'code' }), planName: 'Prepare distinct test files', limits: DEFAULT_LIMITS,
+    endpoint: acceptanceEndpoint(async () => {
+      round++;
+      if (round <= 8) return sandboxToolReply(round, ['write_file', { path: `.sandbox-tests/fixture-${round}.txt`, content: 'sample' }]);
+      return sandboxToolReply(round, ['write_file', { path: 'fixtures.txt', content: 'ready' }]);
+    }),
+  });
+  assert.equal(completed.stats.totalRoundsUsed, 9);
+  let rewrites = 0;
+  await assert.rejects(runSandboxTask({
+    rootReal, runDir, task: textTask('churn', { role: 'code', outputs: [{ path: 'out.txt' }, { path: 'missing.txt' }] }),
+    planName: 'Repeat writes', limits: DEFAULT_LIMITS,
+    endpoint: acceptanceEndpoint(async () => {
+      rewrites++;
+      return sandboxToolReply(rewrites, ['write_file', { path: 'out.txt', content: 'revision ' + rewrites }]);
+    }),
+  }), (error) => {
+    assert.equal(error.blockReason, 'BLOCKED_STALLED');
+    assert.equal(error.diagnostics.earlyStopReason, 'repeated_output_writes');
+    assert.equal(error.diagnostics.triage.totalRoundsUsed, rewrites);
+    assert.deepEqual(error.diagnostics.triage.repeatedWrites, [{ path: 'out.txt', rewrites: rewrites - 1 }]);
+    return true;
+  });
+  assert.ok(rewrites <= 12);
+});
+
+test('SVG acceptance requires a well-formed single SVG root and keeps active content checks', async () => {
+  const output = { path: 'figure.svg', format: 'svg' };
+  const valid = '<?xml version="1.0" encoding="utf-8" standalone="no"?>\n' +
+    '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">\n' +
+    '<svg xmlns="http://www.w3.org/2000/svg"><g id="label"><text>Q &amp; A</text></g></svg>';
+  assert.equal((await validateOutput(output, valid, 'figure', DEFAULT_LIMITS)).content, valid);
+  for (const content of [
+    'standalone plain text', '<html><svg/></html>', '<svg><g></svg>', '<svg/><svg/>', '<svg width=123/>',
+    '<svg><text>&bad;</text></svg>', '<svg><script/></svg>', '<svg onload="alert"/>',
+    '<svg><image href="https://example.invalid/a.png"/></svg>',
+  ]) {
+    await assert.rejects(validateOutput(output, content, 'figure', DEFAULT_LIMITS), { code: 'EACCEPT' });
+  }
+});
+
+test('handoff verifies and rebinds PASS to the new active run or returns it for independent review', async (t) => {
+  const [sender, receiver, changed, tampered] = await Promise.all(Array.from({ length: 4 }, () => mkWorkspace()));
+  t.after(() => Promise.all([sender, receiver, changed, tampered].map((ws) => fs.rm(ws, { recursive: true, force: true }))));
+  const makeService = (ws) => createFormationService({
+    env: testEnv(ws), fetchImpl: async () => workerReply({ 'impl.txt': 'verified' }),
+    codexImpl: async () => reviewReply(),
+  });
+  const origin = makeService(sender);
+  const allowed = ['report.txt'];
+  const plan = planOf(textTask('impl', { inputs: [{ from: 'workspace', path: '_work/spec.md' }] }));
+  const locked = await lockTestPlan(origin, { workspaceRoot: sender, plan, specPath: '_work/spec.md',
+    allowedReportOutputs: allowed, allowedApplyTargets: allowed });
+  const source = { workspaceRoot: sender, runId: locked.runId };
+  await origin.executeRun(source);
+  assert.equal((await origin.reviewRun(source)).verdict, 'PASS');
+  const exported = await origin.exportHandoff(source);
+
+  const importedService = makeService(receiver);
+  const imported = await importedService.importHandoff({ workspaceRoot: receiver, bundlePath: exported.bundlePath });
+  assert.notEqual(imported.runId, source.runId);
+  assert.equal(imported.stage, 'REVIEW_PASSED');
+  assert.deepEqual(imported.reviewRebind, { status: 'rebound', verdict: 'PASS' });
+  const receiverArgs = { workspaceRoot: receiver, runId: imported.runId };
+  const receiverDir = path.join(receiver, '.formation/runs', imported.runId);
+  const gateFile = path.join(receiverDir, 'review_gate.json');
+  const active = await readTestJson(path.join(receiver, '.formation/active_run.json'));
+  const manifest = await readTestJson(path.join(receiverDir, 'manifest.json'));
+  assert.equal(active.runId, imported.runId);
+  assert.equal((await readTestJson(gateFile)).runId, imported.runId);
+  assert.equal(active.reviewGateHash, manifest.reviewGateHash);
+  assert.equal(active.reviewGateHash, await hashFile(gateFile));
+  assert.equal((await importedService.getStatus(receiverArgs)).reviewGateUnlocked, true);
+  assert.equal((await runGuard(receiver, 'gemini-4-neon', 'run_command', { command: 'echo checked > report.txt' })).decision, 'allow');
+  const mappings = [{ taskId: 'impl', outputPath: 'impl.txt', targetPath: 'report.txt' }];
+  assert.equal((await importedService.applyOutputs({ ...receiverArgs, mappings, dryRun: false })).ok, true);
+
+  await fs.writeFile(path.join(changed, '_work/spec.md'), 'Changed on the receiver');
+  const changedService = makeService(changed);
+  const stale = await changedService.importHandoff({ workspaceRoot: changed, bundlePath: exported.bundlePath });
+  const staleArgs = { workspaceRoot: changed, runId: stale.runId };
+  assert.equal(stale.stage, 'EXECUTED');
+  assert.equal(stale.reviewRebind.status, 'requires-review');
+  assert.match(stale.reviewRebind.reason, /输入.*不一致/);
+  await assert.rejects(changedService.applyOutputs({ ...staleArgs, mappings }), { code: 'EGATELOCKED' });
+  assert.equal((await changedService.reviewRun(staleArgs)).verdict, 'PASS');
+
+  const oldGate = path.join(locked.runDir, 'review_gate.json');
+  const tamperedRecord = await readTestJson(oldGate);
+  tamperedRecord.summary = 'Changed after review';
+  await fs.writeFile(oldGate, JSON.stringify(tamperedRecord, null, 2) + '\n');
+  const badBundle = await origin.exportHandoff(source);
+  const recovered = await makeService(tampered).importHandoff({ workspaceRoot: tampered, bundlePath: badBundle.bundlePath });
+  assert.equal(recovered.stage, 'EXECUTED');
+  assert.equal(recovered.reviewRebind.status, 'requires-review');
+  assert.match(recovered.reviewRebind.reason, /review gate does not match/);
+});
+
+test('handoff rebinds BLOCK with ownership and auto-review can reuse or update attached image paths', async (t) => {
+  const [sender, keep, update] = await Promise.all(Array.from({ length: 3 }, () => mkWorkspace()));
+  t.after(() => Promise.all([sender, keep, update].map((ws) => fs.rm(ws, { recursive: true, force: true }))));
+  const originalImage = '_work/first.png';
+  const replacementImage = '_work/replacement.png';
+  const blockers = [{ location: 'impl.txt', issue: 'missing conclusion', impact: 'incomplete', fix: 'add conclusion', kind: 'task', taskIds: ['impl'] }];
+  await fs.writeFile(path.join(sender, originalImage), 'image test fixture');
+  const origin = createFormationService({
+    env: testEnv(sender),
+    fetchImpl: async () => workerReply({ 'impl.txt': 'draft' }),
+    codexImpl: async ({ images, reasoningEffort }) => {
+      assert.deepEqual(images, [await fs.realpath(path.join(sender, originalImage))]);
+      assert.equal(reasoningEffort, 'medium');
+      return reviewReply(blockers);
+    },
+  });
+  const { channels } = await origin.getSettingsView();
+  await origin.saveUserSettings({ channels: { ...channels,
+    'openai-codex-cli': { ...channels['openai-codex-cli'], reasoningEffort: 'medium' },
+  } });
+  const locked = await lockTestPlan(origin, { workspaceRoot: sender, plan: planOf(textTask('impl')) });
+  const sourceArgs = { workspaceRoot: sender, runId: locked.runId };
+  await origin.executeRun(sourceArgs);
+  assert.equal((await origin.reviewRun({ ...sourceArgs, images: [originalImage] })).verdict, 'BLOCK');
+  const exported = await origin.exportHandoff(sourceArgs);
+  await fs.writeFile(path.join(update, replacementImage), 'updated fixture');
+  for (const [receiver, attachments] of [[keep, undefined], [update, [replacementImage]]]) {
+    let reviews = 0;
+    const svc = createFormationService({
+      env: testEnv(receiver),
+      fetchImpl: async (_url, { body }) => {
+        assert.match(JSON.parse(body).messages[1].content, /REVIEW_REPAIR_FEEDBACK/);
+        return workerReply({ 'impl.txt': attachments ? 'draft' : 'draft with conclusion' });
+      },
+      codexImpl: async ({ images }) => {
+        reviews++;
+        assert.deepEqual(images, [await fs.realpath(path.join(receiver, attachments?.[0] || originalImage))]);
+        return reviewReply();
+      },
+    });
+    const imported = await svc.importHandoff({ workspaceRoot: receiver, bundlePath: exported.bundlePath });
+    assert.equal(imported.stage, 'REVIEW_BLOCKED');
+    const args = { workspaceRoot: receiver, runId: imported.runId };
+    const { run } = await svc.getDashboardView(args);
+    assert.equal(run.canAutoRepair, true);
+    assert.equal(run.autoRepairDisabledReason, null);
+    assert.deepEqual(run.review.blocking_issues, blockers);
+    assert.deepEqual(run.reviewImages, [originalImage]);
+    assert.equal((await svc.executeRun({ ...args, isResume: true, autoRoute: true, autoReview: true, images: attachments })).stage, 'REVIEW_PASSED');
+    assert.deepEqual((await svc.getDashboardView(args)).run.reviewImages, attachments || [originalImage]);
+    assert.equal(reviews, 1);
+  }
+});
+
+test('dashboard copies original diagnostics and sends image edits while inheriting configured review effort', async () => {
+  const source = await fs.readFile(new URL('ui/src/app.js', import.meta.url), 'utf8');
+  const code = source.replace(/^import[\s\S]*?from '@modelcontextprotocol\/ext-apps';/, '').replace(/^boot\(\)\.catch\([^\n]+$/m, '');
+  const requests = [];
+  let copied;
+  let run;
+  const dashboard = vm.runInNewContext(code + '\n({ state, refreshDashboard, renderDashboardHtml, runIntervention, copyTroubleshootingPrompt });', {
+    AbortController,
+    document: { getElementById: () => null, addEventListener() {} },
+    navigator: { clipboard: { writeText: async (text) => { copied = text; } } },
+    App: class {
+      async callServerTool(request) {
+        if (request.name === 'formation_dashboard_get') return { structuredContent: { workspaceRoot: 'C:/workspace', run } };
+        requests.push(request);
+        return { structuredContent: { ok: true } };
+      }
+    },
+  });
+  const error = { code: 'EACCEPT', message: 'original <raw error>' };
+  const runTest = { command: 'python', args: ['verify.py'], exitCode: 0, stderr: 'RAW STDERR', stdout: 'RAW STDOUT',
+    collectionErrors: [{ path: 'missing.txt', error: 'bad header' }] };
+  const node = { id: 'impl', status: 'blocked', error, declaredOutputs: ['missing.txt'],
+    diagnostics: { lastFailedTest: runTest, lastTestError: 'bad header', stagingPath: 'sandbox/impl',
+      outputChecks: [{ path: 'missing.txt', stagingPath: 'sandbox/impl/missing.txt', error: 'bad header' }],
+      scratchFiles: [{ path: '.sandbox-tests/other.txt' }], triage: { reason: 'summary only' } } };
+  const review = { verdict: 'BLOCK', summary: 'review', blocking_issues: [{ kind: 'plan', taskIds: ['impl'], issue: 'plan changed' }] };
+  run = { runId: 'imported', name: '检查任务', stage: 'REVIEW_BLOCKED', isActive: true, review,
+    canAutoRepair: false, autoRepairDisabledReason: '计划级阻断项', reviewImages: ['_work/old.png'],
+    suggestedRepairs: [{ id: 'impl', feedback: 'candidate' }],
+    nodes: [node, { id: 'old', status: 'completed', inheritedFrom: 'previous' }] };
+  await dashboard.refreshDashboard(false);
+  const html = dashboard.renderDashboardHtml();
+  for (const part of ['复制排错提示词', '已继承', '计划级阻断项', 'EACCEPT', 'original &lt;raw error&gt;',
+    'summary only', 'sandbox/impl/missing.txt', 'bad header', '_work/old.png', '审查深度随渠道']) {
+    assert.ok(html.includes(part), part);
+  }
+  assert.doesNotMatch(html, /data-dash-act="auto-repair"|<raw error>/);
+  await dashboard.copyTroubleshootingPrompt();
+  const context = JSON.parse(copied.slice(copied.indexOf('\n\n') + 2));
+  assert.equal(context.taskName, run.name);
+  assert.equal(context.stage, run.stage);
+  assert.deepEqual(context.nodes[0].error, error);
+  assert.deepEqual(context.nodes[0].lastFailedTest, runTest);
+  assert.deepEqual(context.nodes[0].declaredOutputs, ['missing.txt']);
+  assert.deepEqual(context.nodes[0].scratchFiles, [{ path: '.sandbox-tests/other.txt' }]);
+  assert.deepEqual(context.review.blockingIssues, review.blocking_issues);
+  assert.match(copied, /定点修正[\s\S]*用户确认[\s\S]*inheritFromRunId/);
+  await dashboard.runIntervention('auto-repair');
+  assert.equal(requests.length, 0);
+  await dashboard.runIntervention('review');
+  assert.equal(requests[0].name, 'formation_review');
+  assert.equal(requests[0].arguments.reasoningEffort, undefined);
+  assert.equal(requests[0].arguments.images, undefined);
+
+  run = { ...run, canAutoRepair: true, autoRepairDisabledReason: null };
+  await dashboard.refreshDashboard(false);
+  dashboard.state.dashReviewImages = '  _work/new.png\n\n_work/second.png  ';
+  dashboard.state.dashReviewEffort = 'max';
+  await dashboard.runIntervention('auto-repair');
+  assert.equal(requests[1].name, 'formation_resume');
+  assert.deepEqual([...requests[1].arguments.images], ['_work/new.png', '_work/second.png']);
+  assert.equal(requests[1].arguments.reasoningEffort, 'max');
 });

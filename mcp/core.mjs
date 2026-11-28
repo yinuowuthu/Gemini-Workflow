@@ -11,6 +11,7 @@
 
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -50,6 +51,14 @@ const ROLE_SYSTEM = Object.freeze({
 const ID_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const CONTROL_RE = /[\u0000-\u001f]/;
 const MAX_INSTRUCTION_CHARS = 20000;
+const BINARY_OUTPUT_RE = /\.(?:pdf|png|jpe?g|gif|webp|bmp|ico|tiff?|avif|heic|psd|doc[xm]?|xls[xmb]?|ppt[xm]?|od[stp]|zip|tar|gz|tgz|bz2|xz|7z|rar|bin|exe|dll|so|dylib|pyd|whl|mp3|wav|flac|m4a|mp4|mov|avi|mkv|webm|ttf|otf|woff2?|pyc|class|jar|parquet|npy|npz|pkl|sqlite3?)$/i;
+export const TEXT_OUTPUT_RULE = 'Stage 2 沙箱仅支持 UTF-8 文本产物，禁止直接声明二进制输出。请改为交付生成脚本（如 .py）并在 Stage 4 本机渲染。';
+export const SANDBOX_TEST_DIR = '.sandbox-tests';
+export const SANDBOX_BATCH_DIR = SANDBOX_TEST_DIR + '/.runs';
+export const SANDBOX_RESERVED_NAMES = new Set([
+  '.git', '.formation', 'node_modules', '__pycache__',
+  '.sandbox_evidence.json', '.sandbox_checkpoint.json', '.sandbox_inputs.json',
+]);
 
 // ---------------------------------------------------------------- errors
 
@@ -108,6 +117,103 @@ const RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)$/i;
 export function inside(parent, child) {
   const rel = path.relative(parent, child);
   return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
+export function sandboxFilePath(raw, label, allowScratch = false) {
+  const rel = normalizeRelPath(raw, label);
+  const lower = rel.toLowerCase();
+  if (lower === SANDBOX_BATCH_DIR || lower.startsWith(SANDBOX_BATCH_DIR + '/')) {
+    throw invalidPlan(`${label}: test batch paths are managed by the host`);
+  }
+  const reserved = rel.split('/').some((part) => SANDBOX_RESERVED_NAMES.has(part.toLowerCase()) ||
+    (!allowScratch && part.toLowerCase() === SANDBOX_TEST_DIR));
+  if (reserved || /[<>|"*?\x7f]/u.test(rel)) throw invalidPlan(`${label}: unavailable sandbox path "${rel}"`);
+  return rel;
+}
+
+export function normalizeTestCommand(command, args, label = 'testCommand') {
+  if (!['python', 'pytest'].includes(command) || !Array.isArray(args) || args.length > 32 ||
+      args.some((arg) => typeof arg !== 'string' || arg.length > 1024 || arg.includes('\0'))) {
+    throw invalidPlan(`${label} requires python or pytest with a bounded string argument array`);
+  }
+  const normalized = [...args];
+  if (command === 'python') {
+    if (args[0] === '-m' || args[0] === '-c') {
+      if (args[0] === '-m' ? !/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(args[1] || '') : !args[1]) {
+        throw invalidPlan(`${label} expects python -m MODULE or -c CODE`);
+      }
+    } else {
+      if (!/\.py$/i.test(args[0] || '') || args[0].startsWith('-')) {
+        throw invalidPlan(`${label} expects python SCRIPT.py, -m MODULE or -c CODE`);
+      }
+      const script = args[0].replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+      normalized[0] = sandboxFilePath(script, `${label} script`, true);
+    }
+  }
+  return { command, args: normalized };
+}
+
+export const requiresSandboxTest = (task) =>
+  task.requireTest === true || Boolean(task.testCommand) || task.outputs.some((output) => output.fromScratch !== undefined);
+
+export function validateSandboxLayout(plan) {
+  for (const task of plan.tasks) {
+    if (task.role !== 'code') continue;
+    const files = new Map();
+    const add = (rel, source, input) => {
+      const key = sandboxFilePath(rel, `task "${task.id}" ${source}`).toLowerCase();
+      for (const [existing, prior] of files) {
+        if (key.startsWith(existing + '/') || existing.startsWith(key + '/')) {
+          throw invalidPlan(`task "${task.id}" has a sandbox file/directory conflict between ${source} and ${prior.source}`);
+        }
+      }
+      const prior = files.get(key);
+      if (prior?.input && input && prior.source !== source) {
+        throw invalidPlan(`task "${task.id}" has a sandbox input collision between ${source} and ${prior.source}`);
+      }
+      if (input && task.outputs.some((o) => o.path.toLowerCase() === key && (o.presentationOnly || o.fromScratch))) {
+        throw invalidPlan(`task "${task.id}" cannot use "${rel}" as an input and a presentationOnly or fromScratch output`);
+      }
+      files.set(key, { source, input });
+    };
+    for (const output of task.outputs) {
+      sandboxFilePath(output.path, `task "${task.id}" output "${output.path}"`);
+      // Presentation and batch outputs are stored separately from the input tree.
+      if (!output.presentationOnly && !output.fromScratch) add(output.path, `output "${output.path}"`, false);
+    }
+    for (const input of task.inputs) {
+      add(input.path, `${input.from} input "${input.task ? input.task + '/' : ''}${input.path}"`, true);
+    }
+  }
+}
+
+export async function readRegularFile(root, rel, code = 'EHASH', maxBytes = Infinity) {
+  const safeRel = normalizeRelPath(rel, 'file path');
+  const segments = safeRel.split('/');
+  let file = root;
+  let expected;
+  for (const [index, segment] of segments.entries()) {
+    file = path.join(file, segment);
+    expected = await fs.lstat(file);
+    const last = index === segments.length - 1;
+    if (expected.isSymbolicLink() || (last ? !expected.isFile() || expected.nlink !== 1 : !expected.isDirectory())) {
+      throw err(code, `Expected an ordinary ${last ? 'file' : 'directory'} at "${safeRel}"`);
+    }
+  }
+  if (expected.size > maxBytes || !inside(root, await fs.realpath(file))) {
+    throw err(code, `File exceeds its size or path boundary: "${safeRel}"`);
+  }
+  const handle = await fs.open(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    const actual = await handle.stat();
+    if (!actual.isFile() || actual.nlink !== 1 || actual.dev !== expected.dev || actual.ino !== expected.ino ||
+        actual.size > maxBytes) throw err(code, `File changed while opening "${safeRel}"`);
+    const bytes = await handle.readFile();
+    if (bytes.length > maxBytes) throw err(code, `File exceeds its size boundary: "${safeRel}"`);
+    return bytes;
+  } finally {
+    await handle.close();
+  }
 }
 
 const WIN_TRANSIENT_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
@@ -278,19 +384,22 @@ export function exhaustedRunBudget(state, limits, sandbox) {
   if (!budget) return null;
   const effective = effectiveBudgetLimits(limits, sandbox);
   const isLegacyUnexpanded = effective !== limits && !state.expandedBudget && state.limits?.testTimeoutMs === undefined;
-  const recorded =
+  const nodeBudgetCode = Object.values(state.nodes || {}).find((node) =>
+    node.status !== 'completed' && isTotalBudgetError(node.error?.code))?.error.code;
+  let recorded =
     (isTotalBudgetError(state.budgetExhaustion) ? state.budgetExhaustion : null) ||
-    Object.values(state.nodes || {}).find((node) =>
-      node.status !== 'completed' && (node.blockReason === BUDGET_EXHAUSTED || isTotalBudgetError(node.error?.code)))?.error?.code ||
+    nodeBudgetCode ||
     (state.status === BUDGET_EXHAUSTED ? 'EMAXCALLS' : null);
+  // Older ledgers sometimes marked an oversized request as terminal. The actual counters are authoritative.
+  if (recorded === 'EINPUTTOTAL' && budget.inputBytes < effective.maxTotalInputBytes ||
+      recorded === 'EOUTPUTTOTAL' && budget.outputTokensReserved < effective.maxTotalReservedOutputTokens) recorded = null;
   if (!isLegacyUnexpanded && recorded && (state.status === BUDGET_EXHAUSTED || isTotalBudgetError(state.budgetExhaustion) ||
       Object.values(state.nodes || {}).some((node) => node.status !== 'completed' && node.blockReason === BUDGET_EXHAUSTED))) {
     return recorded;
   }
   if (budget.calls >= effective.maxCalls) return 'EMAXCALLS';
   if (budget.inputBytes >= effective.maxTotalInputBytes) return 'EINPUTTOTAL';
-  if (budget.outputTokensReserved + (limits.maxOutputTokensPerCall ?? DEFAULT_LIMITS.maxOutputTokensPerCall) >
-      effective.maxTotalReservedOutputTokens) return 'EOUTPUTTOTAL';
+  if (budget.outputTokensReserved >= effective.maxTotalReservedOutputTokens) return 'EOUTPUTTOTAL';
   if (isLegacyUnexpanded) return null; // Legacy budget expansion.
   return recorded;
 }
@@ -307,7 +416,7 @@ export function blockReasonFor(node) {
   if (code === 'EACCEPT' && node.diagnostics) return 'BLOCKED_STALLED';
   if (code === 'EPAUSED' && node.diagnostics?.triage?.verdict === 'STUCK_PLAN_MISMATCH' &&
       (node.diagnostics.pauseCount >= 2 || node.diagnostics.totalRoundsUsed >= 100)) return 'BLOCKED_PLAN';
-  if (code === 'EPAUSED') return 'PAUSED_BUDGET';
+  if (['EPAUSED', 'EINPUTREMAINING', 'EOUTPUTREMAINING'].includes(code)) return 'PAUSED_BUDGET';
   return null;
 }
 
@@ -441,7 +550,7 @@ function normalizeRoles(roles) {
 
 // ---------------------------------------------------------------- plan validation
 
-function normalizePlan(plan, limits) {
+function normalizePlan(plan, limits, { legacy = false } = {}) {
   assertObject(plan, 'plan');
   assertNoExtra(plan, ['version', 'name', 'tasks'], 'plan');
   if (plan.version !== 1) throw invalidPlan('plan.version must be 1');
@@ -471,13 +580,10 @@ function normalizePlan(plan, limits) {
           args.length > 32 || args.some((arg) => typeof arg !== 'string' || arg.length > 1024 || arg.includes('\0'))) {
         throw invalidPlan(`${label} requires a code task and python or pytest with a bounded string argument array`);
       }
-      if (command === 'python' && !(args[0] === '-c' ? Boolean(args[1]) :
-        args[0] === '-m' ? /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(args[1] || '') : /\.py$/i.test(args[0] || ''))) {
-        throw invalidPlan(`${label} expects python SCRIPT.py, -m MODULE or -c CODE`);
-      }
-      testCommand = { command, args: [...args] };
+      // Preserve the serialized command in historic fingerprints. Execution uses the normalized command.
+      testCommand = legacy ? { command, args: [...args] } : normalizeTestCommand(command, args, label);
     }
-    if (typeof raw.id !== 'string' || !ID_RE.test(raw.id)) {
+    if (typeof raw.id !== 'string' || !ID_RE.test(raw.id) || (!legacy && RESERVED_RE.test(raw.id))) {
       throw invalidPlan(`${where}.id must start with a lowercase letter and contain only a-z, 0-9 and "-", max 32 chars`);
     }
     const key = raw.id.toLowerCase();
@@ -509,6 +615,11 @@ function normalizePlan(plan, limits) {
       assertNoExtra(o, ['path', 'format', 'mustContain', 'fromScratch', 'presentationOnly'], ow);
       const p = normalizeRelPath(o.path, `${ow}.path`);
       const pk = p.toLowerCase();
+      if (!legacy && BINARY_OUTPUT_RE.test(p)) throw invalidPlan(`${ow}.path "${p}"。 ${TEXT_OUTPUT_RULE}`);
+      if (!legacy && (/[<>|"*?\x7f]/u.test(p) || pk.split('/').includes('.formation') ||
+          pk.split('/')[0] === '.sandbox_evidence.json')) {
+        throw invalidPlan(`${ow}.path is reserved or has unsupported characters: "${p}"`);
+      }
       for (const prior of outSeen) {
         if (pk === prior) throw invalidPlan(`${where} declares output "${p}" twice (paths are compared case-insensitively)`);
         if (pk.startsWith(prior + '/') || prior.startsWith(pk + '/')) {
@@ -538,6 +649,7 @@ function normalizePlan(plan, limits) {
       if (/[<>|"*?\x7f]/u.test(fromScratch) || fromScratch.split('/').some((s) => s.toLowerCase() === '.sandbox-tests')) {
         throw invalidPlan(`${ow}.fromScratch must be a file path relative to the test batch`);
       }
+      if (!legacy) sandboxFilePath(fromScratch, `${ow}.fromScratch`);
       return { path: p, format, mustContain, fromScratch };
     });
     if (raw.role === 'code' && outputs.some((o) => o.fromScratch !== undefined)) {
@@ -555,7 +667,11 @@ function normalizePlan(plan, limits) {
       assertObject(inp, iw);
       if (inp.from === 'workspace') {
         assertNoExtra(inp, ['from', 'path'], iw);
-        return { from: 'workspace', path: normalizeRelPath(inp.path, `${iw}.path`) };
+        const rel = normalizeRelPath(inp.path, `${iw}.path`);
+        if (!legacy && rel.toLowerCase().split('/').includes('.formation')) {
+          throw invalidPlan(`${iw}.path cannot read internal .formation files`);
+        }
+        return { from: 'workspace', path: rel };
       }
       if (inp.from === 'task') {
         assertNoExtra(inp, ['from', 'path', 'task'], iw);
@@ -608,7 +724,7 @@ function normalizePlan(plan, limits) {
   return { version: 1, name: plan.name, tasks };
 }
 
-export function buildTaskPrompt(planName, task, parts, repairFeedback = '') {
+export function buildTaskPrompt(planName, task, parts, repairFeedback = '', humanGuidance = '') {
   const lines = [
     `PLAN: ${planName}`,
     `TASK: ${task.id}`,
@@ -626,6 +742,7 @@ export function buildTaskPrompt(planName, task, parts, repairFeedback = '') {
     lines.push('REVIEW_REPAIR_FEEDBACK (previous output was BLOCKED by independent review; fix all listed issues):');
     lines.push(repairFeedback);
   }
+  if (humanGuidance) lines.push('', 'HUMAN GUIDANCE (user direction for this resume):', humanGuidance);
   lines.push('');
   lines.push(
     'OUTPUTS_JSON: ' +
@@ -641,7 +758,7 @@ export function buildTaskPrompt(planName, task, parts, repairFeedback = '') {
   return lines.join('\n');
 }
 
-export async function preflightPlanInputs(validatedPlan, { root, limits, systemPrompts, sandboxModel } = {}) {
+export async function preflightPlanInputs(validatedPlan, { root, limits, systemPrompts, sandboxModel, inheritedNodes = {} } = {}) {
   const lim = normalizeLimits(limits);
   const sysPrompts = { ...ROLE_SYSTEM, ...(systemPrompts || {}) };
   const rootReal = await fs.realpath(path.resolve(root));
@@ -649,8 +766,24 @@ export async function preflightPlanInputs(validatedPlan, { root, limits, systemP
   for (const task of validatedPlan.tasks) {
     const parts = [];
     const fileSizes = [];
+    const sandbox = sandboxModel && task.role === 'code';
+    const upstream = new Map();
+    let inlineBytes = 0;
     for (const inp of task.inputs || []) {
-      if (inp.from !== 'workspace') continue;
+      if (inp.from === 'task') {
+        const record = inheritedNodes[inp.task]?.outputs.find((o) => o.path.toLowerCase() === inp.path.toLowerCase());
+        parts.push({ label: `task:${inp.task}:${inp.path}`, text: '' });
+        if (!sandbox) {
+          if (record) inlineBytes += record.bytes;
+          else {
+            const files = upstream.get(inp.task) || new Map();
+            const key = inp.path.toLowerCase();
+            files.set(key, (files.get(key) || 0) + 1);
+            upstream.set(inp.task, files);
+          }
+        }
+        continue;
+      }
       const target = path.resolve(rootReal, inp.path);
       if (!inside(rootReal, target)) {
         throw err('EINPUTPATH', `task "${task.id}": workspace input "${inp.path}" escapes root`);
@@ -691,15 +824,25 @@ export async function preflightPlanInputs(validatedPlan, { root, limits, systemP
       fileSizes.push(`${inp.path}=${st.size}B`);
       parts.push({ label: `workspace:${inp.path}`, text: buf.toString('utf8'), bytes: buf });
     }
+    if (inheritedNodes[task.id]) continue; // A verified inherited task makes no model request.
+    for (const files of upstream.values()) {
+      // Prompts can reference the same output more than once. Budget its bytes for each reference.
+      let remaining = lim.maxTaskArtifactBytes;
+      for (const repeats of [...files.values()].sort((a, b) => b - a)) {
+        const reserved = Math.min(remaining, lim.maxArtifactBytes);
+        inlineBytes += reserved * repeats;
+        remaining -= reserved;
+      }
+    }
     const system = sysPrompts[task.role] || ROLE_SYSTEM[task.role];
     const prompt = buildTaskPrompt(validatedPlan.name, task, parts);
-    const callBytes = sandboxModel && task.role === 'code'
+    const callBytes = sandbox
       ? (await import('./sandbox_agent.mjs')).estimateSandboxInputBytes(validatedPlan.name, task, parts, lim, sandboxModel)
-      : Buffer.byteLength(system + prompt, 'utf8');
+      : Buffer.byteLength(system + prompt, 'utf8') + inlineBytes;
     if (callBytes > lim.maxInputBytesPerCall) {
       throw err(
         'EINPUTPERCALL',
-        `task "${task.id}": exact first-call input is ${callBytes} bytes (exceeds maxInputBytesPerCall=${lim.maxInputBytesPerCall} by ${callBytes - lim.maxInputBytesPerCall} bytes; files: ${fileSizes.join(', ') || 'none'})`
+        `task "${task.id}": first-call input ${inlineBytes ? 'estimate (including up to ' + inlineBytes + ' bytes of inline upstream artifacts)' : 'size'} is ${callBytes} bytes (maxInputBytesPerCall=${lim.maxInputBytesPerCall}; workspace files: ${fileSizes.join(', ') || 'none'}). Reduce inputs or split the task.`
       );
     }
     totalKnownInputBytes += callBytes;
@@ -713,10 +856,10 @@ export async function preflightPlanInputs(validatedPlan, { root, limits, systemP
   return { totalKnownInputBytes };
 }
 
-export function validatePlan(plan, limits, roles) {
+export function validatePlan(plan, limits, roles, options) {
   const lim = normalizeLimits(limits);
   if (roles !== undefined) normalizeRoles(roles);
-  return normalizePlan(plan, lim);
+  return normalizePlan(plan, lim, options);
 }
 
 export function getPlanWarnings(plan) {
@@ -726,6 +869,10 @@ export function getPlanWarnings(plan) {
     if (task.role !== 'code') continue;
     if (task.outputs.length > 5) {
       warnings.push(`节点 ${task.id} 声明了 ${task.outputs.length} 项输出，建议拆成串联节点，将代码修改与单测、实验运行与数据提交分开。`);
+    }
+    const directData = task.outputs.filter((o) => !o.fromScratch && /\.(?:csv|tsv|jsonl?|txt|md|svg)$/i.test(o.path) && !o.presentationOnly);
+    if (requiresSandboxTest(task) && directData.length) {
+      warnings.push(`必测节点 ${task.id} 的 ${directData.map((o) => o.path).join('、')} 当前声明为直接写入。如果这些文件由脚本生成，请为每项声明 fromScratch，脚本写入 os.environ["FORMATION_TEST_OUTPUT_DIR"]，通过测试后由宿主采集。`);
     }
     const inputDirs = new Set(task.inputs.filter((input) => input.from === 'workspace').map((input) => topDir(input.path)));
     const outputDirs = new Set(task.outputs.map((output) => topDir(output.path)));
@@ -750,12 +897,74 @@ async function readJsonIfExists(file) {
 // ---------------------------------------------------------------- response validation
 
 function checkSvg(content) {
+  const malformed = () => accept('SVG rejected: expected well-formed XML with a single <svg> root');
   const reasons = [];
-  if (/<script[\s>]/i.test(content)) reasons.push('script element');
-  if (/\son[a-z]+\s*=/i.test(content)) reasons.push('inline event handler attribute');
-  if (/<foreignObject[\s>]/i.test(content)) reasons.push('foreignObject element');
-  if (/(?:xlink:href|href)\s*=\s*["']\s*(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(content)) reasons.push('external href');
-  if (reasons.length) throw accept(`SVG rejected: ${reasons.join(', ')}`);
+  const xmlText = /^[^&]*(?:&(?:amp|lt|gt|apos|quot|#\d+|#x[\da-fA-F]+);[^&]*)*$/;
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/u.test(content)) throw malformed();
+  // Allow the standard SVG 1.1 declaration emitted by matplotlib. Custom DTDs are unavailable.
+  const prefix = /^\uFEFF?(?:<\?xml\s+version\s*=\s*(?:"1\.[01]"|'1\.[01]')(?:\s+encoding\s*=\s*(?:"UTF-8"|'UTF-8'))?(?:\s+standalone\s*=\s*(?:"(?:yes|no)"|'(?:yes|no)'))?\s*\?>)?/i;
+  const doctype = /<!DOCTYPE\s+svg\s+PUBLIC\s+"-\/\/W3C\/\/DTD SVG 1\.1\/\/EN"\s+"http:\/\/www\.w3\.org\/Graphics\/SVG\/1\.1\/DTD\/svg11\.dtd"\s*>/y;
+  const token = /<!--([\s\S]*?)-->|<!\[CDATA\[([\s\S]*?)\]\]>|<(\/?)([\p{L}_][\p{L}\p{N}_.:-]*)|([^<]+)/uy;
+  const attr = /[ \t\r\n]+([\p{L}_][\p{L}\p{N}_.:-]*)[ \t\r\n]*=[ \t\r\n]*(?:"([^"<]*)"|'([^'<]*)')/uy;
+  const tail = /[ \t\r\n]*(\/?>)/y;
+  const open = [];
+  let root = false;
+  let hasDoctype = false;
+  let index = content.match(prefix)[0].length;
+  while (index < content.length) {
+    token.lastIndex = index;
+    const match = token.exec(content);
+    if (!match) {
+      doctype.lastIndex = index;
+      if (root || hasDoctype || !doctype.test(content)) throw malformed();
+      index = doctype.lastIndex;
+      hasDoctype = true;
+      continue;
+    }
+    const [, comment, cdata, close, name, plain] = match;
+    index = token.lastIndex;
+    if (comment !== undefined) {
+      if (comment.includes('--') || comment.endsWith('-')) throw malformed();
+    } else if (cdata !== undefined) {
+      if (!open.length) throw malformed();
+    } else if (plain !== undefined) {
+      if (open.length ? !xmlText.test(plain) || plain.includes(']]>') : /[^ \t\r\n]/.test(plain)) throw malformed();
+    } else {
+      if (!close && !open.length) {
+        if (root || name !== 'svg') throw malformed();
+        root = true;
+      }
+      const attrs = new Set();
+      if (!close) {
+        if (/(?:^|:)(?:script|foreignObject)$/i.test(name)) reasons.push(name + ' element');
+        attr.lastIndex = index;
+        let next;
+        while ((next = attr.exec(content))) {
+          const [, key, double, single] = next;
+          const value = double ?? single;
+          if (attrs.has(key) || !xmlText.test(value)) throw malformed();
+          attrs.add(key);
+          if (/(?:^|:)on[a-z]+$/i.test(key)) reasons.push('inline event handler attribute');
+          if (/(?:^|:)href$/i.test(key)) {
+            const decoded = value.replace(/&#(x[\da-f]+|\d+);/gi, (_, entity) => {
+              const code = entity[0].toLowerCase() === 'x' ? Number.parseInt(entity.slice(1), 16) : Number(entity);
+              if (code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) throw malformed();
+              return String.fromCodePoint(code);
+            });
+            if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(decoded.replace(/[\t\r\n]/g, '').trim())) reasons.push('external href');
+          }
+          index = attr.lastIndex;
+        }
+      }
+      tail.lastIndex = index;
+      const end = tail.exec(content)?.[1];
+      if (!end || (close && (end !== '>' || open.pop() !== name))) throw malformed();
+      index = tail.lastIndex;
+      if (!close && end === '>') open.push(name);
+    }
+  }
+  if (!root || open.length) throw malformed();
+  if (reasons.length) throw accept(`SVG rejected: ${[...new Set(reasons)].join(', ')}`);
 }
 
 const WRITE_DASH_RE = /——|--(?![a-zA-Z0-9-])/;
@@ -890,6 +1099,7 @@ export function applySearchReplaceEdits(filePath, baseText, edits) {
 
 export async function validateOutput(o, content, role, limits, strictPython = false) {
   if (!content.length) throw accept(`reply file "${o.path}" is empty`);
+  if (!content.isWellFormed() || content.includes('\0')) throw accept(`output "${o.path}" must be well-formed UTF-8 text`);
   const bytes = Buffer.byteLength(content, 'utf8');
   if (bytes > limits.maxArtifactBytes) throw accept(`reply file "${o.path}" is ${bytes} bytes, maxArtifactBytes is ${limits.maxArtifactBytes}`);
   if (o.format === 'json') {
@@ -964,19 +1174,158 @@ export function computeStateFingerprint({ plan, roles, limits, system }) {
   const normLimits = normalizeLimits(limits);
   const normRoles = normalizeRoles(roles);
   if (!normRoles) throw err('EINVALIDROLES', 'roles must define all five fixed roles');
-  const normPlan = normalizePlan(plan, normLimits);
+  const normPlan = normalizePlan(plan, normLimits, { legacy: true });
   const normSystem = normalizeSystemPrompts(system) || {};
   return sha256(JSON.stringify({ plan: normPlan, roles: normRoles, limits: normLimits, system: normSystem }));
+}
+
+function pendingNode() {
+  return { status: 'pending', attempts: 0, repairs: 0, summary: '', outputs: [], calls: [], startedAt: null, endedAt: null };
+}
+
+function newRunState(signature, fingerprint, runId = randomUUID()) {
+  const createdAt = nowIso();
+  return {
+    version: 1, runId, fingerprint, ...signature, createdAt, updatedAt: createdAt, status: 'running',
+    nodes: Object.fromEntries(signature.plan.tasks.map((task) => [task.id, pendingNode()])),
+    budget: { calls: 0, inputBytes: 0, outputTokensReserved: 0 },
+  };
+}
+
+function stateFingerprint(state, signature, fingerprint) {
+  if (state.fingerprint === fingerprint) return fingerprint;
+  const { testTimeoutMs, ...legacyLimits } = signature.limits;
+  if (testTimeoutMs === DEFAULT_LIMITS.testTimeoutMs &&
+      state.fingerprint === sha256(JSON.stringify({ ...signature, limits: legacyLimits }))) return state.fingerprint;
+  throw err('EFINGERPRINT', 'state.json fingerprint does not match this plan/roles/limits/systemPrompts');
+}
+
+const inputHashEntry = (input, hash) => ({ from: input.from, task: input.task || '', path: input.path, sha256: hash });
+const hashInputs = (entries) => sha256(JSON.stringify(entries));
+
+async function readWorkspaceInput(root, input, maxBytes) {
+  const real = await fs.realpath(path.resolve(root, input.path)).catch((e) => {
+    if (['ENOENT', 'ENOTDIR'].includes(e.code)) throw err('EINPUTMISSING', `workspace input not found: ${input.path}`);
+    throw e;
+  });
+  if (!inside(root, real)) throw err('EINPUTPATH', `workspace input resolves outside root: ${input.path}`);
+  const stat = await fs.stat(real);
+  if (!stat.isFile()) throw err('EINPUTPATH', `workspace input is not a file: ${input.path}`);
+  if (stat.size > maxBytes) throw err('EINPUTTOOBIG', `workspace input exceeds the size limit: ${input.path}`);
+  const bytes = await fs.readFile(real);
+  if (bytes.length > maxBytes) throw err('EINPUTTOOBIG', `workspace input exceeds the size limit: ${input.path}`);
+  return bytes;
+}
+
+function outputRecord(node, rel) {
+  return node?.outputs?.find((o) => o.path.toLowerCase() === rel.toLowerCase());
+}
+
+export async function computeInputDigest(task, root, upstreamHash, maxBytes) {
+  const entries = [];
+  for (const input of task.inputs) {
+    const hash = input.from === 'workspace' ? sha256(await readWorkspaceInput(root, input, maxBytes)) : await upstreamHash(input);
+    if (!hash) throw err('EDEP', `dependency output "${input.task}/${input.path}" is unavailable`);
+    entries.push(inputHashEntry(input, hash));
+  }
+  return hashInputs(entries);
+}
+
+export async function verifyTaskArtifacts(runDir, task, node, limits = DEFAULT_LIMITS) {
+  if (node?.status !== 'completed' || !Array.isArray(node.outputs) || node.outputs.length !== task.outputs.length) {
+    throw err('EUNFINISHED', `task "${task.id}" has no complete output ledger`);
+  }
+  const files = [];
+  let total = 0;
+  for (const output of task.outputs) {
+    const record = outputRecord(node, output.path);
+    if (!record || record.path !== output.path) throw err('EUNFINISHED', `missing output record "${task.id}/${output.path}"`);
+    const buf = await readRegularFile(runDir, `tasks/${task.id}/${record.path}`, 'EHASH', limits.maxArtifactBytes);
+    if (buf.length !== record.bytes || sha256(buf) !== record.sha256) {
+      throw err('EHASH', `output hash or size changed: ${task.id}/${record.path}`);
+    }
+    total += buf.length;
+    files.push({ record, buf });
+  }
+  if (total > limits.maxTaskArtifactBytes) throw err('EACCEPT', `task "${task.id}" exceeds maxTaskArtifactBytes`);
+  return files;
+}
+
+export async function readTaskEvidence(runDir, taskId, hash) {
+  if (!ID_RE.test(taskId)) throw err('EHASH', `invalid evidence task id: ${taskId}`);
+  const evidence = await readRegularFile(runDir, `tasks/${taskId}/.sandbox_evidence.json`);
+  if (sha256(evidence) !== hash) throw err('EHASH', `sandbox evidence hash mismatch: tasks/${taskId}/.sandbox_evidence.json`);
+  return evidence;
+}
+
+function inheritanceContract(task) {
+  return JSON.stringify({
+    role: task.role, instruction: task.instruction, outputs: task.outputs, inputs: task.inputs,
+    dependsOn: [...task.dependsOn].sort(),
+    requireTest: Boolean(task.requireTest),
+    testCommand: task.testCommand && normalizeTestCommand(task.testCommand.command, task.testCommand.args),
+  });
+}
+
+export async function prepareInheritedState({
+  root, sourceRunDir, sourceRunId, sourcePlan, sourceState, plan, roles, limits, system, runId,
+}) {
+  const signature = { plan, roles: normalizeRoles(roles), limits, system: normalizeSystemPrompts(system) || {} };
+  const state = newRunState(signature, sha256(JSON.stringify(signature)), runId);
+  state.status = 'pending';
+  const snapshots = new Map();
+  if (!sourceState) return { state, snapshots };
+  assertStateShape(sourceState);
+  const oldTasks = new Map(sourcePlan.tasks.map((task) => [task.id, task]));
+  const tasks = new Map(plan.tasks.map((task) => [task.id, task]));
+  const visited = new Set();
+  const visit = async (task) => {
+    if (visited.has(task.id)) return;
+    visited.add(task.id);
+    for (const id of task.dependsOn) await visit(tasks.get(id));
+    if (task.dependsOn.some((id) => !snapshots.has(id))) return;
+    const oldTask = oldTasks.get(task.id);
+    const oldNode = sourceState.nodes[task.id];
+    if (!oldTask || oldNode?.status !== 'completed') return;
+    try {
+      if (inheritanceContract(oldTask) !== inheritanceContract(task)) return;
+      const inputDigest = await computeInputDigest(task, root, (input) =>
+        snapshots.get(input.task).files.find(({ record }) => record.path.toLowerCase() === input.path.toLowerCase())?.record.sha256,
+        limits.maxInputBytesPerCall);
+      if (inputDigest !== oldNode.inputDigest) return;
+      const files = await verifyTaskArtifacts(sourceRunDir, task, oldNode, limits);
+      const evidence = oldNode.sandboxEvidenceHash && await readTaskEvidence(sourceRunDir, task.id, oldNode.sandboxEvidenceHash);
+      if (!evidence && (requiresSandboxTest(task) || oldNode.verification || oldNode.sandboxStats ||
+          await fs.lstat(path.join(sourceRunDir, 'tasks', task.id, '.sandbox_evidence.json')).catch((e) => {
+            if (e.code !== 'ENOENT') throw e;
+            return null;
+          }))) return;
+      snapshots.set(task.id, { files, evidence });
+      Object.assign(state.nodes[task.id], {
+        status: 'completed', inheritedFrom: sourceRunId, inputDigest, outputs: files.map(({ record }) => record),
+        summary: oldNode.summary || '', endedAt: nowIso(),
+        ...(evidence && { sandboxEvidenceHash: oldNode.sandboxEvidenceHash, verification: oldNode.verification }),
+      });
+    } catch {
+      // Unverifiable old nodes and their dependents will run under the new plan.
+    }
+  };
+  for (const task of plan.tasks) await visit(task);
+  if (snapshots.size === plan.tasks.length) {
+    state.status = 'completed';
+    state.finishedAt = nowIso();
+  }
+  return { state, snapshots };
 }
 
 export async function runPlan(plan, options) {
   if (!isPlainObject(options)) throw err('EINVALIDOPTIONS', 'options must be an object');
   const { root, runDir, roles, generate, signal, onProgress, systemPrompts, sealOnly, runId,
-    repairNotes, repairId, humanGuidance, approveBlocked, executionId, requireState, sandboxRunner } = options;
+    repairNotes, repairId, humanGuidance, approveBlocked, executionId, requireState, sandboxRunner, providerTracksRequests } = options;
   const limits = normalizeLimits(options.limits);
   const normalizedRoles = normalizeRoles(roles);
   if (!normalizedRoles) throw err('EINVALIDROLES', 'options.roles must define all five fixed roles');
-  const thePlan = normalizePlan(plan, limits);
+  const thePlan = normalizePlan(plan, limits, { legacy: true });
   if (typeof generate !== 'function') throw err('EINVALIDOPTIONS', 'options.generate must be a function');
   if (sandboxRunner !== undefined && typeof sandboxRunner !== 'function') {
     throw err('EINVALIDOPTIONS', 'options.sandboxRunner must be a function');
@@ -1028,8 +1377,8 @@ export async function runPlan(plan, options) {
   const lockPath = path.join(runReal, 'lock');
   const releaseLock = await acquireExecutionLock(lockPath, runId ?? path.basename(runReal));
 
-  let tmpSeq = 0;
   let writeChain = Promise.resolve();
+  let runTimer, onExternalAbort;
   const activeControllers = new Set();
   const emit = (ev) => {
     if (typeof onProgress !== 'function') return;
@@ -1055,14 +1404,7 @@ export async function runPlan(plan, options) {
     if (existingRes.exists) {
       const existing = existingRes.data;
       assertStateShape(existing);
-      if (existing.fingerprint !== fingerprint) {
-        const { testTimeoutMs, ...legacyLimits } = limits;
-        if (testTimeoutMs !== DEFAULT_LIMITS.testTimeoutMs ||
-            existing.fingerprint !== sha256(JSON.stringify({ ...signature, limits: legacyLimits }))) {
-          throw err('EFINGERPRINT', 'state.json fingerprint does not match this plan/roles/limits/systemPrompts; use a fresh runDir instead of reusing this one');
-        }
-        fingerprint = existing.fingerprint;
-      }
+      fingerprint = stateFingerprint(existing, signature, fingerprint);
       if (existing.system !== undefined && JSON.stringify(existing.system) !== JSON.stringify(systems || {})) {
         throw err('EFINGERPRINT', 'state.json was created with different options.systemPrompts');
       }
@@ -1073,20 +1415,7 @@ export async function runPlan(plan, options) {
       ownsState = true;
     } else {
       if (repairId || requireState) throw err('ESTATE', 'state.json is missing; refusing to reset the resume ledger');
-      state = {
-        version: 1,
-        runId: randomUUID(),
-        fingerprint,
-        plan: thePlan,
-        roles: normalizedRoles,
-        limits,
-        system: systems || {},
-        createdAt: nowIso(),
-        updatedAt: nowIso(),
-        status: 'running',
-        nodes: {},
-        budget: { calls: 0, inputBytes: 0, outputTokensReserved: 0 },
-      };
+      state = newRunState(signature, fingerprint, runId);
       ownsState = true;
     }
     // Old sandbox runs keep their locked limits in the fingerprint and their
@@ -1098,16 +1427,7 @@ export async function runPlan(plan, options) {
     if (!terminalBudget && budgetLimits !== limits && !state.expandedBudget) delete state.budgetExhaustion;
     for (const t of thePlan.tasks) {
       if (!Object.prototype.hasOwnProperty.call(state.nodes, t.id)) {
-        state.nodes[t.id] = {
-          status: 'pending',
-          attempts: 0,
-          repairs: 0,
-          summary: '',
-          outputs: [],
-          calls: [],
-          startedAt: null,
-          endedAt: null,
-        };
+        state.nodes[t.id] = pendingNode();
       }
     }
     // keep only nodes that belong to this plan
@@ -1120,28 +1440,11 @@ export async function runPlan(plan, options) {
     for (const t of thePlan.tasks) {
       const n = state.nodes[t.id];
       if (n.status !== 'completed') continue;
-      let ok = n.outputs.length === t.outputs.length;
-      for (const rec of n.outputs) {
-        if (!ok) break;
-        const file = path.join(tasksRoot, t.id, rec.path);
-        try {
-          const buf = await fs.readFile(file);
-          if (sha256(buf) !== rec.sha256) ok = false;
-        } catch {
-          ok = false;
-        }
-      }
-      if (ok && n.sandboxEvidenceHash) {
-        try {
-          const evidencePath = path.join(tasksRoot, t.id, '.sandbox_evidence.json');
-          const real = await realFileInside(evidencePath, tasksRoot, 'EHASH', 'sandbox evidence');
-          ok = !(await fs.lstat(evidencePath)).isSymbolicLink() &&
-            sha256(await fs.readFile(real)) === n.sandboxEvidenceHash;
-        } catch {
-          ok = false;
-        }
-      }
-      if (!ok) {
+      try {
+        await verifyTaskArtifacts(runReal, t, n, limits);
+        if (n.sandboxEvidenceHash) await readTaskEvidence(runReal, t.id, n.sandboxEvidenceHash);
+        else if (requiresSandboxTest(t)) throw err('EHASH', 'missing sandbox test evidence');
+      } catch {
         n.status = 'pending';
         n.outputs = [];
         n.summary = '';
@@ -1150,26 +1453,16 @@ export async function runPlan(plan, options) {
     }
     // a completed node is only reusable while the inputs it was built from still hash the same,
     // workspace files included: a changed input is a fail-closed re-run, never a silent reuse
-    const inputFingerprint = async (task) => {
-      const entries = [];
-      try {
-        for (const inp of task.inputs) {
-          let real;
-          if (inp.from === 'workspace') {
-            real = await realFileInside(path.resolve(rootReal, inp.path), rootReal, 'EINPUTPATH', `workspace input "${inp.path}"`);
-          } else {
-            const dep = state.nodes[inp.task];
-            const rec = dep && Array.isArray(dep.outputs) ? dep.outputs.find((o) => o.path.toLowerCase() === inp.path.toLowerCase()) : null;
-            if (!rec) return null;
-            real = await realFileInside(path.join(tasksRoot, inp.task, rec.path), tasksRoot, 'EHASH', `artifact "${inp.task}/${inp.path}"`);
-          }
-          entries.push({ from: inp.from, task: inp.task || '', path: inp.path, sha256: sha256(await fs.readFile(real)) });
-        }
-      } catch {
-        return null;
-      }
-      return sha256(JSON.stringify(entries));
+    const readUpstream = async (inp) => {
+      const dep = state.nodes[inp.task];
+      const rec = dep?.status === 'completed' && outputRecord(dep, inp.path);
+      if (!rec) throw err('EDEP', `dependency "${inp.task}" has no completed output "${inp.path}"`, 'task');
+      const buf = await readRegularFile(runReal, `tasks/${inp.task}/${rec.path}`, 'EHASH', limits.maxArtifactBytes);
+      if (sha256(buf) !== rec.sha256) throw err('EHASH', `dependency artifact changed on disk: ${inp.task}/${rec.path}`, 'task');
+      return buf;
     };
+    const inputFingerprint = (task) => computeInputDigest(task, rootReal,
+      async (input) => sha256(await readUpstream(input)), limits.maxInputBytesPerCall).catch(() => null);
     for (const t of thePlan.tasks) {
       const n = state.nodes[t.id];
       if (n.status !== 'completed') continue;
@@ -1222,6 +1515,7 @@ export async function runPlan(plan, options) {
       n.endedAt = null;
       delete n.error;
       delete n.blockReason;
+      delete n.inheritedFrom;
     }
 
     saveState = () => {
@@ -1254,7 +1548,7 @@ export async function runPlan(plan, options) {
         }
       }
     };
-    const onExternalAbort = () => {
+    onExternalAbort = () => {
       externalAborted = true;
       if (!stopped) stopped = { code: 'ECANCEL', message: 'run cancelled by caller' };
       abortAll({ code: 'ECANCEL', message: 'run cancelled by caller' });
@@ -1267,7 +1561,7 @@ export async function runPlan(plan, options) {
 
     // the run deadline gets its own timer: waiting for the scheduler to wake up would let
     // one long call outlive runTimeoutMs, so an in-flight call is aborted at the deadline
-    const runTimer = setTimeout(() => {
+    runTimer = setTimeout(() => {
       if (state.status !== 'running' || stopped) return;
       stopped = { code: 'ETIMEOUT_RUN', message: `run exceeded runTimeoutMs ${limits.runTimeoutMs}` };
       abortAll({ code: 'ETIMEOUT_RUN', message: stopped.message });
@@ -1275,7 +1569,7 @@ export async function runPlan(plan, options) {
     }, limits.runTimeoutMs);
     if (typeof runTimer.unref === 'function') runTimer.unref();
 
-    const reserveCall = (bytes) => {
+    const reserveCall = (bytes, maxTokens) => {
       if (terminalBudget) throw err(terminalBudget, 'Total run budget is exhausted; only verified checkpoint sealing is available', 'run');
       if (isTotalBudgetError(stopped?.code)) throw err(stopped.code, stopped.message, 'run');
       if (bytes > limits.maxInputBytesPerCall) {
@@ -1285,14 +1579,19 @@ export async function runPlan(plan, options) {
         throw err('EMAXCALLS', `run would exceed maxCalls ${budgetLimits.maxCalls}`, 'run');
       }
       if (state.budget.inputBytes + bytes > budgetLimits.maxTotalInputBytes) {
-        throw err('EINPUTTOTAL', `run would exceed maxTotalInputBytes ${budgetLimits.maxTotalInputBytes}`, 'run');
+        const remaining = budgetLimits.maxTotalInputBytes - state.budget.inputBytes;
+        if (remaining <= 0) throw err('EINPUTTOTAL', 'Total run input budget is exhausted', 'run');
+        throw err('EINPUTREMAINING', `Request needs ${bytes} input bytes, with ${remaining} bytes remaining in the run`, 'call');
       }
-      if (state.budget.outputTokensReserved + limits.maxOutputTokensPerCall > budgetLimits.maxTotalReservedOutputTokens) {
-        throw err('EOUTPUTTOTAL', `run would exceed maxTotalReservedOutputTokens ${budgetLimits.maxTotalReservedOutputTokens}`, 'run');
+      const tokensLeft = budgetLimits.maxTotalReservedOutputTokens - state.budget.outputTokensReserved;
+      if (tokensLeft <= 0) throw err('EOUTPUTTOTAL', 'Total run output budget is exhausted', 'run');
+      if (maxTokens > tokensLeft) throw err('EOUTPUTREMAINING', `Request reserves ${maxTokens} output tokens, with ${tokensLeft} remaining in the run`, 'call');
+      if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > limits.maxOutputTokensPerCall) {
+        throw err('EINVALIDOPTIONS', 'invalid request output token reservation');
       }
       state.budget.calls += 1;
       state.budget.inputBytes += bytes;
-      state.budget.outputTokensReserved += limits.maxOutputTokensPerCall;
+      state.budget.outputTokensReserved += maxTokens;
     };
 
     const buildInputs = async (task) => {
@@ -1300,42 +1599,23 @@ export async function runPlan(plan, options) {
       const digestEntries = [];
       for (const inp of task.inputs) {
         if (inp.from === 'workspace') {
-          const target = path.resolve(rootReal, inp.path);
-          if (!inside(rootReal, target)) throw err('EINPUTPATH', `workspace input "${inp.path}" escapes root`, 'task');
-          let real;
-          try {
-            real = await fs.realpath(target);
-          } catch {
-            throw err('EINPUTMISSING', `workspace input not found: ${inp.path}`, 'task');
-          }
-          if (!inside(rootReal, real)) throw err('EINPUTPATH', `workspace input "${inp.path}" resolves outside root`, 'task');
-          const st = await fs.stat(real);
-          if (!st.isFile()) throw err('EINPUTPATH', `workspace input is not a file: ${inp.path}`, 'task');
-          if (st.size > limits.maxInputBytesPerCall) throw err('EINPUTTOOBIG', `workspace input ${inp.path} is ${st.size} bytes`, 'task');
-          const buf = await fs.readFile(real);
+          const buf = await readWorkspaceInput(rootReal, inp, limits.maxInputBytesPerCall);
           parts.push({ label: `workspace:${inp.path}`, text: buf.toString('utf8'), bytes: buf });
-          digestEntries.push({ from: inp.from, task: '', path: inp.path, sha256: sha256(buf) });
+          digestEntries.push(inputHashEntry(inp, sha256(buf)));
         } else {
-          const dep = nodeOf(inp.task);
-          if (!dep || dep.status !== 'completed') throw err('EDEP', `dependency "${inp.task}" is not completed`, 'task');
-          const rec = dep.outputs.find((o) => o.path.toLowerCase() === inp.path.toLowerCase());
-          if (!rec) throw err('EDEP', `dependency "${inp.task}" has no output "${inp.path}"`, 'task');
-          const file = await realFileInside(path.join(tasksRoot, inp.task, rec.path), tasksRoot, 'EHASH', `dependency artifact "${inp.task}/${rec.path}"`);
-          const buf = await fs.readFile(file);
-          const actualHash = sha256(buf);
-          if (actualHash !== rec.sha256) throw err('EHASH', `dependency artifact changed on disk: ${inp.task}/${rec.path}`, 'task');
+          const buf = await readUpstream(inp);
           parts.push({ label: `task:${inp.task}:${inp.path}`, text: buf.toString('utf8'), bytes: buf });
-          digestEntries.push({ from: inp.from, task: inp.task, path: inp.path, sha256: actualHash });
+          digestEntries.push(inputHashEntry(inp, sha256(buf)));
         }
       }
-      return { parts, inputDigest: sha256(JSON.stringify(digestEntries)) };
+      return { parts, inputDigest: hashInputs(digestEntries) };
     };
 
     const getRepairFeedback = (id) => normalizedRepairs && Object.hasOwn(normalizedRepairs, id)
       ? normalizedRepairs[id] : undefined;
-    const buildPrompt = (task, parts) => buildTaskPrompt(thePlan.name, task, parts, getRepairFeedback(task.id));
+    const buildPrompt = (task, parts) => buildTaskPrompt(thePlan.name, task, parts, getRepairFeedback(task.id), getHumanGuidance(task.id));
 
-    const callModel = async (task, system, prompt, attempt) => {
+    const callModel = async (task, system, prompt, onRequest) => {
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw err('ETIMEOUT_RUN', `run exceeded runTimeoutMs ${limits.runTimeoutMs}`);
       // whichever limit comes first wins, and the reason is reported honestly
@@ -1370,17 +1650,26 @@ export async function runPlan(plan, options) {
       });
       aborted.catch(() => undefined);
       try {
-        const call = Promise.resolve().then(() =>
-          generate({
+        const call = Promise.resolve().then(async () => {
+          const maxTokens = Math.max(1, Math.min(limits.maxOutputTokensPerCall,
+            budgetLimits.maxTotalReservedOutputTokens - state.budget.outputTokensReserved));
+          const beforeRequest = (tokens) => {
+            controller.signal.throwIfAborted();
+            return onRequest(tokens);
+          };
+          if (!providerTracksRequests) await beforeRequest(maxTokens);
+          controller.signal.throwIfAborted();
+          return generate({
             role: task.role,
             provider: normalizedRoles[task.role].provider,
             model: normalizedRoles[task.role].model,
             system,
             prompt,
-            maxTokens: limits.maxOutputTokensPerCall,
+            maxTokens,
             signal: controller.signal,
-          }),
-        );
+            ...(providerTracksRequests && { beforeRequest }),
+          });
+        });
         return await Promise.race([call, aborted]);
       } catch (e) {
         if (abortReason) throw err(abortReason.code, abortReason.message);
@@ -1447,35 +1736,29 @@ export async function runPlan(plan, options) {
             }
             const system = systems && systems[subTask.role] ? systems[subTask.role] : ROLE_SYSTEM[subTask.role];
             const bytes = Buffer.byteLength(system, 'utf8') + Buffer.byteLength(prompt, 'utf8');
-            reserveCall(bytes); // throws before any counter changes
-            node.attempts += 1;
-            const attempt = node.attempts;
-            await saveState(); // calls/bytes/reservation/attempt persisted before generate
-            if (stopped || signal?.aborted) {
-              throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled before model invocation');
-            }
-            emit({ type: 'call-start', taskId: task.id, attempt, bytes, step: stepTag });
-            const raw = await callModel(subTask, system, prompt, attempt);
-            const text = raw && typeof raw.text === 'string' ? raw.text : '';
-            const taskDir = await ensureDirChain(path.join(tasksRoot, task.id), tasksRoot, 'ERUNDIR');
-            await fs.writeFile(path.join(taskDir, `raw-${attempt}.txt`), text);
-            if (!Array.isArray(node.calls)) node.calls = [];
-            const finishReason = raw && typeof raw.finishReason === 'string' ? raw.finishReason : null;
-            node.calls.push({
-              attempt,
-              role: subTask.role,
-              provider: normalizedRoles[subTask.role].provider,
-              model: normalizedRoles[subTask.role].model,
-              at: nowIso(),
-              inputBytes: bytes,
-              maxTokens: limits.maxOutputTokensPerCall,
-              finishReason,
-              usage: persistableUsage(raw && raw.usage),
+            const raw = await callModel(subTask, system, prompt, async (maxTokens) => {
+              if (stopped || signal?.aborted) throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled before request');
+              reserveCall(bytes, maxTokens);
+              const attempt = ++node.attempts;
+              const record = {
+                attempt, role: subTask.role, ...normalizedRoles[subTask.role], at: nowIso(),
+                inputBytes: bytes, maxTokens,
+              };
+              (node.calls ??= []).push(record);
+              await saveState();
+              emit({ type: 'call-start', taskId: task.id, attempt, bytes, step: stepTag });
+              return (outcome) => Object.assign(record, outcome);
             });
+            const text = raw && typeof raw.text === 'string' ? raw.text : '';
+            const responseDir = await ensureDirChain(path.join(runReal, 'responses', task.id), runReal, 'ERUNDIR');
+            await atomicWriteFile(path.join(responseDir, `raw-${node.attempts}.txt`), text);
+            const finishReason = raw && typeof raw.finishReason === 'string' ? raw.finishReason : null;
+            const record = node.calls.at(-1);
+            Object.assign(record, { finishReason, usage: persistableUsage(raw && raw.usage) });
             if (finishReason === 'length') {
               throw err(
                 'ETRUNCATED',
-                `model output truncated at maxOutputTokensPerCall (${limits.maxOutputTokensPerCall}); split this task into smaller nodes instead of retrying`
+                `model output truncated at max_tokens (${record.maxTokens}); split this task into smaller nodes instead of retrying`
               );
             }
             let parsed = null;
@@ -1506,7 +1789,7 @@ export async function runPlan(plan, options) {
 
         // Auto per-file fan-out inside Stage 2 when a code task declares > 2 files,
         // with per-file disk checkpoints so resume reuses already-accepted files.
-        if (!sandboxRunner && (task.requireTest || task.testCommand || task.outputs.some((output) => output.fromScratch !== undefined))) {
+        if (!sandboxRunner && requiresSandboxTest(task)) {
           throw err('ESANDBOXENV', 'This task requires the sandbox test runner');
         }
         if (task.role === 'code' && sandboxRunner) {
@@ -1520,7 +1803,7 @@ export async function runPlan(plan, options) {
             const route = normalizedRoles[task.role];
             const parsed = await sandboxRunner({
               task, planName: thePlan.name, rootReal, runDir: runReal, parts, baseTexts, limits, inputDigest,
-              getBudget: () => ({ ...state.budget }), sealOnly: terminalBudget,
+              getBudget: () => ({ ...state.budget }), budgetLimits, sealOnly: terminalBudget,
               isResume: resumed, reuseSandbox: resumed, inputsChanged,
               retryBlocked: approveBlocked === true || Boolean(getHumanGuidance(task.id)),
               repairFeedback,
@@ -1530,7 +1813,7 @@ export async function runPlan(plan, options) {
               onStep: async (step) => {
                 if (controller.signal.aborted) throw controller.signal.reason;
                 if (step.type === 'call-start') {
-                  reserveCall(step.inputBytes);
+                  reserveCall(step.inputBytes, step.maxTokens);
                   node.inputDigest = inputDigest;
                   node.attempts += 1;
                   await saveState();
@@ -1670,7 +1953,9 @@ export async function runPlan(plan, options) {
         return;
       } catch (e) {
         const code = typeof e.code === 'string' && e.code ? e.code : 'EUNKNOWN';
-        node.status = code === 'ECANCEL' ? 'cancelled' : code === 'EPAUSED' ? 'paused' : isTotalBudgetError(code) ? 'blocked' : 'failed';
+        node.status = code === 'ECANCEL' ? 'cancelled'
+          : ['EPAUSED', 'EINPUTREMAINING', 'EOUTPUTREMAINING'].includes(code) ? 'paused'
+            : isTotalBudgetError(code) ? 'blocked' : 'failed';
         node.error = { code, message: String(e.message || e) };
         if (e.diagnostics && isPlainObject(e.diagnostics)) {
           node.diagnostics = e.diagnostics;
@@ -1789,6 +2074,7 @@ export async function runPlan(plan, options) {
         if (n.error) item.error = { code: n.error.code, message: truncate(n.error.message, 200) };
         if (n.blockReason) item.blockReason = n.blockReason;
         if (n.verification) item.verification = n.verification;
+        if (n.inheritedFrom) item.inheritedFrom = n.inheritedFrom;
         return item;
       }),
       usage: {
@@ -1829,6 +2115,8 @@ export async function runPlan(plan, options) {
     }
     throw e;
   } finally {
+    clearTimeout(runTimer);
+    if (onExternalAbort) signal?.removeEventListener('abort', onExternalAbort);
     await releaseLock();
   }
 }

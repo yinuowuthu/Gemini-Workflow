@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Offline unit tests for PreToolUse hard permission guard (formation_guard.py)."""
+"""Offline unit tests for the Formation PreToolUse hook."""
 
 import hashlib
 import json
@@ -22,7 +22,7 @@ def run_guard(payload: dict, use_mjs: bool = True) -> dict:
     cmd = ["node", str(GUARD_MJS)] if use_mjs else [sys.executable, str(GUARD_PY)]
     proc = subprocess.run(
         cmd,
-        input=json.dumps(payload, ensure_ascii=False),
+        input=json.dumps({"modelName": "gemini-4-neon", **payload}, ensure_ascii=False),
         text=True,
         capture_output=True,
         encoding="utf-8",
@@ -93,7 +93,7 @@ def setup_run(root: Path, stage: str = "PLANNED", with_valid_gate: bool = False)
 
 
 class TestFormationGuard(unittest.TestCase):
-    def test_inactive_workspace_allows_everything(self):
+    def test_inactive_workspace_allows_recognized_model_to_write(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             res = run_guard({
@@ -194,6 +194,76 @@ class TestFormationGuard(unittest.TestCase):
             }
             self.assertEqual(run_guard(payload_ok, use_mjs=False)["decision"], "allow")
             self.assertEqual(run_guard(payload_deny, use_mjs=False)["decision"], "deny")
+            payload_ok["modelName"] = "auto"
+            self.assertEqual(run_guard(payload_ok, use_mjs=False)["decision"], "deny")
+
+    def test_commands_share_stage_write_permissions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "_work").mkdir()
+            (root / "_work" / "render.py").write_text(
+                "from pathlib import Path\nPath('reports/final.md').write_text('sample')\n",
+                encoding="utf-8",
+            )
+            cmds = [
+                ("echo draft >reports/final.md", "allow"),
+                ('Set-Content -LiteralPath "reports/final.md" -Value draft', "allow"),
+                ('echo draft | Out-File -FilePath "reports/final.md"', "allow"),
+                ('python -c "open(\'reports/final.md\', \'w\')"', "allow"),
+                ("python _work/render.py", "allow"),
+                ("python renderer.py --output reports/final.md", "allow"),
+                ("[IO.File]::WriteAllText('reports/final.md', 'draft')", "allow"),
+                ("git apply _work/sample.patch", "deny"),
+                ("Add-Content -Path src/app.py -Value draft", "deny"),
+                ("python renderer.py --out _work/page.png --output reports/other.md", "deny"),
+                ("Set-Content -Path $unknown -Value draft", "deny"),
+            ]
+            for stage in ["PLANNED", "EXECUTED", "REVIEW_BLOCKED", "REVIEW_PASSED"]:
+                setup_run(root, stage=stage, with_valid_gate=stage == "REVIEW_PASSED")
+                for command, reviewed in cmds:
+                    with self.subTest(stage=stage, command=command):
+                        self.assertEqual(self.run_command(root, command)["decision"],
+                                         reviewed if stage == "REVIEW_PASSED" else "deny")
+
+    def test_read_only_commands_and_work_output_are_allowed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "_work").mkdir()
+            (root / "_work" / "checker.py").write_text(
+                "from pathlib import Path\nPath('input.txt').read_text()\n", encoding="utf-8",
+            )
+            for stage in ["PLANNED", "REVIEW_PASSED"]:
+                setup_run(root, stage=stage, with_valid_gate=stage == "REVIEW_PASSED")
+                for command in [
+                    "rg -o text reports/final.md",
+                    "git apply --check _work/sample.patch",
+                    "python _work/checker.py",
+                    "python lint_docx.py reports/final.docx",
+                    "python docx_render.py reports/final.docx --out-dir _work/pages",
+                    "Get-Content reports/final.md | Out-File -FilePath _work/check.txt",
+                    "Get-Content reports/final.md 2>&1",
+                    "cd _work; echo ok > check.txt",
+                ]:
+                    with self.subTest(stage=stage, command=command):
+                        self.assertEqual(self.run_command(root, command)["decision"], "allow")
+                self.assertEqual(self.run_command(root, "echo ok > check.txt", Cwd=str(root / "_work"))["decision"], "allow")
+
+    def test_command_gate_detects_tampered_review_artifacts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = setup_run(root, stage="REVIEW_PASSED", with_valid_gate=True)
+            command = 'echo validated > reports/final.md'
+            self.assertEqual(self.run_command(root, command)["decision"], "allow")
+            (run_dir / "tasks" / "impl" / "a.py").write_text("changed", encoding="utf-8")
+            self.assertEqual(self.run_command(root, command)["decision"], "deny")
+            self.assertEqual(self.run_command(root, "echo scratch > _work/check.txt")["decision"], "allow")
+
+    @staticmethod
+    def run_command(root, command, **kwargs):
+        return run_guard({
+            "cwd": str(root), "workspacePaths": [str(root)],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": command, **kwargs}},
+        })
 
 
 if __name__ == "__main__":

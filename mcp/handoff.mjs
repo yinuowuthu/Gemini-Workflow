@@ -81,8 +81,10 @@ export function packHandoffBundle(payload) {
     manifest: payload.manifest,
     state: payload.state ?? null,
     reviewGate: payload.reviewGate ?? null,
+    ...(typeof payload.reviewGateRaw === 'string' && { reviewGateRaw: payload.reviewGateRaw }),
     taskFiles: Array.isArray(payload.taskFiles) ? payload.taskFiles : [],
     sandboxFiles: Array.isArray(payload.sandboxFiles) ? payload.sandboxFiles : [],
+    ...(Array.isArray(payload.presentationFiles) && { presentationFiles: payload.presentationFiles }),
     workspaceInputs: Array.isArray(payload.workspaceInputs) ? payload.workspaceInputs : [],
   };
   const canonical = JSON.stringify(body);
@@ -104,6 +106,9 @@ function validateFileEntries(list, label) {
     const rel = normalizeRelPath(item.path, `${label} path`);
     const key = rel.toLowerCase();
     if (seen.has(key)) throw new Error(`Duplicate path in ${label}: ${rel}`);
+    if ([...seen].some((other) => key.startsWith(other + '/') || other.startsWith(key + '/'))) {
+      throw new Error(`File/directory conflict in ${label}: ${rel}`);
+    }
     seen.add(key);
     if (typeof item.data !== 'string' || typeof item.sha256 !== 'string') {
       throw new Error(`Malformed file payload in ${label}: ${rel}`);
@@ -139,6 +144,10 @@ export function unpackHandoffBundle(gzBuffer) {
   if (!body.plan || typeof body.plan !== 'object' || !body.manifest || typeof body.manifest !== 'object') {
     throw new Error('Handoff bundle is missing plan or manifest');
   }
+  if (body.reviewGateRaw !== undefined &&
+      (typeof body.reviewGateRaw !== 'string' || JSON.stringify(JSON.parse(body.reviewGateRaw)) !== JSON.stringify(body.reviewGate))) {
+    throw new Error('Handoff review gate does not match its serialized record');
+  }
   return {
     version: body.version,
     bundleSha256,
@@ -147,8 +156,10 @@ export function unpackHandoffBundle(gzBuffer) {
     manifest: body.manifest,
     state: body.state || null,
     reviewGate: body.reviewGate || null,
+    reviewGateRaw: body.reviewGateRaw,
     taskFiles: validateFileEntries(body.taskFiles || [], 'taskFiles'),
     sandboxFiles: validateFileEntries(body.sandboxFiles || [], 'sandboxFiles'),
+    presentationFiles: body.presentationFiles === undefined ? undefined : validateFileEntries(body.presentationFiles, 'presentationFiles'),
     workspaceInputs: validateFileEntries(body.workspaceInputs || [], 'workspaceInputs'),
   };
 }

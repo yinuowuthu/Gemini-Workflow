@@ -23,11 +23,11 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
   用户确认后，主会话调用 formation_plan_lock
     -> plan.name 必须使用清晰可读的中文任务名（如“商飞1124报告修订与排队建模”），禁止仅用英文缩写或代号
     -> 严格校验 JSON DAG 计划 + 输入/输出白名单 + 报告路径白名单
-    -> 按预算拆粒度：节点 <= 12，单次输入 <= 384 KB，总输入 <= 256 MB，单产物 <= 128 KB；code 节点走独立沙箱 5 工具自修循环（单节点默认 50 轮温和暂停可续跑、整轮最多 1000 次调用、60 分钟超时）
-       （锁计划时自动预检工作区输入文件大小；大文档先用 docx_index.py 转薄索引或切片，严禁整份塞进 inputs）
+    -> 按预算拆分：节点 ≤ 12，单次输入 ≤ 384 KiB，总输入 ≤ 256 MiB，单产物 ≤ 128 KiB，单节点全部产物合计 ≤ 256 KiB。code 沙箱每段最多 50 轮，整轮默认最多 1000 次调用、60 分钟。
+       锁计划时预检工作区输入，并估算非沙箱节点内联的上游产物大小。大文档可先用 docx_index.py 转成索引或切片。
     -> 职责解耦与防连坐：Stage 2 专注代码、数据计算、绘图脚本与 Word 排版脚本，正式中文报告正文默认留到 Stage 4 由 Gemini 撰写；若确需 Stage 2 产初稿，严禁把 `code` 排版脚本挂在 `write` 节点下游（脚本应通过 CLI 参数读取文本），防止改两行文字导致下游代码节点连坐重跑
     -> 写入 .formation/runs/<runId>/plan.json 与 .formation/active_run.json (stage=PLANNED)
-    -> PreToolUse 钩子立即激活：锁定业务源码与最终报告路径，禁止越权写入
+    -> PreToolUse 钩子立即锁定业务源码与最终报告路径。文件工具与可识别的命令行写入都按当前阶段和目标路径校验。只读命令及 _work/ 下的过程文件按原有权限执行。
     -> 【强制锁完即停】：锁完计划后默认必须停手，不自行调 formation_run / formation_review，也不再派任何子代理；
        提示用户直接在 Formation Console 运行看板点按钮推进 Stage 2 与 Stage 3（0 消耗对话模型额度）
           │
@@ -43,11 +43,11 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
 [Stage 3: 独立 Review 与自动修复闭环（含实时进度条与零 Token 预检）]
   0) 若 Stage 2 产出了 Visio JSON / 绘图脚本需要渲染成 PNG 审图：
      在面板点击「导出到 _work/preview」后渲染 PNG 再传入审图
-  1) 在面板点击「触发独立 Review」（日常默认 medium，终审/复杂复算可选 high / max）
+  1) 在面板点击「触发独立 Review」。默认采用审查渠道配置的思考强度，可在面板临时调整。用 Codex CLI 审图时，在「审查附图」逐行填写工作区相对路径，自动复审沿用这些路径，也可在面板更新。
     -> 服务端自动对隔离区中文文稿跑零 token 硬红线预检并打包完整 review_bundle/（禁止主会话用命令行直接访问 .formation/）
     -> 默认路由本机官方 OpenAI Codex CLI (`codex.cmd exec -s read-only -m gpt-6.2-sol --json`)，看板实时显示已耗时与读取动态
     -> 输出结构化 JSON：{ verdict: "PASS" | "BLOCK", blocking_issues（含 taskIds / kind）, non_blocking, evidence, summary }
-    -> 若 BLOCK：保持闸门关闭，面板主按钮切换为「自动修复并复审」，自动按 taskIds/文件归属拆单并接续沙箱成果增量修复、刷新上游输入后自动复审（每 run 最多 3 次修复）
+    -> 若 BLOCK：保持闸门关闭。可路由到节点的阻断项支持「自动修复并复审」（每 run 最多 3 次修复），计划级阻断项交回 Stage 1 确认。节点暂停、失败或阻断时，也可点「复制排错提示词」，粘贴回主对话定位原因。
     -> 若 PASS 且产物哈希与 state.json 完全一致：写入 review_gate.json，stage=REVIEW_PASSED
           │
           ▼
@@ -68,20 +68,22 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
 
 ## MCP 工具速查
 
-- `formation_plan_lock({ workspaceRoot, userGoal, plan, allowedReportOutputs?, allowedApplyTargets?, specPath? })`
-  - 校验并锁定计划，返回 `runId`、`planHash` 与隔离目录路径；务必传入 `userGoal`（用户初始需求原文），Stage 3 独立审查会直接对照 `USER_GOAL` 核验产出是否对齐初始要求。
+- `formation_plan_lock({ workspaceRoot, userGoal, plan, allowedReportOutputs?, allowedApplyTargets?, specPath?, inheritFromRunId? })`
+  - 锁计划时必填非空的 `userGoal`。最多 6000 字符，更长的需求请在 `userGoal` 概述，完整规格写入 `specPath`。既有运行可以按原锁定内容继续。API Review 整包上限为 256 KiB，包含目标、规格、计划、产物和测试证据。
+  - 局部修改计划并复用已完成产物时，必须在新计划传入同一工作区的 `inheritFromRunId`。返回的 `inheritedTasks` 已通过契约、依赖、输入指纹、产物与证据校验，面板显示「已继承」。回面板跑完 `pendingTasks`，再把全部产物提交 Stage 3 独立 Review。**严禁主对话为了节省 token 绕过 Stage 2/3 自行拼装交付。**
   - `plan` 结构：`{ version: 1, name, tasks: [{ id, role: "code"|"write"|"research"|"figure"|"review", instruction, dependsOn?, inputs?: [{ from: "workspace"|"task", path, task? }], outputs: [{ path, format?: "text"|"json"|"python"|"svg", mustContain?: [...] }] }] }`
   - `plan` 中禁止出现 `provider`、`model`、`script`、`limits` 等字段（服务端直接拒绝）。
   - **节点拆分与路径对齐原则（防 50 轮超载）**：
     - 改代码（写脚本+单测）与跑全量仿真/产出多份数据表应拆为串联节点，单节点职责单一、声明产物尽量 ≤ 4 个核心文件；
     - 尽量保持输入路径与声明输出路径目录结构对齐，减少执行模型开局手工拼装目录树的无效轮次；
-    - 需交付 Python 生成的 CSV/JSON/MD 等数据时，在节点指令中明确提示先输出到 `.sandbox-tests/` 再调用 `promote_artifact` 直接提交，避免打印 stdout 手抄。
+    - Stage 2 仅交付 UTF-8 文本。Word、图片、压缩包等二进制成品请改为交付生成脚本（如 `.py`），在 Stage 4 本机渲染。
+    - `requireTest`、`testCommand` 和 `fromScratch` 需要已启用沙箱的 OpenAI 兼容 `code` 渠道。Python 统一通过 `os.environ["FORMATION_TEST_OUTPUT_DIR"]` 获取测试输出目录。必测节点的脚本生成文件逐项声明 `outputs[].fromScratch`，相对于该目录，由宿主从同一个通过的批次采集。非必测节点可用 `promote_artifact` 提交生成的文本。
 - `formation_run({ workspaceRoot, runId })`
   - 执行已锁定的 DAG 任务图，返回精简摘要（<= 2000 字符）、节点状态与隔离区产物路径。
 - `formation_resume({ workspaceRoot, runId, guidance? })`
   - 校验 `plan + roles + limits` 指纹和已完成节点产物哈希，跳过未变化节点继续执行，不清零预算；可选传入 `guidance`（字符串或 `taskId -> string`）作为人工纠偏意见注入续跑，不消耗 `reviewRepairs` 次数。
 - `formation_review({ workspaceRoot, runId, focus?, images?, reasoningEffort? })`
-  - 启动本机官方 OpenAI Codex CLI 只读沙箱（`gpt-6.2-sol`，日常默认 `reasoningEffort: "high"`，终审可传 `"max"`）审查该 `runId` 的所有产物，写入 `review_gate.json`。
+  - 按配置的渠道审查全部产物及经哈希校验的沙箱测试证据，写入 `review_gate.json`。默认渠道为本机 Codex CLI 只读沙箱。省略 `reasoningEffort` 时沿用渠道配置，`images` 仅用于 Codex CLI。
 - `formation_status({ workspaceRoot, runId? })`
   - 查询当前激活或指定 `runId` 的阶段、预算、节点状态与闸门状态。
 - `formation_apply({ workspaceRoot, runId, mappings: [{ taskId, outputPath, targetPath }], dryRun? })`

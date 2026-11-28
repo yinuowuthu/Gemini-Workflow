@@ -119,6 +119,7 @@ export async function callOpenAICompatible({
   apiKey,
   baseUrl = 'https://llmapi.paratera.com/v1',
   fetchImpl = globalThis.fetch,
+  beforeRequest,
   _downgraded = false,
 }) {
   if (!apiKey || apiKey === '${PARATERA_API_KEY}') {
@@ -156,6 +157,9 @@ export async function callOpenAICompatible({
   let rawBody = '';
   const maxAttempts = 3; // up to 2 retries on transient 429/502/503/504
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    signal?.throwIfAborted();
+    const record = await beforeRequest?.(maxTokens);
+    signal?.throwIfAborted();
     try {
       res = await fetchImpl(url, {
         method: 'POST',
@@ -165,7 +169,10 @@ export async function callOpenAICompatible({
         },
         body: reqBody,
         signal,
+        redirect: 'error',
       });
+      record?.({ httpStatus: res.status });
+      rawBody = await res.text();
     } catch (e) {
       if (signal?.aborted || e?.name === 'AbortError') {
         throw providerErr('ETIMEOUT', `${channelId} request aborted or timed out: ${e.message}`);
@@ -173,7 +180,6 @@ export async function callOpenAICompatible({
       throw providerErr('ETRANSPORT', `${channelId} network error: ${e.message}`);
     }
 
-    rawBody = await res.text();
     if (res.ok) break;
 
     const isPermanentQuota =
@@ -218,6 +224,7 @@ export async function callOpenAICompatible({
         apiKey,
         baseUrl,
         fetchImpl,
+        beforeRequest,
         _downgraded: true,
       });
     }
@@ -696,7 +703,7 @@ export function createGenerate({
   fetchImpl = globalThis.fetch,
   codexImpl = callCodexCli,
 }) {
-  return async function generate({ role, provider, model, system, prompt, maxTokens, signal }) {
+  return async function generate({ role, provider, model, system, prompt, maxTokens, signal, beforeRequest }) {
     const activeSettings = settings || (await loadSettings(env));
     const routes = buildRoleRoutes(activeSettings);
     const expected = routes[role];
@@ -727,10 +734,13 @@ export function createGenerate({
         apiKey: key,
         baseUrl: channelCfg.baseUrl,
         fetchImpl,
+        beforeRequest,
       });
     }
 
     if (channelCfg.type === 'openai-codex-cli') {
+      await beforeRequest?.(maxTokens);
+      signal?.throwIfAborted();
       return codexImpl({
         model,
         system,
