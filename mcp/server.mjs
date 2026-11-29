@@ -175,11 +175,12 @@ const PRECHECK_DEFENSIVE_RE =
   /不能证明|不足以说明|不代表|不等于|不意味着|不能确认|不保证|不能承诺|尚不能|无法证明|更准确地说|需要注意的是|尚待|仍需|暂定|仅作为|仅用于|只能说明|在一定程度上/;
 const PRECHECK_UNNUMBERED_RE = /见下图|见上图|如下图所示|如图所示|见下表|如表所示|见下式|见上式|如下式所示/;
 
-const PRECHECK_PIPELINE_TRACE_RE = /verified via (?:Crossref|OpenAlex|arXiv)|经(?:在线|联网)核验|通过\s*(?:Crossref|OpenAlex|arXiv)[^，。；\n]{0,16}核验|表宽含列间距[^）)\n]{0,40}不超过[^）)\n]{0,20}上限|scout_brief_[A-Za-z0-9_-]+|lit_corpus\.bib/i;
+const PRECHECK_PIPELINE_TRACE_RE = /verified\s+via\s+(?:Crossref|OpenAlex|arXiv)\b|经(?:在线|联网)核验|通过\s*(?:Crossref|OpenAlex|arXiv)\b[^，。；\n]{0,16}核验|表宽含列间距[^）)\n]{0,40}不超过[^）)\n]{0,20}上限|scout_brief_[A-Za-z0-9_-]+|lit_corpus\.bib/i;
 
 function precheckChineseText(label, content) {
   const hits = [];
   const hasChinese = /[\u4e00-\u9fff]/.test(content);
+  const isBib = /\.bib$/i.test(label);
   const lines = content.split(/\r?\n/);
   let inFence = false;
   for (let i = 0; i < lines.length && hits.length < 15; i++) {
@@ -189,10 +190,11 @@ function precheckChineseText(label, content) {
       continue;
     }
     if (inFence) continue;
-    const cleaned = raw.replace(/`[^`]*`/g, '');
-    const m0 = cleaned.match(PRECHECK_PIPELINE_TRACE_RE);
+    if (isBib && raw.trimStart().startsWith('%')) continue;
+    const m0 = raw.match(PRECHECK_PIPELINE_TRACE_RE);
     if (m0) hits.push(`${label}:L${i + 1} 流水线痕迹 "${m0[0]}"`);
     if (!hasChinese) continue;
+    const cleaned = raw.replace(/`[^`]*`/g, '');
     const m1 = cleaned.match(PRECHECK_DASH_RE);
     if (m1) hits.push(`${label}:L${i + 1} 破折号 "${m1[0]}"`);
     const m2 = cleaned.match(PRECHECK_DEFENSIVE_RE);
@@ -2169,7 +2171,7 @@ export function createFormationService({
         return makeFallback(`"${patch.taskId}/${rel}" 格式/语法校验未通过：${e.message}`, [patch]);
       }
 
-      if (/\.(md|txt|tex|rst)$/i.test(rel)) {
+      if (/\.(md|txt|tex|rst|bib)$/i.test(rel)) {
         const beforeHits = new Set(precheckChineseText(`${patch.taskId}/${rel}`, origText));
         const afterHits = precheckChineseText(`${patch.taskId}/${rel}`, updatedText);
         const newRedlines = afterHits.filter((h) => !beforeHits.has(h));

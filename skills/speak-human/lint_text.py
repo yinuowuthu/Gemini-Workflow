@@ -46,7 +46,7 @@ DEFENSIVE_RE = re.compile("|".join(re.escape(t) for t in DEFENSIVE_TERMS))
 
 UNNUMBERED_REF_RE = re.compile(r"见下图|见上图|如下图所示|如图所示|见下表|如表所示|见下式|见上式|如下式所示")
 PIPELINE_TRACE_RE = re.compile(
-    r"verified via (?:Crossref|OpenAlex|arXiv)|经(?:在线|联网)核验|通过\s*(?:Crossref|OpenAlex|arXiv)[^，。；\n]{0,16}核验"
+    r"verified\s+via\s+(?:Crossref|OpenAlex|arXiv)\b|经(?:在线|联网)核验|通过\s*(?:Crossref|OpenAlex|arXiv)\b[^，。；\n]{0,16}核验"
     r"|表宽含列间距[^）)\n]{0,40}不超过[^）)\n]{0,20}上限|scout_brief_[A-Za-z0-9_-]+|lit_corpus\.bib",
     re.IGNORECASE,
 )
@@ -58,9 +58,9 @@ AI_COINED_RE = re.compile(r"强韧性|模态特异分布|无参聚合|显著落�
 CJK_ASCII_NO_SPACE_RE = re.compile(r"[\u4e00-\u9fff][A-Za-z0-9]|[A-Za-z0-9][\u4e00-\u9fff]")
 
 
-def strip_code_and_inline(lines: list[str]) -> list[tuple[int, str]]:
-    """Skip fenced code blocks and strip inline code spans to avoid false positives."""
-    out: list[tuple[int, str]] = []
+def strip_code_and_inline(lines: list[str]) -> list[tuple[int, str, str]]:
+    """Skip fenced code blocks; return (lineno, cleaned_no_inline_code, raw_line)."""
+    out: list[tuple[int, str, str]] = []
     in_fence = False
     for idx, raw in enumerate(lines, start=1):
         stripped = raw.strip()
@@ -70,7 +70,7 @@ def strip_code_and_inline(lines: list[str]) -> list[tuple[int, str]]:
         if in_fence:
             continue
         cleaned = re.sub(r"`[^`]*`", "", raw)
-        out.append((idx, cleaned))
+        out.append((idx, cleaned, raw))
     return out
 
 
@@ -89,8 +89,11 @@ def lint_file(path: Path) -> dict:
     warns: list[dict] = []
     cjk_space_hits = 0
 
-    for lineno, line in checked:
-        if not line.strip():
+    is_bib = path.suffix.lower() == ".bib"
+    for lineno, line, raw_line in checked:
+        if not raw_line.strip():
+            continue
+        if is_bib and raw_line.lstrip().startswith("%"):
             continue
 
         for m in DASH_RE.finditer(line):
@@ -123,13 +126,13 @@ def lint_file(path: Path) -> dict:
                 }
             )
 
-        for m in PIPELINE_TRACE_RE.finditer(line):
+        for m in PIPELINE_TRACE_RE.finditer(raw_line):
             blocks.append(
                 {
                     "line": lineno,
                     "rule": "pipeline_trace",
                     "match": m.group(0),
-                    "snippet": snippet(line, m.start(), m.end()),
+                    "snippet": snippet(raw_line, m.start(), m.end()),
                 }
             )
 
