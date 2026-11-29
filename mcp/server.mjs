@@ -111,7 +111,7 @@ function reviewInstructions(hasImages, isCliReview, hasPrevReview = false) {
     '1. 【原则性大错 -> blocking_issues，verdict="BLOCK"】：仅用于真正影响正确性或交付的硬问题——事实/数据/图表引用矛盾、核心算法或公式推导主体不成立、无法编译或测试缺失/失败、明显偏离 USER_GOAL / PLAN（含 plan.sharedContract 跨节点契约） / SPEC、STAGE4_ALLOWED_REPORT_OUTPUTS 缺少用户明确要求的成品路径（kind=plan）、或大面积写作红线违规（破折号、防御性表达、无编号图表公式引用）。',
     '2. 【非原则性小瑕疵 -> minor_patches，verdict="PASS" 且 blocking_issues=[]】：仅当不存在任何原则性大错，且仅剩极少量孤立局部修补即可收尾（例如：漏转义 %、删两行重复摘要/重复标签、修正单个图文件名、微调一两行公式符号或防御性措辞）时使用。硬性门槛：整轮最多 3 个文件、累计最多 6 处精确 old_text->new_text 替换、单处 old_text 与 new_text 均不超过 25 行；禁止用于含 requireTest/testCommand/fromScratch 的必测代码节点（这类节点需走 Stage 2 重跑测试，请放入 blocking_issues）。宿主会自动在隔离区应用补丁并重跑格式与零 token 快检，全部通过则直接放行 PASS，任一项失败则自动回滚并降级为 BLOCK。',
     '3. 【无关痛痒的建议 -> non_blocking，不得拦截】：只要默认执行路径与主产出已满足 USER_GOAL，以下情况一律归入 non_blocking、严禁判 BLOCK——未在 USER_GOAL 明确要求的防御性 CLI 边界参数拦截（例如默认 600 dpi 已达标但未拒绝手动传入 --dpi 150）、中文初稿的文风润色（Stage 4 报告模型会负责定稿润色与 lint_text 终检）、可选增强或锦上添花的细节。',
-    '4. 代码与数据脚本核查：若产物包含代码或数据处理脚本，核对逻辑与公式正确性、边界条件、单位与口径一致性、是否存在硬编码假数据；若生成 Word (.docx) 核对双通道中英文字体/OMML 公式/三线表规范；若生成图表脚本核对默认输出分辨率 ≥ 300 dpi 与中文字体防乱码配置；',
+    '4. 代码、数据与出版级去痕核查：若产物包含代码或数据处理脚本，核对逻辑与公式正确性、边界条件、单位与口径一致性、是否存在硬编码假数据；若生成 Word (.docx) 核对双通道中英文字体/OMML 公式/三线表规范；若生成图表脚本核对默认输出分辨率 ≥ 300 dpi 与中文字体防乱码配置；同时严查【出版级去痕】——正文、图注、表注与 .bib 显示字段中不得泄露内部核验日志（如 verified via Crossref/OpenAlex、经在线核验）、自检断言（如表宽厘米数与版心对比）或内部脚本/语料文件名，发现此类泄露须通过 minor_patches 清理或判 BLOCK；',
   ];
   if (hasImages) {
     reviewLines.push(
@@ -175,9 +175,11 @@ const PRECHECK_DEFENSIVE_RE =
   /不能证明|不足以说明|不代表|不等于|不意味着|不能确认|不保证|不能承诺|尚不能|无法证明|更准确地说|需要注意的是|尚待|仍需|暂定|仅作为|仅用于|只能说明|在一定程度上/;
 const PRECHECK_UNNUMBERED_RE = /见下图|见上图|如下图所示|如图所示|见下表|如表所示|见下式|见上式|如下式所示/;
 
+const PRECHECK_PIPELINE_TRACE_RE = /verified via (?:Crossref|OpenAlex|arXiv)|经(?:在线|联网)核验|通过\s*(?:Crossref|OpenAlex|arXiv)[^，。；\n]{0,16}核验|表宽含列间距[^）)\n]{0,40}不超过[^）)\n]{0,20}上限|scout_brief_[A-Za-z0-9_-]+|lit_corpus\.bib/i;
+
 function precheckChineseText(label, content) {
-  if (!/[\u4e00-\u9fff]/.test(content)) return [];
   const hits = [];
+  const hasChinese = /[\u4e00-\u9fff]/.test(content);
   const lines = content.split(/\r?\n/);
   let inFence = false;
   for (let i = 0; i < lines.length && hits.length < 15; i++) {
@@ -188,6 +190,9 @@ function precheckChineseText(label, content) {
     }
     if (inFence) continue;
     const cleaned = raw.replace(/`[^`]*`/g, '');
+    const m0 = cleaned.match(PRECHECK_PIPELINE_TRACE_RE);
+    if (m0) hits.push(`${label}:L${i + 1} 流水线痕迹 "${m0[0]}"`);
+    if (!hasChinese) continue;
     const m1 = cleaned.match(PRECHECK_DASH_RE);
     if (m1) hits.push(`${label}:L${i + 1} 破折号 "${m1[0]}"`);
     const m2 = cleaned.match(PRECHECK_DEFENSIVE_RE);
@@ -1777,7 +1782,7 @@ export function createFormationService({
     const reviewFocus = String(focus || '').trim();
     const spec = manifest.specPath ? await readSpec(rootReal, manifest.specPath, reviewCtrl.signal) : null;
     for (const { taskId, path: rel } of entries) {
-      if (/\.(md|txt|tex|rst)$/i.test(rel)) {
+      if (/\.(md|txt|tex|rst|bib)$/i.test(rel)) {
         const { buf } = snapshotMap.get(`${taskId}::${rel.toLowerCase()}`);
         const content = buf.toString('utf8');
         if (/\.tex$/i.test(rel)) texFiles.push({ taskId, path: rel, content });

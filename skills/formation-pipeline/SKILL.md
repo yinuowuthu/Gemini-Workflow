@@ -28,7 +28,7 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
     -> 将原始目标明确要求的 PDF、DOCX、XLSX、PPTX、HTML 等成品路径逐项加入 allowedReportOutputs，锁计划后核对 planWarnings。
     -> 按预算拆分：节点 ≤ 12，单次输入 ≤ 384 KiB，总输入 ≤ 256 MiB，单产物 ≤ 128 KiB，单节点全部产物合计 ≤ 256 KiB。code 沙箱每段最多 50 轮，整轮默认最多 1000 次调用、60 分钟。
        锁计划时预检工作区输入，并估算非沙箱节点内联的上游产物大小。大文档可先用 docx_index.py 转成索引或切片。
-    -> 职责解耦与防连坐：Stage 2 专注代码、数据计算、绘图脚本与 Word 排版脚本，正式中文报告正文默认留到 Stage 4 由 Gemini 撰写；若确需 Stage 2 产初稿，严禁把 `code` 排版脚本挂在 `write` 节点下游（脚本应通过 CLI 参数读取文本），防止改两行文字导致下游代码节点连坐重跑
+    -> 职责解耦与防连坐：任何面向人阅读的文档（论文、综述、报告），Stage 2 彻底收窄为「干净的证据/文献库 + 数据计算 + 绘图与排版工具脚本」，不写面向读者的正式正文、不把多张表焊死在文末，完整成稿与版面主编权留给 Stage 4 的 Gemini；若确需 Stage 2 产素材，严禁把 `code` 排版脚本挂在 `write` 节点下游（脚本应通过 CLI 参数读取文本），防止改两行文字导致下游代码节点连坐重跑
     -> 写入 .formation/runs/<runId>/plan.json 与 .formation/active_run.json (stage=PLANNED)
     -> PreToolUse 钩子立即锁定业务源码与最终报告路径。文件工具与可识别的命令行写入都按当前阶段和目标路径校验。只读命令及 _work/ 下的过程文件按原有权限执行。
     -> 【强制锁完即停】：锁完计划后默认必须停手，不自行调 formation_run / formation_review，也不再派任何子代理；
@@ -56,7 +56,9 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
           ▼
 [Stage 4: 一键切 Gemini 撰写 / 质检 / 合并交付（全部验收后再解锁）]
   0) 强制入口：在面板点击「一键交给对话完成 Stage 4」（或新开已确认的 Gemini 主会话接手），禁止在 Claude 主会话继续跑质检和收尾。
-  1) 核验状态与写报告：先调 formation_status 核验 REVIEW_PASSED 与白名单，再派发 `gemini-reporter` 子代理（tools 硬锁为 read_file/write_file/edit_file，无 run_command）或在 Gemini 主会话写稿
+  1) 核验状态与主编定稿：先调 formation_status 核验 REVIEW_PASSED 与白名单，再派发 `gemini-reporter` 子代理（tools 硬锁为 read_file/write_file/edit_file，无 run_command）或在 Gemini 主会话以**最终主编**身份定稿
+     - Stage 2 交付的是经核验的数据、脚本、文献库与素材零件；Stage 4 负责写出有深度的学术/报告正文（学术综述的文献与数字严格认核验材料，机理剖析、公式推导与批判性对比放开由 Gemini 发挥，避免点名式流水账）
+     - 出版级去痕与排版落位：彻底清除 `verified via ...`、`经在线核验`、表宽厘米自检断言、内部脚本/语料文件名等流水线痕迹；各表格落位到首次引用章节而非堆在文末；复杂框图/分类树优先走 `visio-figure` 避免 `matplotlib` 盲画
      - 派发时必须在 Prompt 中显式提供 runId、隔离区产物完整相对路径（.formation/runs/<runId>/tasks/...）与 allowedReportOutputs 白名单；所有中间脚本/JSON 放 _work/
      - PreToolUse 钩子核验 review_gate.json 的 status==REVIEW_PASSED 与哈希一致性后，
        仅放行已锁定的 allowedReportOutputs 与 _work/

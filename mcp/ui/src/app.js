@@ -723,7 +723,7 @@ async function copyTroubleshootingPrompt() {
 
 async function copyStage4Prompt() {
   if (!state.dashRun || !state.dashWorkspace) return;
-  const prompt = `工作区在 ${state.dashWorkspace}，Stage 3 独立审查已通过（runId: ${state.dashRun.runId}），请按 formation-pipeline 完成 Stage 4 报告撰写、产物合并并解锁。`;
+  const prompt = `工作区在 ${state.dashWorkspace}，Stage 3 独立审查已通过（runId: ${state.dashRun.runId}）。请以 Stage 4 最终主编身份按 formation-pipeline 接手：基于已审数据/文献库/脚本完成深度成稿与排版，确保各表落位到首次引用章节、彻底清除任何内部核验/自检痕迹（如 verified via、经在线核验、表宽自检备注与内部文件名）、目视审图达标并完成质检合并后再解锁。`;
   try {
     if (typeof app.sendMessage === 'function') {
       const res = await app.sendMessage({ role: 'user', content: [{ type: 'text', text: prompt }] });

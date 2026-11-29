@@ -45,6 +45,11 @@ DEFENSIVE_TERMS = [
 DEFENSIVE_RE = re.compile("|".join(re.escape(t) for t in DEFENSIVE_TERMS))
 
 UNNUMBERED_REF_RE = re.compile(r"见下图|见上图|如下图所示|如图所示|见下表|如表所示|见下式|见上式|如下式所示")
+PIPELINE_TRACE_RE = re.compile(
+    r"verified via (?:Crossref|OpenAlex|arXiv)|经(?:在线|联网)核验|通过\s*(?:Crossref|OpenAlex|arXiv)[^，。；\n]{0,16}核验"
+    r"|表宽含列间距[^）)\n]{0,40}不超过[^）)\n]{0,20}上限|scout_brief_[A-Za-z0-9_-]+|lit_corpus\.bib",
+    re.IGNORECASE,
+)
 
 # Advisory patterns (WARN)
 NEG_FRAMING_RE = re.compile(r"并非|并不是|不是[^，。；\n]{1,20}而是")
@@ -113,6 +118,16 @@ def lint_file(path: Path) -> dict:
                 {
                     "line": lineno,
                     "rule": "unnumbered_ref",
+                    "match": m.group(0),
+                    "snippet": snippet(line, m.start(), m.end()),
+                }
+            )
+
+        for m in PIPELINE_TRACE_RE.finditer(line):
+            blocks.append(
+                {
+                    "line": lineno,
+                    "rule": "pipeline_trace",
                     "match": m.group(0),
                     "snippet": snippet(line, m.start(), m.end()),
                 }
