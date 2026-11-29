@@ -19,16 +19,18 @@ import {
   createDefaultSettings,
   getPluginDataDir,
   loadSettings,
+  REASONING_EFFORTS,
   resolveChannelApiKey,
   sanitizeSettingsForUi,
   saveSettings,
 } from './config.mjs';
 import { assertResumeAllowed, atomicWriteFile, blockReasonFor, BUDGET_EXHAUSTED, computeStateFingerprint, DEFAULT_LIMITS,
-  computeInputDigest, exhaustedRunBudget, getPlanWarnings, normalizeLimits, preflightPlanInputs, prepareInheritedState,
-  readRegularFile, readTaskEvidence, requiresSandboxTest, runPlan, TEXT_OUTPUT_RULE, validatePlan,
+  computeInputDigest, exhaustedRunBudget, getPlanWarnings, MAX_SHARED_CONTRACT_CHARS, normalizeLimits, preflightPlanInputs, prepareInheritedState,
+  readRegularFile, readTaskDrafts, readTaskEvidence, requiresSandboxTest, runPlan, TEXT_OUTPUT_RULE, validatePlan,
   validateSandboxLayout, verifyTaskArtifacts } from './core.mjs';
 import { collectTreeFiles, packHandoffBundle, unpackHandoffBundle } from './handoff.mjs';
 import { runSandboxTask } from './sandbox_agent.mjs';
+import { checkTexArtifacts } from './tex_precheck.mjs';
 export { DEFAULT_LIMITS };
 import {
   REVIEW_OUTPUT_SCHEMA,
@@ -50,8 +52,12 @@ const RUN_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const RESERVED_WIN_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)$/i;
 const MAX_REVIEW_BYTES = 262144;
 const MAX_SPEC_BYTES = MAX_REVIEW_BYTES;
-const REVIEW_TIMEOUT_MS = 240000;
+const REVIEW_TIMEOUT_MS = 360000;
 const REVIEW_TIMEOUT_HIGH_MS = 600000;
+export function reviewTimeoutForEffort(effort) {
+  return ['high', 'xhigh', 'max'].includes(effort) ? REVIEW_TIMEOUT_HIGH_MS : REVIEW_TIMEOUT_MS;
+}
+const knownReviewEffort = (value) => REASONING_EFFORTS.includes(value) ? value : undefined;
 const MAX_REVIEW_REPAIRS = 3;
 const MAX_BLOCKING_ISSUES = 12;
 const API_REVIEW_SCHEMA_HINT = `\n\n必须严格输出符合以下 JSON Schema 的单个 JSON 对象，不要附加 markdown 或说明：\n${JSON.stringify(REVIEW_OUTPUT_SCHEMA)}`;
@@ -61,13 +67,45 @@ const reviewChunk = (title, content) => `\n=== ${title} ===\n${content}\n`;
 const goalTitle = 'USER_GOAL (用户初始原始目标，审查必须核对产出与初始目标对齐)';
 const evidenceTitle = (taskId, hash) => `TEST_EVIDENCE tasks/${taskId}/.sandbox_evidence.json (sha256=${hash.slice(0, 12)})`;
 const artifactTitle = (taskId, file, hash) => `ARTIFACT ${taskId}/${file} (sha256=${hash.slice(0, 12)})`;
+const REPORT_FORMAT = 'pdf|docx|xlsx|pptx|html?|odt|ods|odp|epub';
+const FINAL_DELIVERY = String.raw`交付|提交|导出|另存为|保存为|给我|\b(?:deliver(?:ables?)?|submit|export|save as|return)\b`;
+const GENERATE_OUTPUT = String.raw`输出|生成|给出|产出|转成|转换为|提供|\b(?:produce|generate|output|provide)\b`;
+const GOAL_MARKERS = new RegExp([
+  String.raw`(?<excluded>(?:无需|无须|不用|不必|不需要|不要|禁止|\b(?:do not|don['’]t|no need to|without)\b)\s*(?:再|额外|单独)?\s*(?:${FINAL_DELIVERY}|${GENERATE_OUTPUT})?|读取|参考|输入|原文件|源文件|\b(?:read|reference|load|from)\s+)`,
+  String.raw`(?<deliver>${FINAL_DELIVERY})|(?<generate>${GENERATE_OUTPUT})`,
+  String.raw`(?<final>最终\s*(?:的\s*)?(?:成品|报告|文件|稿件|版|要|需要|必须|应为|是|为|(?=\.?(?:${REPORT_FORMAT})))|\bfinal\s+(?:report|file|document|deliverable|(?=\.?(?:${REPORT_FORMAT}))))`,
+  String.raw`\.(?<extension>${REPORT_FORMAT}|docm?|xlsm?|pptm?|zip|png|jpe?g)(?![\w]|\.[\w])`,
+  String.raw`\.(?<sourceExtension>csv|md|tex|svg)(?![\w]|\.[\w])`,
+  String.raw`(?<![\w.])(?<format>${REPORT_FORMAT})(?![\w]|\.[\w])`,
+].join('|'), 'giu');
+
+function reportWhitelistWarnings(goal, whitelist) {
+  const required = new Set();
+  const extensions = new Set(whitelist.map((file) => path.posix.extname(file).toLowerCase()));
+  for (const clause of goal.split(/[。！？；!?;]|\.(?=\s|$)|\r?\n\s*\r?\n|[,，](?=\s*(?:最终|最后|final\b))/iu)) {
+    let delivery;
+    for (const { groups, index, 0: token } of clause.matchAll(GOAL_MARKERS)) {
+      if (groups.excluded) delivery = false;
+      else if (groups.deliver || (groups.final && delivery !== false)) delivery = 'final';
+      else if (groups.generate) delivery = 'generate';
+      else if (delivery) {
+        const suffix = groups.extension || groups.format || (delivery === 'final' && groups.sourceExtension);
+        if (suffix && !/^\s*(?:仅(?:用于|供)|作为(?:输入|参考|素材)|\(input only\))/iu.test(clause.slice(index + token.length))) {
+          required.add(`.${suffix.toLowerCase()}`);
+        }
+      }
+    }
+  }
+  return [...required].filter((ext) => !extensions.has(ext)).map((ext) =>
+    `原始目标要求交付 ${ext} 成品，但 allowedReportOutputs 未包含对应路径。Stage 3 Review 将据此判 BLOCK（kind=plan）。请补录成品的工作区相对路径。`);
+}
 
 function reviewInstructions(hasImages, isCliReview) {
   const reviewLines = [
     '请作为独立只读审查者核对以下计划与隔离区产物。',
     '四阶段分工边界（重要）：当前处于 Stage 3（审查 Stage 2 隔离区产物）。Stage 2 在架构上仅产出纯文本/数据/代码/SVG（PLAN.json 的 outputs 仅支持 text/json/python/svg，不能直接声明二进制 .docx/.png/.pdf）；最终二进制 Word (.docx)、成图渲染、格式巡检与正式落盘属于 Stage 4（在 Review PASS 放行后执行，目标路径列于 STAGE4_ALLOWED_REPORT_OUTPUTS）。因此，只要 Stage 2 已交付对应的生成脚本、数据与正文且能覆盖用户需求，不得以“隔离区缺少成品 .docx/.png”或“PLAN.json 未将 .docx 列入 outputs”为由判 BLOCK。',
     '审查原则：',
-    '1. 核对 Stage 2 产物是否对齐【用户初始目标 USER_GOAL】、【计划指令 PLAN】、【口径规格 SPEC】与必含项；若计划拆分或 Stage 2 产物遗漏、偏离了其应承担的逻辑、数据或正文要求，判 BLOCK；',
+    '1. 核对 Stage 2 产物是否对齐【用户初始目标 USER_GOAL】、【计划指令 PLAN（含 plan.sharedContract 跨节点契约）】、【口径规格 SPEC】与必含项。逐一核对跨节点文件名、标签归属、统计口径、表格列头和格式门槛。若计划拆分或 Stage 2 产物偏离要求，判 BLOCK。若用户明确要求的 Stage 4 成品在 STAGE4_ALLOWED_REPORT_OUTPUTS 中缺少对应类型的路径，判 BLOCK 并标记 kind=plan。',
     '2. 中文稿件核查（分层判定）：Stage 2 的 write 节点属于初稿/素材，Stage 4 仍会由报告模型负责润色定稿与 lint_text 终检。因此必须严格区分 BLOCK 与 non_blocking：仅当出现【事实/数据/图表引用矛盾、破折号、防御性表达（不能证明/不代表/不等于/不意味着/尚待/仍需/暂定/仅作为/仅用于/只能说明/在一定程度上等）、无编号图表公式引用（见下图/见下表/见下式）】等硬错误时判 BLOCK；其余文风润色问题（如句式偏啰嗦、轻微复述表格、结论略有重复、冒号/分号偏多、详略取舍等）一律写入 non_blocking 交由 Stage 4 顺手修订，不得单独作为 BLOCK 阻断放行；',
     '3. 代码与数据脚本核查：若产物包含代码或数据处理脚本，核对逻辑与公式正确性、边界条件、单位与口径一致性、是否存在硬编码假数据；若生成 Word (.docx) 核对双通道中英文字体/OMML 公式/三线表规范；若生成图表脚本核对分辨率 ≥ 300 dpi 与中文字体防乱码配置；',
   ];
@@ -79,6 +117,7 @@ function reviewInstructions(hasImages, isCliReview) {
   reviewLines.push(
     '仅基于真实证据指出阻断问题（影响正确性、主要结论或出现明显上述写作/代码/图表违规）与非阻断建议，不凑问题数量；',
     '若没有阻断问题，verdict 填 "PASS" 且 blocking_issues 为空数组；若有阻断问题，verdict 填 "BLOCK" 并写清位置、影响与修改建议；',
+    'taskIds 只列必须修改自己产物的节点。只用于定位证据的节点放在 location 或 issue 中。跨节点阻断在 fix 中按节点写明各自要改的文件和动作，并指定共享定义的唯一归属。',
     `blocking_issues 最多填写 ${MAX_BLOCKING_ISSUES} 项，超过时按根因合并并列明受影响节点。`,
     '严格返回符合 JSON Schema 的单个 JSON 对象。',
   );
@@ -538,9 +577,14 @@ function routeBlockingIssuesToTasks(plan, review) {
     }
   }
 
-  const header = '请仅针对以下独立审查阻断项在现有沙箱产物上增量修复并跑通测试，不要推倒重写：';
+  const header = '请在上一轮产物上定点修复以下阻断项，保留其余内容，并完成本节点约定的验证。';
   return [...byTask].filter(([, items]) => items.length).map(([id, items]) => {
-    const lineCap = Math.floor((3900 - header.length - items.length) / items.length);
+    const task = tasks.find((task) => task.id === id);
+    const joint = items.some(({ peers }) => peers.length)
+      ? '\n跨节点问题只执行 ' + id + ' 负责的修改。以共享契约和真实上游 inputs 为准。其他节点的文件是参照，已对齐的本节点产物可原样提交。'
+      : '';
+    const allowed = '\n本节点产物：' + clipText(task.outputs.map(({ path }) => path).join('、'), 250);
+    const lineCap = Math.floor((3900 - header.length - joint.length - allowed.length - items.length) / items.length);
     const lines = items.map(({ issue, peers, ambiguous }, idx) => {
       const tag = ambiguous ? '[归属待核对] ' : peers.length ? '[跨节点对齐: 关联 ' + clipText(peers.join(', '), 70) + '] '
         : issue.kind === 'contract' ? '[接口对齐] ' : '';
@@ -551,13 +595,13 @@ function routeBlockingIssuesToTasks(plan, review) {
       const location = issue.location ? '(' + clipText(issue.location, Math.floor(remaining / 3) - 3) + ') ' : '';
       return prefix + location + clipText(issue.issue, remaining - fix.length - location.length) + repairLabel + fix;
     });
-    return { id, feedback: [header, ...lines].join('\n') };
+    return { id, feedback: [header + allowed + joint, ...lines].join('\n') };
   });
 }
 
 function blockingIssueFingerprint(review) {
   const issues = (review?.blocking_issues || []).filter(Boolean).map((i) => JSON.stringify(
-    [i.location, i.issue].map((s) => String(s || '').trim().replace(/\s+/g, ' '))
+    [i.location, i.issue, i.kind, [...(i.taskIds || [])].sort().join(',')].map((s) => String(s || '').trim().replace(/\s+/g, ' '))
   ));
   return sha256(JSON.stringify([...new Set(issues)].sort()));
 }
@@ -873,6 +917,7 @@ export function createFormationService({
     }
     const reportWhitelist = [...new Set(allowedReportOutputs.map((p, i) => normalizeRelPath(p, `allowedReportOutputs[${i}]`)))];
     const applyWhitelist = [...new Set(allowedApplyTargets.map((p, i) => normalizeRelPath(p, `allowedApplyTargets[${i}]`)))];
+    planWarnings.push(...reportWhitelistWarnings(cleanGoal, reportWhitelist));
     const cleanSpec = specPath ? normalizeRelPath(specPath, 'specPath') : null;
     const apiReview = activeSettings.channels[activeRoles.review.provider]?.type === 'openai-compatible';
     let specBytes = 0;
@@ -912,6 +957,7 @@ export function createFormationService({
     let created = false;
     let published = false;
     const inheritedTasks = [];
+    const seededTasks = [];
     try {
       const active = await readRunJson(paths.formationDir, 'active_run.json').then((res) => res.data).catch((e) => {
         if (e.code !== 'ENOTFOUND') throw e;
@@ -939,9 +985,10 @@ export function createFormationService({
         }
         inherited = await prepareInheritedState({
           root: rootReal, sourceRunDir: source.runDir, sourceRunId: inheritFromRunId, sourcePlan, sourceState,
-          plan: validatedPlan, roles: activeRoles, limits: limitsForNewRuns, system: WORKER_SYSTEM, runId,
+          plan: validatedPlan, roles: activeRoles, limits: limitsForNewRuns, system: WORKER_SYSTEM, runId, codeSandbox,
         });
         inheritedTasks.push(...validatedPlan.tasks.filter(({ id }) => inherited.snapshots.has(id)).map(({ id }) => id));
+        seededTasks.push(...inherited.drafts.keys());
       }
       const inheritedNodes = Object.fromEntries(inheritedTasks.map((id) => [id, inherited.state.nodes[id]]));
       await preflightPlanInputs(validatedPlan, {
@@ -961,6 +1008,9 @@ export function createFormationService({
         for (const [id, { files, evidence }] of inherited.snapshots) {
           for (const { record, buf } of files) await writeSafeTreeFile(paths.runDir, `tasks/${id}/${record.path}`, buf);
           if (evidence) await writeSafeTreeFile(paths.runDir, `tasks/${id}/.sandbox_evidence.json`, evidence);
+        }
+        for (const [id, files] of inherited.drafts) {
+          for (const { record, buf } of files) await writeSafeTreeFile(paths.runDir, `seeds/${id}/${record.path}`, buf);
         }
         await atomicWriteJson(paths.stateFile, inherited.state);
         if (inherited.state.status === 'completed') {
@@ -988,6 +1038,7 @@ export function createFormationService({
       runDir: paths.runDir,
       tasks: validatedPlan.tasks.map((t) => ({ id: t.id, role: t.role, route: activeRoles[t.role] })),
       inheritedTasks,
+      seededTasks,
       pendingTasks: validatedPlan.tasks.filter(({ id }) => !inheritedTasks.includes(id)).map(({ id }) => id),
       ...(planWarnings.length && { planWarnings }),
       allowedReportOutputs: reportWhitelist,
@@ -1096,6 +1147,7 @@ export function createFormationService({
       images: review.reviewImages || [],
       imageHashes: review.reviewImageHashes || [],
       focusHash: review.focusHash || sha256(''),
+      reasoningEffort: review.reasoningEffort,
     };
   }
 
@@ -1113,7 +1165,7 @@ export function createFormationService({
     workspaceRoot, runId, isResume = false, repairTasks = null, guidance = null, approveBlocked = false, async: runAsync = false,
     enableSandbox: sandboxEnabled = enableSandbox,
     autoRoute = false, autoReview = false, maxAutoRounds = 2,
-    focus = '', images, reasoningEffort = '',
+    focus, images, reasoningEffort = '',
   }) {
     const rootReal = await resolveWorkspaceRoot(workspaceRoot);
     await recordRecentWorkspace(rootReal);
@@ -1211,13 +1263,15 @@ export function createFormationService({
           maxRounds: autoReview ? Math.min(maxAutoRounds, MAX_REVIEW_REPAIRS - used) : 1,
           issueFingerprints: [blockingIssueFingerprint(gate)],
           focus, images: normalizeReviewImages(images ?? gate.reviewImages ?? manifest.reviewImages ?? []), reasoningEffort,
-          ...(autoReview && { baseline: await repairBaseline(paths, manifest, saved?.data, gate, routed.length ? routed : targets) }),
+          ...(autoReview && { baseline: await repairBaseline(paths, manifest, saved?.data, gate, targets) }),
         };
         manifest.pendingRepair = pending;
         manifest.reviewRepairs = used + 1;
       }
       if (pending?.autoReview) {
         pending.images = normalizeReviewImages(images ?? pending.images ?? []);
+        pending.focus = focus ?? pending.focus;
+        pending.reasoningEffort = knownReviewEffort(reasoningEffort) ?? pending.reasoningEffort;
         validatedImages = await validateReviewImages(rootReal, pending.images);
         if (validatedImages.length) {
           const settings = await loadSettings(env);
@@ -1307,6 +1361,7 @@ export function createFormationService({
           delete manifest.budgetSealRejected;
           const baseline = pending?.baseline;
           if (pending?.autoReview && baseline?.artifactsHash === digest.artifactsHash && baseline.evidenceHash &&
+              (!pending.reasoningEffort || pending.reasoningEffort === baseline.reasoningEffort) &&
               (baseline.focusHash || sha256('')) === sha256(String(pending.focus || '').trim()) &&
               JSON.stringify(pending.images) === JSON.stringify(baseline.images || []) &&
               JSON.stringify(await hashReviewImages(validatedImages)) === JSON.stringify(baseline.imageHashes || []) &&
@@ -1323,6 +1378,7 @@ export function createFormationService({
             manifest.stage = 'REVIEW_BLOCKED';
             manifest.artifactsHash = digest.artifactsHash;
             manifest.reviewBlockedHash = sha256(gateRaw);
+            if (knownReviewEffort(pending.reasoningEffort)) manifest.reviewReasoningEffortOverride = pending.reasoningEffort;
             manifest.lastError = '返修后产物和测试证据均无变化，已停止自动返修并跳过复审。';
             delete manifest.pendingRepair;
             await persistRun(paths, manifest);
@@ -1630,8 +1686,10 @@ export function createFormationService({
     }
     const isApiReview = reviewChannel.type === 'openai-compatible';
     const isCliReview = reviewChannel.type === 'openai-codex-cli';
-    const effectiveEffort = reasoningEffort || reviewChannel.reasoningEffort || env.CODEX_REVIEW_EFFORT || 'high';
-    if (isCliReview && ['xhigh', 'max'].includes(effectiveEffort)) setDeadline(REVIEW_TIMEOUT_HIGH_MS);
+    const explicitEffort = isCliReview ? knownReviewEffort(reasoningEffort) : undefined;
+    const effectiveEffort = isCliReview ? explicitEffort ?? knownReviewEffort(manifest.reviewReasoningEffortOverride) ??
+      knownReviewEffort(reviewChannel.reasoningEffort) ?? knownReviewEffort(env.CODEX_REVIEW_EFFORT) ?? 'high' : undefined;
+    setDeadline(reviewTimeoutForEffort(effectiveEffort));
     reviewCtrl.signal.throwIfAborted();
     if (!entries) {
       ({ entries, snapshotMap, artifactsHash } = await computeArtifactsDigest(paths.runDir, state, plan, manifest.limits));
@@ -1649,6 +1707,7 @@ export function createFormationService({
 
     const evidence = await snapshotEvidence(paths.runDir, plan, state);
     const precheckHits = [];
+    const texFiles = [];
     const blocks = [];
     const append = (title, content) => blocks.push({ title, content });
     const reviewFocus = String(focus || '').trim();
@@ -1656,13 +1715,18 @@ export function createFormationService({
     for (const { taskId, path: rel } of entries) {
       if (/\.(md|txt|tex|rst)$/i.test(rel)) {
         const { buf } = snapshotMap.get(`${taskId}::${rel.toLowerCase()}`);
-        precheckHits.push(...precheckChineseText(`${taskId}/${rel}`, buf.toString('utf8')));
+        const content = buf.toString('utf8');
+        if (/\.tex$/i.test(rel)) texFiles.push({ taskId, path: rel, content });
+        precheckHits.push(...precheckChineseText(`${taskId}/${rel}`, content));
       }
     }
+    const texIssues = checkTexArtifacts(texFiles);
+    precheckHits.unshift(...texIssues.slice(0, 30).map(({ location, issue }) => location + ' ' + clipText(issue, 700)));
+    if (texIssues.length > 30) precheckHits.splice(30, 0, '其余 ' + (texIssues.length - 30) + ' 项 LaTeX 预检命中未列出。');
 
     let reviewPrompt = reviewInstructions(validatedImages.length > 0, isCliReview);
     const truncatedItems = [];
-    if (isApiReview) {
+    if (isApiReview && !texIssues.length) {
       if (manifest.userGoal) append(goalTitle, reviewGoal(manifest));
       if (reviewFocus) append('REVIEW_FOCUS', reviewFocus);
       if (precheckHits.length) append('LOCAL_PRECHECK (零 token 确定性预检命中，请逐条核实)', precheckHits.slice(0, 30).join('\n'));
@@ -1687,23 +1751,36 @@ export function createFormationService({
       ...(spec !== null && { specHash: sha256(spec) }),
       reviewImages,
       ...(validatedImages.length && { reviewImageHashes: await hashReviewImages(validatedImages) }),
+      ...(precheckHits.length && { precheckHits: precheckHits.slice(0, 31) }),
     };
 
     // Fast-fail with zero model tokens if the review packet exceeds MAX_REVIEW_BYTES
-    if (truncatedItems.length > 0) {
+    if (texIssues.length || truncatedItems.length) {
+      const texBlocked = texIssues.length > 0;
+      if (texBlocked && isCliReview) {
+        await buildReviewBundle({
+          rootReal, paths, plan, manifest, entries, snapshotMap, evidence, precheckHits, spec, focus: reviewFocus,
+          signal: reviewCtrl.signal,
+        });
+      }
       const gateRecord = {
         version: 1,
         runId,
         verdict: 'BLOCK',
         status: 'REVIEW_BLOCKED',
         reviewedAt: nowIso(),
-        reviewer: `${reviewRole.channel}/${reviewRole.model} (preflight-budget-gate)`,
+        reviewer: texBlocked ? 'local (preflight-latex)' : `${reviewRole.channel}/${reviewRole.model} (preflight-budget-gate)`,
         sandbox: 'preflight',
         planHash: manifest.planHash,
         artifactsHash,
         ...reviewBinding,
-        summary: `审查材料超出 ${MAX_REVIEW_BYTES} 字节上限而被截断，未调用审查模型以节省额度。`,
-        blocking_issues: [
+        summary: texBlocked
+          ? `LaTeX 本地预检命中 ${texIssues.length} 项阻断，未调用审查模型。`
+          : `审查材料超出 ${MAX_REVIEW_BYTES} 字节上限而被截断，未调用审查模型以节省额度。`,
+        blocking_issues: texBlocked ? texIssues.slice(0, MAX_BLOCKING_ISSUES).map((issue) => ({
+          ...issue, kind: 'contract', issue: clipText(issue.issue, 700),
+          impact: '影响 LaTeX 装配、编译或交叉引用。',
+        })) : [
           {
             location: 'review_packet',
             kind: 'plan',
@@ -1723,6 +1800,7 @@ export function createFormationService({
       manifest.reviewGateHash = null;
       manifest.reviewBlockedHash = sha256(JSON.stringify(gateRecord, null, 2) + '\n');
       manifest.reviewImages = reviewImages;
+      if (explicitEffort) manifest.reviewReasoningEffortOverride = explicitEffort;
       manifest.lastError = null;
       delete manifest.reviewReturnStage;
       await persistRun(paths, manifest);
@@ -1752,6 +1830,14 @@ export function createFormationService({
         rootReal, paths, plan, manifest, entries, snapshotMap, evidence, precheckHits, spec, focus: reviewFocus,
         signal: reviewCtrl.signal,
       });
+      await checkReviewOwner();
+      if (manifest.reviewReasoningEffort !== effectiveEffort ||
+          (explicitEffort && manifest.reviewReasoningEffortOverride !== explicitEffort)) {
+        manifest.reviewReasoningEffort = effectiveEffort;
+        if (explicitEffort) manifest.reviewReasoningEffortOverride = explicitEffort;
+        await persistRun(paths, manifest);
+        reviewCtrl.signal.throwIfAborted();
+      }
       res = await codexImpl({
         model: reviewRole.model,
         system: WORKER_SYSTEM.review,
@@ -1803,6 +1889,7 @@ export function createFormationService({
       planHash: manifest.planHash,
       artifactsHash,
       ...reviewBinding,
+      ...(effectiveEffort && { reasoningEffort: effectiveEffort }),
       summary: parsed.summary,
       blocking_issues: parsed.blocking_issues,
       non_blocking: parsed.non_blocking,
@@ -1820,6 +1907,8 @@ export function createFormationService({
     manifest.reviewGateHash = gateRecord.verdict === 'PASS' ? reviewGateHash : null;
     manifest.reviewBlockedHash = gateRecord.verdict === 'BLOCK' ? reviewGateHash : null;
     manifest.reviewImages = reviewImages;
+    if (effectiveEffort) manifest.reviewReasoningEffort = effectiveEffort;
+    if (explicitEffort) manifest.reviewReasoningEffortOverride = explicitEffort;
     manifest.lastError = null;
     delete manifest.reviewReturnStage;
     await persistRun(paths, manifest);
@@ -1831,6 +1920,7 @@ export function createFormationService({
       verdict: gateRecord.verdict,
       reviewer: gateRecord.reviewer,
       ...reviewBinding,
+      ...(effectiveEffort && { reasoningEffort: effectiveEffort }),
       summary: gateRecord.summary,
       blocking_issues: gateRecord.blocking_issues,
       non_blocking: gateRecord.non_blocking,
@@ -2028,6 +2118,8 @@ export function createFormationService({
             status: n.status,
             attempts: n.attempts,
             inheritedFrom: n.inheritedFrom || null,
+            seededFrom: n.seededFrom || null,
+            ...(n.seedDiagnostics?.length && { seedDiagnostics: n.seedDiagnostics }),
             error: n.error || null,
             diagnostics: n.diagnostics || null,
             blockReason: blockReasonFor(n),
@@ -2037,6 +2129,8 @@ export function createFormationService({
         : [],
       reviewVerdict: review?.verdict || null,
       reviewSummary: review?.summary || null,
+      reviewReasoningEffort: review?.reasoningEffort ?? manifest.reviewReasoningEffort ?? null,
+      reviewPrecheckHits: review?.precheckHits || [],
       blockingIssues: review?.blocking_issues || [],
     };
   }
@@ -2369,6 +2463,8 @@ export function createFormationService({
         attempts: sn.attempts || 0,
         repairs: sn.repairs || 0,
         inheritedFrom: sn.inheritedFrom || null,
+        seededFrom: sn.seededFrom || null,
+        ...(sn.seedDiagnostics?.length && { seedDiagnostics: sn.seedDiagnostics }),
         summary: sn.summary || '',
         error: sn.error || (interrupted ? { code: 'EINTERRUPTED', message: '执行进程中断，可继续执行。' } : null),
         diagnostics: sn.diagnostics || null,
@@ -2409,6 +2505,8 @@ export function createFormationService({
         canAutoRepair: Boolean(autoRepair?.targets?.length),
         autoRepairDisabledReason: autoRepair?.reason || null,
         reviewImages: manifest.pendingRepair?.images || manifest.reviewImages || review?.reviewImages || [],
+        reviewReasoningEffortOverride: knownReviewEffort(manifest.pendingRepair?.reasoningEffort) ??
+          knownReviewEffort(manifest.reviewReasoningEffortOverride) ?? null,
         execProgress: inflightEntry?.execProgress || null,
         reviewProgress: inflightEntry?.reviewProgress || null,
         lastReviewSummary,
@@ -2620,7 +2718,7 @@ export function createFormationService({
     const system = [
       '你是四阶段硬权限编队的任务规划助手。根据用户需求和工作区文件列表，生成一个严格合法的 JSON 计划草案。',
       '规则：',
-      '1. 只输出一个 JSON 对象，格式：{"plan":{"version":1,"name":string,"tasks":[{"id":string,"role":"code"|"write"|"research"|"figure","instruction":string,"dependsOn":[...],"inputs":[{"from":"workspace","path":string}|{"from":"task","task":string,"path":string}],"outputs":[{"path":string,"format":"text"|"json"|"python"|"svg","mustContain":[...],"fromScratch":string,"presentationOnly":true}],"requireTest":boolean,"testCommand":{"command":"python"|"pytest","args":[string]}}]},"allowedReportOutputs":[string],"allowedApplyTargets":[string]}',
+      '1. 只输出一个 JSON 对象，格式：{"plan":{"version":1,"name":string,"sharedContract":string,"tasks":[{"id":string,"role":"code"|"write"|"research"|"figure","instruction":string,"dependsOn":[...],"inputs":[{"from":"workspace","path":string}|{"from":"task","task":string,"path":string}],"outputs":[{"path":string,"format":"text"|"json"|"python"|"svg","mustContain":[...],"fromScratch":string,"presentationOnly":true}],"requireTest":boolean,"testCommand":{"command":"python"|"pytest","args":[string]}}]},"allowedReportOutputs":[string],"allowedApplyTargets":[string]}',
       '2. tasks 数量 1~6 个，id 仅小写字母开头含 a-z/0-9/-，不能包含 provider/model/limits 字段；plan.name 必须使用清晰可读的中文任务名（禁止纯英文缩写代号）。',
       '3. inputs 中 from="workspace" 的 path 必须是工作区里真实存在的文件；如工作区为空则 inputs 留空数组 []。',
       sandbox
@@ -2628,6 +2726,9 @@ export function createFormationService({
         : '4. 当前 code 渠道未启用沙箱，省略 requireTest、testCommand、fromScratch。',
       '5. fromScratch、requireTest、testCommand、presentationOnly 均可省略。只有完全不参与本节点测试的展示性 Markdown 才标记 presentationOnly: true。运行参数、断言和配置须在验收前写好。只输出合法 JSON。',
       '6. ' + TEXT_OUTPUT_RULE + '单产物最多 128 KiB，单节点全部产物最多 256 KiB。',
+      `7. 若有两个及以上并行节点或存在跨节点装配，必须在 plan.sharedContract（最多 ${MAX_SHARED_CONTRACT_CHARS} 字符）锁定共享文件名、唯一标签归属、统计口径、表格列头和格式及分辨率门槛。需读取的上游文件写入 dependsOn 和 inputs。`,
+      '8. 装配、模板或质检节点须用 inputs 接入全部需要验证的真实上游文件，按计划校验文件名、数量及内容契约。合成夹具只补充边界测试。',
+      '9. 用户要求交付的 Stage 4 成品（如 PDF、DOCX）须逐项写入 allowedReportOutputs，使用带正确后缀的工作区相对路径。',
     ].join('\n');
 
     const prompt = [
@@ -2752,6 +2853,13 @@ export function createFormationService({
     const tasksDir = path.join(paths.runDir, 'tasks');
     const taskFiles = await collectTreeFiles(tasksDir);
     const sandboxFiles = await collectTreeFiles(path.join(paths.runDir, 'sandbox'));
+    const seedFiles = [];
+    for (const task of planRes.data.tasks) {
+      const files = await readTaskDrafts(paths.runDir, task, state?.nodes?.[task.id], manifest.limits || DEFAULT_LIMITS);
+      for (const { path: rel, buf, hash } of files) {
+        seedFiles.push({ path: `${task.id}/${rel}`, bytes: buf.length, sha256: hash, data: buf.toString('base64') });
+      }
+    }
     const presentationFiles = [];
     for (const [file, hash] of presentationReferences(planRes.data, sandboxFiles)) {
       const buf = await readRegularFile(paths.runDir, 'sandbox-presentation/' + file, 'EHASH', manifest.limits?.maxArtifactBytes);
@@ -2804,6 +2912,8 @@ export function createFormationService({
       reviewGateHash: manifest.reviewGateHash || null,
       reviewBlockedHash: manifest.reviewBlockedHash || null,
       reviewImages: manifest.reviewImages || [],
+      reviewReasoningEffort: knownReviewEffort(manifest.reviewReasoningEffort) || null,
+      reviewReasoningEffortOverride: knownReviewEffort(manifest.reviewReasoningEffortOverride) || null,
       reviewReturnStage: manifest.reviewReturnStage || null,
       pendingRepair: manifest.pendingRepair || null,
       handoffHistory: Array.isArray(manifest.handoffHistory) ? manifest.handoffHistory : [],
@@ -2842,6 +2952,7 @@ export function createFormationService({
       reviewGateRaw: review?.raw,
       taskFiles,
       sandboxFiles,
+      seedFiles,
       presentationFiles,
       workspaceInputs,
     });
@@ -2870,6 +2981,7 @@ export function createFormationService({
       counts: {
         taskFiles: taskFiles.length,
         sandboxFiles: sandboxFiles.length,
+        ...(seedFiles.length && { seedFiles: seedFiles.length }),
         presentationFiles: presentationFiles.length,
         workspaceInputs: workspaceInputs.length,
       },
@@ -2993,6 +3105,9 @@ export function createFormationService({
     for (const tf of bundle.taskFiles) {
       await writeSafeTreeFile(tasksDir, tf.path, tf.buffer);
     }
+    for (const file of bundle.seedFiles || []) {
+      await writeSafeTreeFile(paths.runDir, `seeds/${file.path}`, file.buffer);
+    }
     for (const sf of bundle.sandboxFiles) {
       if (sf.path.endsWith('/.sandbox_checkpoint.json')) {
         try {
@@ -3099,6 +3214,8 @@ export function createFormationService({
       reviewGateHash: null,
       reviewBlockedHash: null,
       reviewImages: normalizeReviewImages(oldManifest.reviewImages || []),
+      reviewReasoningEffort: knownReviewEffort(oldManifest.reviewReasoningEffort) || null,
+      reviewReasoningEffortOverride: knownReviewEffort(oldManifest.reviewReasoningEffortOverride) || null,
       reviewReturnStage: oldManifest.reviewReturnStage || null,
       pendingRepair: oldManifest.pendingRepair || null,
       handoffHistory: [...(Array.isArray(oldManifest.handoffHistory) ? oldManifest.handoffHistory : []), handoffEntry],
@@ -3148,7 +3265,8 @@ export function createFormationService({
           if (gate.truncated?.length) throw fail('ETAMPER', '原审查材料不完整');
           for (const task of plan.tasks) {
             const inputDigest = await computeInputDigest(task, rootReal,
-              (input) => snapshotMap.get(`${input.task}::${input.path.toLowerCase()}`)?.sha256, manifest.limits.maxInputBytesPerCall);
+              (input) => snapshotMap.get(`${input.task}::${input.path.toLowerCase()}`)?.sha256,
+              manifest.limits.maxInputBytesPerCall, plan.sharedContract);
             if (inputDigest !== state.nodes[task.id].inputDigest) throw fail('ETAMPER', `节点 ${task.id} 的当前输入与审查版本不一致`);
           }
           if (manifest.specPath) {
@@ -3216,23 +3334,27 @@ const TOOL_DEFINITIONS = [
   {
     name: 'formation_plan_lock',
     description:
-      'Stage 1: Validate and lock a JSON DAG plan and output whitelists. Optionally inherit verified completed nodes from a run in the same workspace. Returns inheritedTasks, pendingTasks, and applicable planWarnings. The new run requires its own Stage 3 review.',
+      'Stage 1: Validate and lock a JSON DAG plan and output whitelists. Returns inheritedTasks, seededTasks, pendingTasks (including seeded tasks), and applicable planWarnings. Whitelist-only updates can fully inherit unchanged completed tasks and proceed directly to a fresh Stage 3 review.',
     inputSchema: {
       type: 'object',
       required: ['workspaceRoot', 'userGoal', 'plan'],
       properties: {
         workspaceRoot: { type: 'string', description: 'Absolute path to the active workspace root.' },
         userGoal: { type: 'string', minLength: 1, maxLength: 6000, description: 'Nonblank original user goal passed to Stage 3. Summarize longer requirements here and provide the full text via specPath.' },
-        inheritFromRunId: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,63}$', description: 'Existing runId in this workspace. Reuses only completed nodes with matching task contracts, dependencies, input hashes, outputs and test evidence.' },
+        inheritFromRunId: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,63}$', description: 'Existing runId in this workspace. Skip validated completed tasks with unchanged contracts, dependencies and input hashes. Use available UTF-8 drafts to revise remaining matching tasks.' },
         plan: {
           type: 'object',
+          properties: {
+            sharedContract: { type: 'string', maxLength: MAX_SHARED_CONTRACT_CHARS,
+              description: 'Required when two or more tasks run in parallel or assemble results across tasks. Fix shared filenames, unique label ownership, statistical definitions, table columns, formats, and minimum resolution. Included in every Stage 2 prompt and the Stage 3 review.' },
+          },
           description:
-            'Strict v1 DAG plan ({version:1, name, tasks:[...]}). Use a readable Chinese task title. requireTest, testCommand and fromScratch require a sandbox-enabled OpenAI-compatible code channel. For generated text in required tests, outputs[].fromScratch is relative to os.environ["FORMATION_TEST_OUTPUT_DIR"] and is collected by the host after a passing test. Max 128 KiB per artifact and 256 KiB total per task. Plan fields cannot override provider, model, or limits. ' + TEXT_OUTPUT_RULE,
+            'Strict v1 DAG plan ({version:1, name, sharedContract?, tasks:[...]}). Use a readable Chinese task title. requireTest, testCommand and fromScratch require a sandbox-enabled OpenAI-compatible code channel. For generated text in required tests, outputs[].fromScratch is relative to os.environ["FORMATION_TEST_OUTPUT_DIR"] and is collected by the host after a passing test. Max 128 KiB per artifact and 256 KiB total per task. Plan fields cannot override provider, model, or limits. ' + TEXT_OUTPUT_RULE,
         },
         allowedReportOutputs: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Relative paths Gemini is allowed to write AFTER GPT Sol Review passes.',
+          description: 'Stage 4 workspace-relative deliverable paths, including every final file type explicitly requested in userGoal. Writes require a passed Stage 3 review.',
         },
         allowedApplyTargets: {
           type: 'array',
@@ -3275,7 +3397,7 @@ const TOOL_DEFINITIONS = [
         maxAutoRounds: { type: 'integer', minimum: 1, maximum: 3, default: 2, description: 'Max automatic repair+review rounds when autoReview is true.' },
         focus: { type: 'string', description: 'Optional review focus for automatic re-review.' },
         images: { type: 'array', maxItems: 16, items: { type: 'string' }, description: 'Workspace-relative images for automatic Codex review. Omit to reuse the previous review attachments or pass [] to clear them.' },
-        reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'Defaults to the configured review channel effort.' },
+        reasoningEffort: { type: 'string', enum: REASONING_EFFORTS, description: 'Codex CLI review effort. Defaults to this run’s last explicit choice, then the configured channel effort.' },
         approveBlocked: { type: 'boolean', default: false, description: 'Explicitly approve one attempt for blocked Stage 2 nodes.' },
         guidance: {
           description: 'Optional human guidance (string for all resumed tasks, or object mapping taskId -> string) injected on resume without consuming reviewRepairs.',
@@ -3316,7 +3438,7 @@ const TOOL_DEFINITIONS = [
           items: { type: 'string' },
           description: 'Workspace-relative image paths for Codex CLI review. Omit to reuse attachments or pass [] to clear them.',
         },
-        reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: 'Defaults to the configured review channel effort.' },
+        reasoningEffort: { type: 'string', enum: REASONING_EFFORTS, description: 'Codex CLI review effort. Defaults to this run’s last explicit choice, then the configured channel effort.' },
         async: { type: 'boolean', default: false, description: 'If true, start review in background and return immediately.' },
       },
     },

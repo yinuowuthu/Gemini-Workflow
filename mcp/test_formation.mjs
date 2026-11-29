@@ -10,10 +10,11 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { callCodexCli, resolveParateraApiKey } from './providers.mjs';
-import { BUDGET_EXHAUSTED, DEFAULT_LIMITS, exhaustedRunBudget, runPlan, validateOutput, validatePlan } from './core.mjs';
+import { callCodexCli, resolveParateraApiKey, WORKER_SYSTEM } from './providers.mjs';
+import { BUDGET_EXHAUSTED, buildTaskPrompt, computeInputDigest, DEFAULT_LIMITS, exhaustedRunBudget, runPlan, validateOutput, validatePlan } from './core.mjs';
 import { compactMessages, estimateSandboxInputBytes, runSandboxTask } from './sandbox_agent.mjs';
-import { createFormationService, startStdioServer } from './server.mjs';
+import { createFormationService, reviewTimeoutForEffort, startStdioServer } from './server.mjs';
+import { checkTexArtifacts } from './tex_precheck.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const makeTemp = (prefix) => fs.mkdtemp(path.join(repo, '.' + prefix));
@@ -482,7 +483,7 @@ test('plan lock warns about code node output load and disjoint top-level directo
   const input = [{ from: 'workspace', path: 'src/orig.py' }];
   const bounded = { id: 'aligned', role: 'code', instruction: 'Update source', inputs: input, outputs: outputs('src', 5) };
   const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: {
-    version: 1, name: '规划静态体检', tasks: [
+    version: 1, name: '规划静态体检', sharedContract: '统一使用 UTF-8 文本。', tasks: [
       { ...bounded, id: 'overloaded', outputs: outputs('src', 6) },
       { ...bounded, id: 'mapped', outputs: outputs('results', 1) },
       bounded,
@@ -945,6 +946,8 @@ test('MCP stdio JSON-RPC handshake and tools/list over real child process', asyn
     assert.ok(lockSchema.required.includes('userGoal'));
     assert.equal(lockSchema.properties.inheritFromRunId.type, 'string');
     assert.match(lockSchema.properties.plan.description, /256 KiB.*UTF-8/);
+    assert.equal(lockSchema.properties.plan.properties.sharedContract.maxLength, 4000);
+    assert.match(lockSchema.properties.plan.properties.sharedContract.description, /parallel.*Stage 3/);
     assert.deepEqual(
       toolNames,
       [
@@ -2807,6 +2810,8 @@ test('dashboard requires fresh confirmation or guidance for risky resumes and es
   assert.equal([...packaged.matchAll(/<\/?script(?=[\s/>])/gi)].length, 2);
   const script = /<script>([\s\S]+)<\/script>/i.exec(packaged)[1];
   assert.doesNotThrow(() => new vm.Script(script));
+  assert.match(script, /seededFrom/);
+  assert.match(script, /\\u5E26\\u5E95\\u7A3F\\u4FEE\\u8BA2/i);
   assert.match(script, /dash-resume-confirm/);
   assert.match(script, /BLOCKED_BUDGET_EXHAUSTED/);
   assert.match(script, /dashResumeConfirmed/);
@@ -4469,6 +4474,7 @@ test('incremental relock inherits a verified DAG prefix, then CLI and API review
   calls.length = 0;
   const next = await svc.planLock({ ...args, plan: fixedPlan, inheritFromRunId: first.runId });
   assert.deepEqual(next.inheritedTasks, ['note', 'prep', 'extra']);
+  assert.deepEqual(next.seededTasks, []);
   assert.deepEqual(next.pendingTasks, ['final', 'draft']);
   assert.equal(next.stage, 'PLANNED');
   const nextArgs = { workspaceRoot: ws, runId: next.runId };
@@ -4540,8 +4546,397 @@ test('incremental relock rejects unsafe sources and reruns nodes with changed in
   await fs.writeFile(path.join(first.runDir, 'tasks/product/product.txt'), 'other');
   const dirty = await svc.planLock({ ...args, inheritFromRunId: first.runId });
   assert.deepEqual(dirty.inheritedTasks, ['stable']);
+  assert.deepEqual(dirty.seededTasks, ['child', 'source', 'checked']);
   assert.deepEqual(dirty.pendingTasks, ['child', 'source', 'checked', 'product']);
   assert.equal(calls, 5);
+});
+
+test('incremental relock skips intact tasks, patches sandbox and single-call drafts, and runs new tasks fresh', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  await fs.writeFile(path.join(ws, 'format.txt'), 'source-of-truth');
+  const script = [
+    'import os', 'from pathlib import Path', 'GROUPS = 4', '# preserve this existing implementation',
+    'def make():', '    Path(os.environ["FORMATION_TEST_OUTPUT_DIR"], "result.csv").write_text(f"groups\\n{GROUPS}\\n")',
+    'if __name__ == "__main__":', '    make()', '',
+  ].join('\n');
+  const draft = `${'Existing paragraph to preserve.\r\n'.repeat(80)}The chart covers four groups.\r\n`;
+  const oldCommand = { command: 'python', args: ['impl.py'] };
+  const newCommand = { command: 'python', args: ['-c',
+    'from pathlib import Path; import impl; assert impl.GROUPS == 5; assert Path("format.txt").read_text() == "source-of-truth"; impl.make()'] };
+  const code = textTask('build', { role: 'code', testCommand: oldCommand, outputs: [
+    { path: 'impl.py', format: 'python' }, { path: 'result.csv', fromScratch: 'result.csv' },
+    { path: 'legacy.txt' }, { path: 'format.txt' },
+  ] });
+  const paper = textTask('paper', { outputs: [{ path: 'paper.tex' }] });
+  const stable = textTask('stable');
+  let source;
+  let revision;
+  let codeRound = 0;
+  const calls = [];
+  const svc = createFormationService({ env: testEnv(ws), enableSandbox: true, fetchImpl: async (_url, { body }) => {
+    const { messages } = JSON.parse(body);
+    const prompt = messages[1].content;
+    const id = promptTask(prompt);
+    calls.push(id);
+    if (!revision) {
+      if (id === 'build') return sandboxToolReply(1, ['write_files', { files: [
+        { path: 'impl.py', content: script }, { path: 'legacy.txt', content: 'previous interface notes' },
+        { path: 'format.txt', content: 'expired' },
+      ] }], ['run_test', oldCommand]);
+      return id === 'paper' ? workerReply({ 'paper.tex': draft }) : workerReply({ 'stable.txt': 'unchanged' });
+    }
+    if (id === 'paper') {
+      assert.ok(prompt.includes(`PREVIOUS DRAFT (from ${source.runId}, revise in place per new instruction)`));
+      assert.ok(prompt.includes(draft));
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+        summary: 'updated group count', files: [{ path: 'paper.tex', edits: [{ old_text: 'four groups', new_text: 'five groups' }] }],
+      }) } }] });
+    }
+    if (id === 'fresh') {
+      assert.doesNotMatch(prompt, /PREVIOUS DRAFT/);
+      return workerReply({ 'fresh.txt': 'new output' });
+    }
+    assert.equal(id, 'build');
+    const previousDraft = prompt.slice(prompt.indexOf('PREVIOUS DRAFT'));
+    assert.ok(previousDraft.includes(`from ${source.runId}`));
+    assert.match(previousDraft, /edit_file[\s\S]*impl\.py[\s\S]*result\.csv \(read-only reference\)[\s\S]*legacy\.txt/);
+    assert.doesNotMatch(previousDraft, /format\.txt/);
+    switch (++codeRound) {
+      case 1:
+        await assert.rejects(fs.access(path.join(revision.runDir, 'tasks/build/.sandbox_evidence.json')));
+        return sandboxToolReply(1); // Initial drafts alone must never satisfy acceptance.
+      case 2:
+        assert.match(messages.at(-1).content, /output was not written or edited[\s\S]*current test batch/);
+        return sandboxToolReply(2, ['read_files', { paths: ['impl.py', 'result.csv', 'format.txt', 'legacy.txt'] }]);
+      case 3:
+        assert.match(messages.at(-1).content, /preserve this existing implementation/);
+        assert.match(messages.at(-1).content, /groups\\n4/);
+        assert.match(messages.at(-1).content, /source-of-truth/);
+        assert.match(messages.at(-1).content, /previous interface notes/);
+        assert.doesNotMatch(messages.at(-1).content, /expired/);
+        return sandboxToolReply(3, ['edit_file', { path: 'impl.py', old_text: 'GROUPS = 4', new_text: 'GROUPS = 5' }],
+          ['run_test', newCommand]);
+      default: assert.fail('Unexpected sandbox retry');
+    }
+  } });
+  const lock = (plan, inheritFromRunId) => lockTestPlan(svc, { workspaceRoot: ws, plan, inheritFromRunId });
+  const run = (runId) => svc.executeRun({ workspaceRoot: ws, runId });
+  source = await lock(planOf(code, paper, stable), null);
+  assert.equal((await run(source.runId)).stage, 'EXECUTED');
+  const oldEvidence = await hashFile(path.join(source.runDir, 'tasks/build/.sandbox_evidence.json'));
+  calls.length = 0;
+  revision = await lock(planOf({ ...code, instruction: 'Change group count and keep implementation', requireTest: true,
+    testCommand: newCommand, inputs: [{ from: 'workspace', path: 'format.txt' }], outputs: code.outputs.slice(0, 2) },
+  { ...paper, instruction: 'Update the exact count', outputs: [{ path: 'paper.tex', mustContain: ['five groups'] }] }, stable,
+  textTask('fresh')), source.runId);
+  assert.deepEqual(revision.inheritedTasks, ['stable']);
+  assert.deepEqual(revision.seededTasks, ['build', 'paper']);
+  assert.deepEqual(revision.pendingTasks, ['build', 'paper', 'fresh']);
+  assert.equal(revision.stage, 'PLANNED');
+  assert.equal((await svc.getDashboardView({ workspaceRoot: ws, runId: revision.runId })).run.nodes[0].seededFrom, source.runId);
+  const before = await readTestJson(path.join(revision.runDir, 'state.json'));
+  assert.deepEqual(before.nodes.build.outputs, []);
+  assert.equal(before.nodes.build.verification, undefined);
+  assert.deepEqual(before.nodes.build.seedFiles.map(({ path }) => path), ['impl.py', 'result.csv', 'legacy.txt']);
+  assert.equal(before.nodes.fresh.seededFrom, undefined);
+  await fs.writeFile(path.join(source.runDir, 'tasks/paper/paper.tex'), 'changed after lock');
+  assert.equal((await run(revision.runId)).stage, 'EXECUTED');
+  assert.deepEqual(calls.sort(), ['build', 'build', 'build', 'fresh', 'paper']);
+  assert.equal(await fs.readFile(path.join(revision.runDir, 'tasks/paper/paper.tex'), 'utf8'), draft.replace('four groups', 'five groups'));
+  assert.equal(await fs.readFile(path.join(revision.runDir, 'tasks/build/impl.py'), 'utf8'), script.replace('GROUPS = 4', 'GROUPS = 5'));
+  assert.match(await fs.readFile(path.join(revision.runDir, 'tasks/build/result.csv'), 'utf8'), /groups\r?\n5/);
+  const state = await readTestJson(path.join(revision.runDir, 'state.json'));
+  assert.equal(state.nodes.stable.attempts, 0);
+  assert.notEqual(state.nodes.build.sandboxEvidenceHash, oldEvidence);
+  const evidence = await readTestJson(path.join(revision.runDir, 'tasks/build/.sandbox_evidence.json'));
+  assert.equal(evidence.verification.testPassed, true);
+  assert.deepEqual(evidence.testLogs.at(-1).args, newCommand.args);
+  assert.equal(evidence.diffSummary[0].change, 'modified');
+});
+
+test('a relock recovers paused sandbox and failed task drafts, rejecting unsafe or oversized files', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const good = 'preserve the working draft';
+  const partial = textTask('partial', { role: 'code', outputs: ['keep.txt', 'invalid.txt', 'large.txt', 'link/leak.txt', 'input.txt']
+    .map((path) => ({ path })), inputs: [{ from: 'workspace', path: 'input.txt' }] });
+  const broken = textTask('broken', { role: 'research' });
+  const plan = validatePlan(planOf(partial, broken));
+  await fs.writeFile(path.join(ws, 'input.txt'), 'original workspace input');
+  const model = 'DeepSeek-V4.1-Flash-1017';
+  const part = { label: 'workspace:input.txt', text: 'original workspace input' };
+  const firstBytes = estimateSandboxInputBytes(plan.name, plan.tasks[0], [part], DEFAULT_LIMITS, model);
+  const secondBytes = Buffer.byteLength(WORKER_SYSTEM.research + buildTaskPrompt(plan.name, plan.tasks[1], []));
+  const svc = createFormationService({ env: testEnv(ws), enableSandbox: true,
+    limits: { concurrency: 1, maxTotalInputBytes: firstBytes + secondBytes + 10 }, fetchImpl: async (_url, { body }) => {
+      const id = promptTask(JSON.parse(body).messages[1].content);
+      if (id === 'partial') return sandboxToolReply(1, ['write_file', { path: 'keep.txt', content: good }]);
+      return new Response('mock failure', { status: 403 });
+    } });
+  const first = await lockTestPlan(svc, { workspaceRoot: ws, plan });
+  assert.equal((await svc.executeRun({ workspaceRoot: ws, runId: first.runId })).stage, 'FAILED');
+  const previous = await readTestJson(path.join(first.runDir, 'state.json'));
+  assert.equal(previous.nodes.partial.status, 'paused');
+  assert.equal(previous.nodes.broken.status, 'failed');
+  const sandbox = path.join(first.runDir, 'sandbox/partial');
+  await fs.writeFile(path.join(sandbox, 'invalid.txt'), Buffer.from([0xff, 0xfe]));
+  await fs.writeFile(path.join(sandbox, 'large.txt'), Buffer.alloc(DEFAULT_LIMITS.maxArtifactBytes + 1, 65));
+  await fs.writeFile(path.join(ws, 'src/leak.txt'), 'outside the source sandbox');
+  await fs.symlink(path.join(ws, 'src'), path.join(sandbox, 'link'), 'junction');
+  await fs.mkdir(path.join(first.runDir, 'tasks/broken'), { recursive: true });
+  await fs.writeFile(path.join(first.runDir, 'tasks/broken/broken.txt'), 'partially committed text');
+  const modified = planOf({ ...partial, instruction: 'Revise', inputs: [] }, broken);
+  const next = await lockTestPlan(svc, { workspaceRoot: ws, plan: modified, inheritFromRunId: first.runId });
+  assert.deepEqual(next.seededTasks, ['partial', 'broken']);
+  assert.deepEqual(next.inheritedTasks, []);
+  const state = await readTestJson(path.join(next.runDir, 'state.json'));
+  assert.deepEqual(state.nodes.partial.seedFiles.map(({ path }) => path), ['keep.txt']);
+  assert.equal(await fs.readFile(path.join(next.runDir, 'seeds/partial/keep.txt'), 'utf8'), good);
+  assert.equal(await fs.readFile(path.join(next.runDir, 'seeds/broken/broken.txt'), 'utf8'), 'partially committed text');
+  assert.deepEqual(state.nodes.broken.outputs, []);
+});
+
+test('single-call drafts are omitted with a diagnostic when the mandatory prompt needs the budget', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const short = 'preserve this short draft';
+  const huge = '长段落'.repeat(1200);
+  let revision = false;
+  const svc = createFormationService({ env: testEnv(ws), limits: { maxInputBytesPerCall: 8192, maxTotalInputBytes: 2400 },
+    fetchImpl: async (_url, { body }) => {
+      const { messages } = JSON.parse(body);
+      if (!revision) return workerReply({ 'one.txt': huge, 'two.txt': short });
+      assert.match(messages[1].content, /PREVIOUS DRAFT[\s\S]*preserve this short draft/);
+      assert.doesNotMatch(messages[1].content, /<<<one\.txt>>>/);
+      assert.ok(Buffer.byteLength(messages[0].content + messages[1].content) <= 2400);
+      return workerReply({ 'one.txt': 'new long draft', 'two.txt': short + ' revised' });
+    },
+  });
+  const task = textTask('writer', { role: 'research', outputs: [{ path: 'one.txt' }, { path: 'two.txt' }] });
+  const lock = (plan, inheritFromRunId) => lockTestPlan(svc, { workspaceRoot: ws, plan, inheritFromRunId });
+  const run = (runId) => svc.executeRun({ workspaceRoot: ws, runId });
+  const first = await lock(planOf(task), null);
+  assert.equal((await run(first.runId)).stage, 'EXECUTED');
+  const next = await lock(planOf({ ...task, instruction: 'Update both files' }), first.runId);
+  assert.deepEqual(next.seededTasks, ['writer']);
+  revision = true;
+  assert.equal((await run(next.runId)).stage, 'EXECUTED');
+  const { nodes } = await svc.getStatus({ workspaceRoot: ws, runId: next.runId });
+  assert.match(nodes[0].seedDiagnostics.join('\n'), /one\.txt.*输入预算.*跳过/);
+  assert.equal(nodes[0].attempts, 1);
+});
+
+test('the shared contract reaches every Stage 2 role and both reviewers, and changes invalidate prior acceptance', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const contract = '仅 main.tex 定义 fig:taxonomy。\n趋势图统计 4 类，表头为 Year / Count，导出至少 300 dpi。';
+  const tasks = ['code', 'write', 'research', 'figure', 'review'].map((role) => textTask(role, { role }));
+  const plan = { ...planOf(...tasks), sharedContract: `\n${contract}\n` };
+  const stageTwo = new Set();
+  let cliReviews = 0;
+  let apiReviews = 0;
+  const inspectWorker = (prompt) => {
+    const role = promptTask(prompt);
+    assert.ok(prompt.includes(`SHARED CONTRACT (applies to all tasks):\n${contract}`));
+    stageTwo.add(role);
+    return { role, file: `${role}.txt` };
+  };
+  const svc = createFormationService({ env: testEnv(ws), enableSandbox: true,
+    fetchImpl: async (_url, { body }) => {
+      const { messages } = JSON.parse(body);
+      const prompt = messages[1].content;
+      if (!promptTask(prompt)) {
+        apiReviews++;
+        assert.match(prompt, /PLAN（含 plan\.sharedContract 跨节点契约）/);
+        assert.ok(prompt.includes(JSON.stringify(contract)));
+        return Response.json({ choices: [{ finish_reason: 'stop', message: { content: reviewReply().text } }] });
+      }
+      const { role, file } = inspectWorker(prompt);
+      return role === 'code' ? sandboxToolReply(1, ['write_file', { path: file, content: 'existing content' }])
+        : workerReply({ [file]: 'existing content' });
+    },
+    codexImpl: async ({ cwd, prompt }) => {
+      if (promptTask(prompt)) {
+        const { file } = inspectWorker(prompt);
+        return { text: JSON.stringify({ summary: 'existing content', files: [{ path: file, content: 'existing content' }] }) };
+      }
+      cliReviews++;
+      assert.match(prompt, /plan\.sharedContract/);
+      assert.equal((await readTestJson(path.join(cwd, 'PLAN.json'))).sharedContract, contract);
+      return reviewReply();
+    },
+  });
+  const lock = (newPlan, inheritFromRunId) => lockTestPlan(svc, { workspaceRoot: ws, plan: newPlan, inheritFromRunId });
+  const args = (runId) => ({ workspaceRoot: ws, runId });
+  const first = await lock(plan, null);
+  assert.equal((await svc.executeRun(args(first.runId))).stage, 'EXECUTED');
+  const state = await readTestJson(path.join(first.runDir, 'state.json'));
+  assert.deepEqual(stageTwo, new Set(tasks.map(({ role }) => role)));
+  for (const task of state.plan.tasks) {
+    const expected = await computeInputDigest(task, ws, () => null, DEFAULT_LIMITS.maxInputBytesPerCall, contract);
+    assert.equal(state.nodes[task.id].inputDigest, expected);
+    assert.notEqual(expected, await computeInputDigest(task, ws, () => null, DEFAULT_LIMITS.maxInputBytesPerCall));
+  }
+  assert.equal((await svc.reviewRun(args(first.runId))).verdict, 'PASS');
+  assert.equal(cliReviews, 1);
+  await svc.saveUserSettings({ roles: { review: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' } } });
+  const copied = await lock(plan, first.runId);
+  const ids = tasks.map(({ id }) => id);
+  assert.deepEqual(copied.inheritedTasks, ids);
+  const copiedState = await readTestJson(path.join(copied.runDir, 'state.json'));
+  assert.equal((await svc.reviewRun(args(copied.runId))).verdict, 'PASS');
+  assert.equal(apiReviews, 1);
+  const amended = await lock({ ...plan, sharedContract: contract.replace('4 类', '5 类') }, copied.runId);
+  assert.notEqual(amended.planHash, copied.planHash);
+  assert.deepEqual(amended.inheritedTasks, []);
+  assert.deepEqual(amended.seededTasks, ids);
+  assert.deepEqual(amended.pendingTasks, ids);
+  const pending = await readTestJson(path.join(amended.runDir, 'state.json'));
+  assert.notEqual(pending.fingerprint, copiedState.fingerprint);
+  assert.ok(Object.values(pending.nodes).every((node) => node.seededFrom === copied.runId && !node.inputDigest && !node.outputs.length));
+});
+
+test('the contract is bounded and counted in both sandbox and single-call lock budgets', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const sharedContract = '图表分辨率至少 300 dpi。';
+  for (const role of ['write', 'code']) {
+    const bare = validatePlan(planOf(textTask(role, { role })));
+    const task = bare.tasks[0];
+    const sandbox = role === 'code';
+    const bytes = sandbox ? estimateSandboxInputBytes(bare.name, task, [], DEFAULT_LIMITS, 'DeepSeek-V4.1-Flash-1017')
+      : Buffer.byteLength(WORKER_SYSTEM[role] + buildTaskPrompt(bare.name, task, []));
+    const svc = createFormationService({ env: testEnv(ws), enableSandbox: sandbox, limits: { maxInputBytesPerCall: bytes } });
+    const lock = (plan) => lockTestPlan(svc, { workspaceRoot: ws, plan });
+    await assert.rejects(lock({ ...bare, sharedContract }), { code: 'EINPUTPERCALL' });
+    const locked = await lock(bare);
+    await svc.closeRun({ workspaceRoot: ws, runId: locked.runId });
+  }
+  const plan = planOf(textTask('article'));
+  for (const value of [null, { filename: 'main.tex' }, '字'.repeat(4001), '\0', '\uD800']) {
+    assert.throws(() => validatePlan({ ...plan, sharedContract: value }), /sharedContract.*4000/);
+  }
+  assert.equal(validatePlan({ ...plan, sharedContract: '📄'.repeat(4000) }).sharedContract, '📄'.repeat(4000));
+  assert.deepEqual(validatePlan({ ...plan, sharedContract: ' \n ' }), validatePlan(plan));
+});
+
+test('plan lock flags missing deliverable extensions, the shared contract and unwired assembly inputs', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const svc = createFormationService({ env: testEnv(ws) });
+  const figures = textTask('graphics', { outputs: [{ path: 'plot.py', format: 'python' }] });
+  const text = textTask('chapters', { outputs: [{ path: 'sections/body.tex' }] });
+  const assemble = textTask('template', { instruction: '装配主模板并读取 plot.py 和 sections/body.tex。', dependsOn: ['chapters'] });
+  const userGoal = '读取原文件 input.odt，生成 main.tex，无需导出 .zip。最终交付 PDF、Word (.docx)、.xlsx、.pptx 和 HTML 成品。';
+  const args = { workspaceRoot: ws, userGoal, allowedReportOutputs: ['report/page.HTML'] };
+  const locked = await svc.planLock({ ...args, plan: planOf(figures, text, assemble) });
+  assert.match(locked.planWarnings[0], /sharedContract.*共享文件名.*标签归属.*统计口径.*分辨率/);
+  assert.match(locked.planWarnings[1], /template.*plot\.py.*body\.tex.*dependsOn.*inputs/);
+  const outputWarnings = locked.planWarnings.filter((warning) => /Stage 3 Review 将据此判 BLOCK/.test(warning));
+  assert.deepEqual(outputWarnings.map((warning) => warning.match(/交付 (\.\w+)/)[1]), ['.pdf', '.docx', '.xlsx', '.pptx']);
+  await svc.closeRun({ workspaceRoot: ws, runId: locked.runId });
+  const correctedPlan = { ...planOf(figures, text, { ...assemble, dependsOn: ['graphics', 'chapters'], inputs: [
+    { from: 'task', task: 'graphics', path: 'plot.py' }, { from: 'task', task: 'chapters', path: 'sections/body.tex' },
+  ] }), sharedContract: '图由 plot.py 生成，摘要由主模板提供。' };
+  const corrected = await svc.planLock({ ...args, plan: correctedPlan,
+    allowedReportOutputs: [...args.allowedReportOutputs, 'report/main.PDF', 'report/main.docx', 'report/main.xlsx', 'report/main.pptx'] });
+  assert.equal(corrected.planWarnings, undefined);
+  await svc.closeRun({ workspaceRoot: ws, runId: corrected.runId });
+  const english = await svc.planLock({ workspaceRoot: ws, plan: planOf(text),
+    userGoal: 'Read source.pdf. Do not export a .pptx. Deliver final/report.docx and HTML.' });
+  assert.deepEqual(english.planWarnings.map((warning) => warning.match(/交付 (\.\w+)/)[1]), ['.docx', '.html']);
+});
+
+test('whitelist-only relocks recover a plan-level BLOCK with zero Stage 2 calls and a fresh guard unlock', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const report = 'reports/final.PDF';
+  const target = 'publish/worker.txt';
+  let stageTwoCalls = 0;
+  let reviewCalls = 0;
+  const svc = createFormationService({ env: testEnv(ws), fetchImpl: async (_url, { body }) => {
+    stageTwoCalls++;
+    const id = promptTask(JSON.parse(body).messages[1].content);
+    return workerReply({ [`${id}.txt`]: 'reviewed content' });
+  }, codexImpl: async ({ cwd }) => {
+    reviewCalls++;
+    const material = await fs.readFile(path.join(cwd, 'USER_GOAL.md'), 'utf8');
+    return material.includes(report) ? reviewReply() : reviewReply([{
+      location: 'allowedReportOutputs', kind: 'plan', issue: 'PDF path is missing', impact: 'Cannot publish', fix: 'Add output path',
+    }]);
+  } });
+  const plan = { ...planOf(textTask('worker'), textTask('analysis', { role: 'research' })), sharedContract: '统一指标定义。' };
+  const args = { workspaceRoot: ws, plan, userGoal: '请交付最终 PDF 报告。', allowedApplyTargets: ['old/worker.txt'] };
+  const first = await svc.planLock(args);
+  assert.ok(first.planWarnings.some((warning) => /\.pdf.*allowedReportOutputs.*BLOCK/.test(warning)));
+  const run = (runId) => ({ workspaceRoot: ws, runId });
+  assert.equal((await svc.executeRun(run(first.runId))).stage, 'EXECUTED');
+  assert.equal((await svc.reviewRun(run(first.runId))).verdict, 'BLOCK');
+  assert.equal((await svc.getDashboardView(run(first.runId))).run.canAutoRepair, false);
+
+  const corrected = { ...args, allowedReportOutputs: [report] };
+  const second = await svc.planLock({ ...corrected, inheritFromRunId: first.runId });
+  assert.equal(second.planHash, first.planHash);
+  assert.equal(second.planWarnings, undefined);
+  assert.equal(second.stage, 'EXECUTED');
+  assert.deepEqual(second.inheritedTasks, ['worker', 'analysis']);
+  assert.deepEqual(second.seededTasks, []);
+  assert.deepEqual(second.pendingTasks, []);
+  assert.equal((await svc.getStatus(run(second.runId))).budget.calls, 0);
+  const guard = (Path) => runGuard(ws, 'gemini-4-neon', 'write_file', { Path });
+  assert.equal((await guard(report)).decision, 'deny');
+  assert.equal((await svc.reviewRun(run(second.runId))).verdict, 'PASS');
+  assert.equal((await guard(report)).decision, 'allow');
+  assert.equal((await guard('reports/another.pdf')).decision, 'deny');
+
+  const third = await svc.planLock({ ...corrected, allowedApplyTargets: [target], inheritFromRunId: second.runId });
+  assert.equal(third.stage, 'EXECUTED');
+  assert.deepEqual(third.inheritedTasks, second.inheritedTasks);
+  assert.deepEqual(third.pendingTasks, []);
+  assert.equal((await guard(report)).decision, 'deny');
+  assert.equal((await svc.reviewRun(run(third.runId))).verdict, 'PASS');
+  const mappings = [{ taskId: 'worker', outputPath: 'worker.txt', targetPath: target }];
+  assert.equal((await svc.applyOutputs({ ...run(third.runId), mappings, dryRun: false })).ok, true);
+  assert.equal(await fs.readFile(path.join(ws, target), 'utf8'), 'reviewed content');
+  assert.equal(stageTwoCalls, 2);
+  assert.equal(reviewCalls, 3);
+});
+
+test('handoff carries pending drafts and a shared contract, and retry cannot auto-accept a pristine sandbox seed', async (t) => {
+  const source = await mkWorkspace();
+  const receiver = await mkWorkspace();
+  t.after(() => Promise.all([source, receiver].map((ws) => fs.rm(ws, { recursive: true, force: true }))));
+  const code = textTask('code', { role: 'code' });
+  const plan = { ...planOf(code), sharedContract: 'Count 4 groups' };
+  const makeService = (ws, fetchImpl) => createFormationService({ env: testEnv(ws), enableSandbox: true, fetchImpl });
+  const svc = makeService(source, async () => sandboxToolReply(1, ['write_file', { path: 'code.txt', content: 'Group count: 4' }]));
+  const original = await lockTestPlan(svc, { workspaceRoot: source, plan });
+  assert.equal((await svc.executeRun({ workspaceRoot: source, runId: original.runId })).stage, 'EXECUTED');
+  const sharedContract = 'Count 5 groups';
+  const pending = await lockTestPlan(svc, { workspaceRoot: source, plan: { ...plan, sharedContract }, inheritFromRunId: original.runId });
+  await fs.writeFile(path.join(pending.runDir, 'seeds/code/unregistered.txt'), 'not part of the saved draft');
+  const bundle = await svc.exportHandoff({ workspaceRoot: source, runId: pending.runId });
+  assert.equal(bundle.counts.seedFiles, 1);
+  assert.equal(bundle.counts.taskFiles, 0);
+  let calls = 0;
+  const importedSvc = makeService(receiver, async (_url, { body }) => {
+    const { messages } = JSON.parse(body);
+    assert.ok(messages[1].content.includes(sharedContract));
+    assert.ok(messages[1].content.includes(`PREVIOUS DRAFT (from ${original.runId}`));
+    if (++calls === 1) return new Response('temporary authorization failure', { status: 403 });
+    return sandboxToolReply(1, ['edit_file', { path: 'code.txt', old_text: 'count: 4', new_text: 'count: 5' }]);
+  });
+  const imported = await importedSvc.importHandoff({ workspaceRoot: receiver, bundlePath: bundle.bundlePath });
+  const args = { workspaceRoot: receiver, runId: imported.runId };
+  assert.equal((await importedSvc.getDashboardView(args)).run.nodes[0].seededFrom, original.runId);
+  assert.equal((await importedSvc.executeRun(args)).stage, 'FAILED');
+  const importedDir = path.join(receiver, '.formation/runs', imported.runId);
+  assert.equal(await fs.readFile(path.join(importedDir, 'sandbox/code/code.txt'), 'utf8'), 'Group count: 4');
+  await fs.rm(path.join(importedDir, 'sandbox/code/.sandbox_checkpoint.json'), { force: true });
+  assert.equal((await importedSvc.executeRun({ ...args, isResume: true, approveBlocked: true })).stage, 'EXECUTED');
+  assert.equal(await fs.readFile(path.join(importedDir, 'tasks/code/code.txt'), 'utf8'), 'Group count: 5');
+  assert.equal(calls, 2);
 });
 
 test('lock rejects binary output, unsafe script paths and sandbox mapping conflicts before execution', async (t) => {
@@ -4872,7 +5267,8 @@ test('handoff verifies and rebinds PASS to the new active run or returns it for 
   });
   const origin = makeService(sender);
   const allowed = ['report.txt'];
-  const plan = planOf(textTask('impl', { inputs: [{ from: 'workspace', path: '_work/spec.md' }] }));
+  const plan = { ...planOf(textTask('impl', { inputs: [{ from: 'workspace', path: '_work/spec.md' }] })),
+    sharedContract: '使用规格文件的精度口径。' };
   const locked = await lockTestPlan(origin, { workspaceRoot: sender, plan, specPath: '_work/spec.md',
     allowedReportOutputs: allowed, allowedApplyTargets: allowed });
   const source = { workspaceRoot: sender, runId: locked.runId };
@@ -5003,10 +5399,10 @@ test('dashboard copies original diagnostics and sends image edits while inheriti
   run = { runId: 'imported', name: '检查任务', stage: 'REVIEW_BLOCKED', isActive: true, review,
     canAutoRepair: false, autoRepairDisabledReason: '计划级阻断项', reviewImages: ['_work/old.png'],
     suggestedRepairs: [{ id: 'impl', feedback: 'candidate' }],
-    nodes: [node, { id: 'old', status: 'completed', inheritedFrom: 'previous' }] };
+    nodes: [node, { id: 'old', status: 'completed', inheritedFrom: 'previous' }, { id: 'revision', status: 'pending', seededFrom: 'previous' }] };
   await dashboard.refreshDashboard(false);
   const html = dashboard.renderDashboardHtml();
-  for (const part of ['复制排错提示词', '已继承', '计划级阻断项', 'EACCEPT', 'original &lt;raw error&gt;',
+  for (const part of ['复制排错提示词', '已继承', '带底稿修订', '计划级阻断项', 'EACCEPT', 'original &lt;raw error&gt;',
     'summary only', 'sandbox/impl/missing.txt', 'bad header', '_work/old.png', '审查深度随渠道']) {
     assert.ok(html.includes(part), part);
   }
@@ -5036,4 +5432,351 @@ test('dashboard copies original diagnostics and sends image edits while inheriti
   assert.equal(requests[1].name, 'formation_resume');
   assert.deepEqual([...requests[1].arguments.images], ['_work/new.png', '_work/second.png']);
   assert.equal(requests[1].arguments.reasoningEffort, 'max');
+
+  run = { ...run, reviewReasoningEffortOverride: 'low' };
+  await dashboard.refreshDashboard(false);
+  assert.match(dashboard.renderDashboardHtml(), /沿用审查深度（low）/);
+});
+
+test('LaTeX validation reports swallowed braces and duplicate labels, and ignores comments and literal examples', async () => {
+  const output = { path: 'body.tex', format: 'text' };
+  const caption = '\\caption{Accuracy reached 71.2% on the full dataset}\n';
+  await assert.rejects(validateOutput(output, caption, 'write', DEFAULT_LIMITS), /LaTeX body\.tex: L1.*未转义 %/);
+  await assert.rejects(validateOutput(output, '\\section{Top 50%}\ntext\n', 'research', DEFAULT_LIMITS), /L1.*右花括号/);
+  await assert.rejects(validateOutput(output, '\\caption{Top 50% on all trials\n', 'research', DEFAULT_LIMITS), /L1.*后续文字/);
+  await assert.rejects(validateOutput(output, '\\label{fig:test}\n\\label{fig:test}\n', 'figure', DEFAULT_LIMITS), /L2.*重复.*fig:test.*第 1 行/);
+  await assert.rejects(validateOutput(output, '\\label{fig:test}\n\\label % keep this comment\n  {fig:test}\n', 'figure', DEFAULT_LIMITS), /L2.*重复/);
+  const valid = [
+    '\\caption{Accuracy reached 71.2\\%}',
+    '\\section{Valid title 50% intended comment with } inside it',
+    '}',
+    '\\label{fig:test}% \\label{fig:test}',
+    'A normal trailing comment after 10% \\label{fig:test} and }',
+    '\\verb|\\label{fig:test} 99%}|',
+    '\\verb[\\label{fig:test}[ \\label{fig:second}',
+    '\\url{https://example.com/some%20path}',
+    '\\begin{verbatim}',
+    '\\label{fig:test}',
+    '\\caption{80%}',
+    '\\end{verbatim}',
+    '\\iffalse',
+    '\\label{fig:test}',
+    '\\fi',
+    '\\ifdefined\\optionalCommand \\label{fig:test}\\else\\label{fig:test}\\fi',
+    '\\newcommand{\\example}{%',
+    '  \\label{fig:test}}',
+    '\\\\label{fig:test}',
+  ].join('\r\n');
+  await validateOutput(output, valid, 'code', DEFAULT_LIMITS);
+});
+
+test('Stage 2 uses the rejected TeX response for local edits and preserves the other file', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, '.formation/runs/tex-retry');
+  const invalid = 'Keep this paragraph.\r\n\\caption{Accuracy 71.2% on all trials}\nKeep this line ending.\n';
+  const appendix = '\\label{app:item}\nThe second section.\n\\label{app:item}\n';
+  const companion = 'keep exactly\r\n';
+  let calls = 0;
+  const outputs = ['paper.tex', 'appendix.tex', 'refs.txt'].map((path) => ({ path }));
+  const result = await runPlan(planOf(textTask('paper', { outputs })), {
+    root: ws, runDir, roles: acceptanceRoles,
+    generate: async ({ prompt }) => {
+      if (++calls === 1) return { text: JSON.stringify({ summary: '', files: [
+        { path: 'paper.tex', content: invalid }, { path: 'appendix.tex', content: appendix }, { path: 'refs.txt', content: companion },
+      ] }) };
+      assert.ok(prompt.includes(invalid));
+      assert.match(prompt, /REPAIR NOTE[\s\S]*未转义 %[\s\S]*PREVIOUS DRAFT \(from last reply/);
+      assert.match(prompt, /LaTeX appendix\.tex: L3.*重复/);
+      return { text: JSON.stringify({ summary: '', files: [
+        { path: 'paper.tex', edits: [{ old_text: '71.2%', new_text: '71.2\\%' }] },
+        { path: 'appendix.tex', edits: [{ old_text: 'The second section.\n\\label{app:item}', new_text: 'The second section.\n\\label{app:second}' }] },
+        { path: 'refs.txt', unchanged: true },
+      ] }) };
+    },
+  });
+  assert.equal(result.ok, true, JSON.stringify(result.nodes));
+  assert.equal(calls, 2);
+  assert.equal(await fs.readFile(path.join(runDir, 'tasks/paper/paper.tex'), 'utf8'), invalid.replace('71.2%', '71.2\\%'));
+  assert.equal(await fs.readFile(path.join(runDir, 'tasks/paper/appendix.tex'), 'utf8'), appendix.replace(/\{app:item\}\n$/, '{app:second}\n'));
+  assert.equal(await fs.readFile(path.join(runDir, 'tasks/paper/refs.txt'), 'utf8'), companion);
+});
+
+test('Stage 3 TeX preflight blocks CLI and API reviews before invocation and reports file owners and lines', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  let reviewCalls = 0;
+  const svc = createFormationService({
+    env: testEnv(ws),
+    fetchImpl: async (_url, { body }) => {
+      const id = promptTask(JSON.parse(body).messages[1].content);
+      if (!id) {
+        reviewCalls++;
+        return Response.json({ choices: [{ finish_reason: 'stop', message: { content: reviewReply().text } }] });
+      }
+      const selected = id === 'paper' ? 'Body' : 'Placeholder';
+      return workerReply({ [id + '.tex']: [
+        '\\begin{abstract}' + selected + '\\end{abstract}',
+        '\\begin{IEEEkeywords}workflow\\end{IEEEkeywords}',
+        '\\label{fig:arch}',
+        '% 中文附注尚待补齐',
+      ].join('\n') });
+    },
+    codexImpl: async () => { reviewCalls++; return reviewReply(); },
+  });
+  const plan = planOf(...['paper', 'template'].map((id) => textTask(id, {
+    role: 'research', outputs: [{ path: id + '.tex' }],
+  })));
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan });
+  const args = { workspaceRoot: ws, runId: locked.runId };
+  assert.equal((await svc.executeRun(args)).stage, 'EXECUTED');
+  for (const channel of ['cli', 'api']) {
+    if (channel === 'api') await svc.saveUserSettings({ roles: { review: { channel: 'paratera', model: 'DeepSeek-V4.1-Flash-1017' } } });
+    const review = await svc.reviewRun(args);
+    assert.equal(review.stage, 'REVIEW_BLOCKED');
+    assert.match(review.summary, /LaTeX.*3 项阻断.*未调用/);
+    assert.deepEqual(review.blocking_issues.map(({ taskIds }) => taskIds), Array(3).fill(['paper', 'template']));
+    for (const [command, line] of [['\\begin{abstract}', 1], ['\\begin{IEEEkeywords}', 2], ['\\label{fig:arch}', 3]]) {
+      const item = review.blocking_issues.find(({ issue }) => issue.includes(command));
+      assert.equal(item.location, 'paper/paper.tex:L' + line);
+      assert.ok(item.issue.includes('template/template.tex:L' + line));
+    }
+    const status = await svc.getStatus(args);
+    assert.equal((await svc.getDashboardView(args)).run.canAutoRepair, true);
+    assert.ok(status.reviewPrecheckHits.some((hit) => hit.includes('防御性表达')));
+    assert.equal((await readTestJson(review.gateFile)).sandbox, 'preflight');
+  }
+  assert.equal(reviewCalls, 0);
+  assert.match(await fs.readFile(path.join(locked.runDir, 'review_bundle/PRECHECK.md'), 'utf8'), /重复定义.*IEEEkeywords/);
+});
+
+test('identical labels in independent LaTeX documents do not block their separate compilations', () => {
+  const main = '\\documentclass{article}\n\\begin{abstract}One\\end{abstract}\n\\label{sec:intro}\n';
+  const files = [
+    { taskId: 'one', path: 'one.tex', content: main + '\\input{parts/body}\n' },
+    { taskId: 'two', path: 'two.tex', content: main },
+  ];
+  assert.deepEqual(checkTexArtifacts(files), []);
+  files.push({ taskId: 'body', path: 'parts/body.tex', content: '\\label{sec:intro}\n' });
+  const issues = checkTexArtifacts(files);
+  assert.equal(issues.length, 1);
+  assert.deepEqual(issues[0].taskIds, ['one', 'body']);
+});
+
+test('same-run draft repair covers write, research and figure with a bounded, hash-checked baseline', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, '.formation/runs/same-run-draft');
+  const tasks = ['write', 'research', 'figure'].map((role) => textTask(role, {
+    role, outputs: [{ path: 'note.txt' }, { path: 'big.txt' }, { path: 'tampered.txt' }],
+  }));
+  const large = '旧稿'.repeat(1200);
+  let repair = false;
+  const options = {
+    root: ws, runDir, roles: acceptanceRoles, limits: { maxInputBytesPerCall: 3000 },
+    generate: async ({ role, prompt, system }) => {
+      if (!repair) return { text: JSON.stringify({ summary: '', files: [
+        { path: 'note.txt', content: 'prior ' + role + '\r\n' },
+        { path: 'big.txt', content: large },
+        { path: 'tampered.txt', content: 'verified original' },
+      ] }) };
+      assert.match(prompt, /REVIEW_REPAIR_FEEDBACK[\s\S]*Change one phrase/);
+      assert.ok(prompt.includes('prior ' + role + '\r\n'));
+      assert.doesNotMatch(prompt, /<<<big\.txt>>>|forged draft/);
+      assert.match(prompt, /Previous draft for "big\.txt" is available only for "unchanged":true/);
+      assert.ok(Buffer.byteLength(prompt + system) <= 3000);
+      return { text: JSON.stringify({ summary: '', files: [
+        { path: 'note.txt', edits: [{ old_text: 'prior', new_text: 'revised' }] },
+        { path: 'big.txt', unchanged: true },
+        { path: 'tampered.txt', content: 'verified original' },
+      ] }) };
+    },
+  };
+  assert.equal((await runPlan(planOf(...tasks), options)).ok, true);
+  for (const { id } of tasks) await fs.writeFile(path.join(runDir, 'tasks', id, 'tampered.txt'), 'forged draft');
+  repair = true;
+  const result = await runPlan(planOf(...tasks), { ...options, repairId: 'round-one',
+    repairNotes: Object.fromEntries(tasks.map(({ id }) => [id, 'Change one phrase.'])) });
+  assert.equal(result.ok, true, JSON.stringify(result.nodes));
+  const state = await readTestJson(path.join(runDir, 'state.json'));
+  for (const { id } of tasks) {
+    assert.match(state.nodes[id].seedDiagnostics.join('\n'), /tampered\.txt.*哈希/);
+    assert.match(state.nodes[id].seedDiagnostics.join('\n'), /big\.txt.*输入预算/);
+    assert.equal(await fs.readFile(path.join(runDir, 'tasks', id, 'note.txt'), 'utf8'), 'revised ' + id + '\r\n');
+    assert.equal(await fs.readFile(path.join(runDir, 'tasks', id, 'big.txt'), 'utf8'), large);
+  }
+});
+
+test('a joint paper and sandbox QA repair tests real upstream files and only reruns affected readers', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const calls = new Map();
+  const original = '\\includegraphics{fig_guidance_loop.pdf}\n';
+  const previousCheck = 'assert len(figures) > 0';
+  const requiredCheck = 'assert figures == ["fig_system_arch.pdf", "fig_results.pdf", "fig_data.pdf"]';
+  const testScript = [
+    'from pathlib import Path',
+    'figures = Path("figures.txt").read_text(encoding="utf-8").splitlines()',
+    'paper = Path("paper.tex").read_text(encoding="utf-8")',
+    previousCheck,
+  ].join('\n') + '\n';
+  const issues = [{ taskIds: ['paper', 'qa'], location: 'paper/paper.tex:1', kind: 'contract',
+    issue: 'Report and QA disagree with figure inventory.',
+    fix: 'paper: reference fig_system_arch.pdf. qa: check the full figure inventory and actual paper reference.' }];
+  let reviewCalls = 0;
+  const svc = createFormationService({ enableSandbox: true, env: testEnv(ws),
+    fetchImpl: async (_url, { body }) => {
+      const { messages } = JSON.parse(body);
+      const prompt = messages[1].content;
+      const id = promptTask(prompt);
+      const attempt = (calls.get(id) ?? 0) + 1;
+      calls.set(id, attempt);
+      if (id === 'inventory') return workerReply({ 'figures.txt': 'fig_system_arch.pdf\nfig_results.pdf\nfig_data.pdf\n' });
+      if (id === 'paper') {
+        if (attempt === 1) return workerReply({ 'paper.tex': original, 'stable.txt': 'fixed text' });
+        assert.ok(prompt.includes(original));
+        assert.match(prompt, /跨节点问题只执行 paper[\s\S]*关联 qa/);
+        return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+          summary: 'local edit', files: [
+            { path: 'paper.tex', edits: [{ old_text: 'fig_guidance_loop.pdf', new_text: 'fig_system_arch.pdf' }] },
+            { path: 'stable.txt', unchanged: true },
+          ],
+        }) } }] });
+      }
+      if (id === 'qa') {
+        assert.match(messages[0].content, /real upstream files in COPIED INPUTS[\s\S]*fixture-only test does not verify/);
+        assert.match(prompt, /task:paper:paper\.tex/);
+        assert.match(prompt, /task:inventory:figures\.txt/);
+        if (attempt === 1) return sandboxToolReply(attempt,
+          ['write_file', { path: 'verify.py', content: testScript }],
+          ['run_test', { command: 'python', args: ['verify.py'] }]);
+        assert.equal(attempt, 2, JSON.stringify(messages.at(-1)));
+        assert.match(prompt, /跨节点问题只执行 qa[\s\S]*关联 paper/);
+        assert.match(prompt, /PREVIOUS DRAFT \(from previous iteration.*\n.*\nverify\.py/);
+        return sandboxToolReply(attempt, ['edit_file', { path: 'verify.py', old_text: previousCheck,
+          new_text: requiredCheck + '\nassert figures[0] in paper and "fig_guidance_loop.pdf" not in paper' }],
+          ['run_test', { command: 'python', args: ['verify.py'] }]);
+      }
+      if (id === 'changed' && attempt === 2) {
+        assert.match(prompt, /INPUTS:[\s\S]*fig_system_arch\.pdf[\s\S]*PREVIOUS DRAFT/);
+      }
+      return workerReply({ [id + '.txt']: 'checked upstream revision ' + attempt });
+    },
+    codexImpl: async () => reviewReply(++reviewCalls === 1 ? issues : []),
+  });
+  const fromPaper = (p) => ({ from: 'task', task: 'paper', path: p });
+  const plan = { ...planOf(
+    textTask('inventory', { outputs: [{ path: 'figures.txt' }] }),
+    textTask('paper', { outputs: [{ path: 'paper.tex' }, { path: 'stable.txt' }] }),
+    textTask('qa', { role: 'code', instruction: 'Validate upstream paper.tex and figures.txt against the full plan.',
+      dependsOn: ['paper', 'inventory'], inputs: [fromPaper('paper.tex'), { from: 'task', task: 'inventory', path: 'figures.txt' }],
+      outputs: [{ path: 'verify.py', format: 'python' }], requireTest: true, testCommand: { command: 'python', args: ['verify.py'] } }),
+    textTask('stable', { dependsOn: ['paper'], inputs: [fromPaper('stable.txt')] }),
+    textTask('changed', { dependsOn: ['paper'], inputs: [fromPaper('paper.tex')] }),
+    textTask('ordered', { dependsOn: ['changed'] }),
+  ), sharedContract: 'The first figure is fig_system_arch.pdf. The complete figure inventory contains three figures.' };
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan });
+  assert.equal(locked.planWarnings, undefined);
+  const args = { workspaceRoot: ws, runId: locked.runId };
+  assert.equal((await svc.executeRun(args)).stage, 'EXECUTED');
+  await fs.writeFile(path.join(locked.runDir, 'sandbox/qa/verify.py'), 'corrupted staging copy');
+  assert.equal((await svc.reviewRun(args)).verdict, 'BLOCK');
+  const repaired = await svc.executeRun({ ...args, isResume: true, autoReview: true });
+  assert.equal(repaired.stage, 'REVIEW_PASSED', JSON.stringify(repaired));
+  for (const id of ['paper', 'qa', 'changed']) assert.equal(calls.get(id), 2, id);
+  for (const id of ['inventory', 'stable', 'ordered']) assert.equal(calls.get(id), 1, id);
+  assert.match(await fs.readFile(path.join(locked.runDir, 'tasks/qa/verify.py'), 'utf8'), /fig_system_arch\.pdf.*fig_results\.pdf.*fig_data\.pdf/);
+  const evidence = await readTestJson(path.join(locked.runDir, 'tasks/qa/.sandbox_evidence.json'));
+  assert.equal(evidence.testLogs.at(-1).exitCode, 0);
+  const incomplete = await lockTestPlan(svc, { workspaceRoot: ws, inheritFromRunId: locked.runId, plan: { ...plan, tasks: plan.tasks.map((task) =>
+    task.id === 'qa' ? { ...task, id: 't5', instruction: 'Generate the IEEE LaTeX template and QA script for paper.tex and figures.txt.',
+      inputs: [fromPaper('paper.tex')] } : task) } });
+  assert.ok(incomplete.planWarnings.some((warning) => /t5.*figures\.txt.*真实上游文件.*合成夹具/.test(warning)));
+});
+
+test('review timeouts cover all five effort levels and explicit CLI effort survives manual and automatic reviews', async (t) => {
+  assert.deepEqual(['low', 'medium', 'high', 'xhigh', 'max'].map(reviewTimeoutForEffort), [360000, 360000, 600000, 600000, 600000]);
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const efforts = [];
+  let calls = 0;
+  const issue = { location: 'draft/draft.txt:1', issue: 'Fix the draft.', taskIds: ['draft'] };
+  const svc = createFormationService({ env: testEnv(ws, { CODEX_REVIEW_EFFORT: 'medium' }),
+    fetchImpl: async () => workerReply({ 'draft.txt': 'draft ' + ++calls }),
+    codexImpl: async ({ reasoningEffort }) => {
+      efforts.push(reasoningEffort);
+      return reviewReply(efforts.length < 5 ? [issue] : []);
+    },
+  });
+  const locked = await lockTestPlan(svc, { workspaceRoot: ws, plan: planOf(textTask('draft')) });
+  const args = { workspaceRoot: ws, runId: locked.runId };
+  await svc.executeRun(args);
+  assert.equal((await svc.reviewRun(args)).reasoningEffort, 'medium');
+  assert.equal((await svc.reviewRun({ ...args, reasoningEffort: 'low' })).reasoningEffort, 'low');
+  assert.equal((await svc.reviewRun(args)).reasoningEffort, 'low');
+  const automatic = await svc.executeRun({ ...args, isResume: true, autoReview: true });
+  assert.equal(automatic.review.reasoningEffort, 'low');
+  assert.match(automatic.lastError, /相同的阻断项/);
+  assert.equal((await svc.reviewRun({ ...args, reasoningEffort: 'high' })).stage, 'REVIEW_PASSED');
+  assert.deepEqual(efforts, ['medium', 'low', 'low', 'low', 'high']);
+  const manifest = await readTestJson(path.join(locked.runDir, 'manifest.json'));
+  assert.equal(manifest.reviewReasoningEffort, 'high');
+  assert.equal(manifest.reviewReasoningEffortOverride, 'high');
+  assert.equal((await readTestJson(path.join(locked.runDir, 'review_gate.json'))).reasoningEffort, 'high');
+});
+
+test('single-call generation refuses to publish against a changed workspace input and resumes on the current bytes', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, '.formation/runs/input-race');
+  const source = path.join(ws, '_work/spec.md');
+  await fs.writeFile(source, 'source before the call');
+  let calls = 0;
+  const task = textTask('draft', { inputs: [{ from: 'workspace', path: '_work/spec.md' }] });
+  const options = {
+    root: ws, runDir, roles: acceptanceRoles,
+    generate: async ({ prompt }) => {
+      if (++calls === 1) {
+        assert.match(prompt, /source before the call/);
+        await fs.writeFile(source, 'source after the call');
+      } else {
+        assert.match(prompt, /source after the call/);
+      }
+      return { text: JSON.stringify({ summary: '', files: [{ path: 'draft.txt', content: 'answer ' + calls }] }) };
+    },
+  };
+  const failed = await runPlan(planOf(task), options);
+  assert.equal(failed.nodes[0].error.code, 'EINPUTCHANGED');
+  await assert.rejects(fs.stat(path.join(runDir, 'tasks/draft/draft.txt')), { code: 'ENOENT' });
+  assert.equal((await runPlan(planOf(task), options)).ok, true);
+  assert.equal(await fs.readFile(path.join(runDir, 'tasks/draft/draft.txt'), 'utf8'), 'answer 2');
+});
+
+test('an explicit repair restarts non-sandbox code steps instead of accepting a stale partial checkpoint', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const runDir = path.join(ws, '.formation/runs/partial-repair');
+  const steps = [];
+  let repair = false;
+  const outputs = [1, 2, 3].map((n) => ({ path: 'step-' + n + '.txt' }));
+  const options = {
+    root: ws, runDir, roles: acceptanceRoles,
+    generate: async ({ prompt }) => {
+      const step = Number(/\[AUTO PER-FILE STEP (\d)/.exec(prompt)[1]);
+      steps.push(step);
+      if (!repair && step === 2) throw Object.assign(new Error('Provider stopped after step one'), { code: 'EPROVIDER' });
+      if (repair && step === 1) assert.match(prompt, /PREVIOUS DRAFT[\s\S]*original output/);
+      return { text: JSON.stringify({ summary: '', files: [
+        { path: outputs[step - 1].path, content: repair ? 'fixed output' : 'original output' },
+      ] }) };
+    },
+  };
+  const plan = planOf(textTask('code', { role: 'code', outputs }));
+  assert.equal((await runPlan(plan, options)).ok, false);
+  assert.equal((await readTestJson(path.join(runDir, 'state.json'))).nodes.code.partialOutputs.length, 1);
+  repair = true;
+  const result = await runPlan(plan, { ...options, repairId: 'fix', repairNotes: { code: 'Fix the first output and align the others.' } });
+  assert.equal(result.ok, true, JSON.stringify(result.nodes));
+  assert.deepEqual(steps, [1, 2, 1, 2, 3]);
+  assert.equal(await fs.readFile(path.join(runDir, 'tasks/code/step-1.txt'), 'utf8'), 'fixed output');
 });

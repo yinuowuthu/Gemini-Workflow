@@ -5,7 +5,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
-  applySearchReplaceEdits, atomicWriteFile, BUDGET_EXHAUSTED, DEFAULT_LIMITS, effectiveBudgetLimits, inside,
+  applySearchReplaceEdits, atomicWriteFile, BUDGET_EXHAUSTED, DEFAULT_LIMITS, effectiveBudgetLimits, filePathsConflict, inside,
   normalizeLimits, normalizeTestCommand, requiresSandboxTest, sandboxFilePath, SANDBOX_BATCH_DIR as BATCH_DIR,
   SANDBOX_RESERVED_NAMES as SKIP, SANDBOX_TEST_DIR as TEST_DIR, validateOutput,
 } from './core.mjs';
@@ -117,7 +117,7 @@ function describeInput(input, rel, bytes) {
   return symbols.length ? `${size}: ${symbols.join(', ')}` : size;
 }
 
-function sandboxMessages(planName, task, inputIndex, notes = []) {
+function sandboxMessages(planName, task, inputIndex, notes = [], sharedContract) {
   const mapped = task.outputs.some((output) => output.fromScratch !== undefined);
   const requiresTest = requiresSandboxTest(task);
   return [
@@ -125,6 +125,7 @@ function sandboxMessages(planName, task, inputIndex, notes = []) {
       `Implement the task using these tools. Use write_file or write_files to prepare disposable test scripts and fixtures under ${TEST_DIR}/. Deliver up to 128 KiB per file and 256 KiB per node of UTF-8 text by default.`,
       'SANDBOX RULES (strict): ' + GENERATED_OUTPUT_HELP + collectionHelp(requiresTest) +
         ' Python writes only to the assigned test output directory. Invoke scripts with run_test; subprocess, os.system, and network calls are disabled.',
+      'For cross-task assembly, templates and QA, verify against the real upstream files in COPIED INPUTS. Assert the planned file set, names, counts and interface ownership. Synthetic fixtures may supplement edge-case checks. A subset or fixture-only test does not verify the integration. Report missing upstream inputs explicitly.',
       `BUILTIN READ-ONLY KITS (already on sys.path, do NOT inspect their source):`,
       `- metrics_kit: round_half_up(value, digits=1) -> str, round_float(value, digits=1) -> float, pct_change(baseline, current, digits=1) -> dict, summarize_series(values, digits=2) -> dict, check_threshold(value, limit, op="<=", pass_label="达标", fail_label="未达标") -> dict, save_metrics_json(path, data) -> Path`,
       `- plot_kit: OKABE_ITO, LINE_STYLES, MARKERS, setup_sci_style(base_size=10.5), create_figure(width_cm=15.0, height_cm=6.5, nrows=1, ncols=1, **kwargs), style_axes(ax, xlabel="", ylabel="", panel_label="", grid=True, top_right_off=True), save_figure(fig, out_dir, stem, dpi=600)`,
@@ -133,6 +134,7 @@ function sandboxMessages(planName, task, inputIndex, notes = []) {
     ].join('\n') },
     { role: 'user', content: [
       `PLAN: ${planName}\nTASK: ${task.id}\n${task.instruction}`,
+      sharedContract && `SHARED CONTRACT (applies to all tasks):\n${sharedContract}`,
       `COPIED INPUTS:\n${inputIndex.join('\n')}`,
       `REQUIRED OUTPUTS:\n${JSON.stringify(task.outputs)}`,
       requiresTest && 'Host acceptance requires a passing run_test for the current executable revision.',
@@ -154,7 +156,7 @@ function lineRange({ start_line: start = 1, end_line: end = start + MAX_READ_LIN
   return [start, Math.min(end, start + maxLines - 1)];
 }
 
-export function estimateSandboxInputBytes(planName, task, parts, limits, model) {
+export function estimateSandboxInputBytes(planName, task, parts, limits, model, sharedContract) {
   const index = [];
   for (const { label, bytes, text } of parts) {
     const rel = label.replace(/^(?:workspace:|task:[a-z][a-z0-9-]*:)/, '');
@@ -162,7 +164,7 @@ export function estimateSandboxInputBytes(planName, task, parts, limits, model) 
     const output = task.outputs.find(({ path: name }) => name.toLowerCase() === rel.toLowerCase());
     index.push(describeInput(label, output?.path || rel, bytes ?? Buffer.from(text, 'utf8')));
   }
-  return Buffer.byteLength(JSON.stringify(sandboxRequest(model, sandboxMessages(planName, task, index), limits.maxOutputTokensPerCall)));
+  return Buffer.byteLength(JSON.stringify(sandboxRequest(model, sandboxMessages(planName, task, index, [], sharedContract), limits.maxOutputTokensPerCall)));
 }
 
 export function compactMessages(messages, maxBytes) {
@@ -617,6 +619,7 @@ function buildRuleBasedTriage({
 
 export async function runSandboxTask({
   task, planName, rootReal, runDir, parts = [], baseTexts, limits, endpoint, signal, onStep, inputDigest, getBudget, sealOnly,
+  sharedContract, seededFrom, seedFiles = [], seedPaths = seedFiles.map((file) => file.path), noteSeed,
   budgetLimits,
   executeTest = runTest,
   repairFeedback, humanGuidance,
@@ -700,8 +703,13 @@ export async function runSandboxTask({
   const python = await findPython(sandboxDir).catch(() => null);
   const pythonStat = python && await fs.stat(python).catch(() => null);
   const testTimeoutMs = limits.testTimeoutMs ?? DEFAULT_LIMITS.testTimeoutMs;
-  const contractDigest = digest(JSON.stringify([task.id, task.role, task.instruction, task.outputs, requiresTest, repairId, repairFeedback]));
-  const inputs = inputDigest ?? digest(JSON.stringify(parts.map((p) => [p.label, digest(p.bytes ?? p.text)])));
+  const contract = [task.id, task.role, task.instruction, task.outputs, requiresTest, repairId, repairFeedback];
+  if (sharedContract) contract.push(sharedContract);
+  const contractDigest = digest(JSON.stringify(contract));
+  const inputs = inputDigest ?? digest(JSON.stringify([
+    ...parts.map((p) => [p.label, digest(p.bytes ?? p.text)]),
+    ...(sharedContract ? [['sharedContract', sharedContract]] : []),
+  ]));
   const generationParts = [contractDigest, inputs, endpoint.baseUrl, endpoint.model, python, pythonStat?.mtimeMs, pythonStat?.size];
   const generation = digest(JSON.stringify([...generationParts, task.testCommand, testTimeoutMs]));
   const currentCheckpoint = savedCheckpoint?.version === CHECKPOINT_VERSION;
@@ -709,7 +717,7 @@ export async function runSandboxTask({
   const oldGeneration = currentCheckpoint && savedCheckpoint.generation === digest(JSON.stringify(generationParts));
   const handoffCheckpoint = currentCheckpoint && savedCheckpoint.handoffInherited === true &&
     savedCheckpoint.contractDigest === contractDigest && savedCheckpoint.inputDigest === inputs;
-  const legacyCheckpoint = savedCheckpoint && savedCheckpoint.version === undefined && !inputsChanged &&
+  const legacyCheckpoint = savedCheckpoint && savedCheckpoint.version === undefined && !inputsChanged && !sharedContract &&
     savedCheckpoint.repairId === repairId && (!repairFeedback || repairId);
   const checkpoint = sameGeneration || oldGeneration || handoffCheckpoint || legacyCheckpoint ? savedCheckpoint : null;
   if (previous && reuseSandbox && !sameGeneration && !oldGeneration && !handoffCheckpoint && (inputsChanged || currentCheckpoint)) {
@@ -738,9 +746,36 @@ export async function runSandboxTask({
     [...copied].filter(([key]) => outputs.has(key)).map(([key, input]) => [key, input.hash])
   )));
 
+  const seedKeys = new Set(seedPaths.map((rel) => rel.toLowerCase()));
+  const drafts = new Map();
+  for (const file of seedFiles) {
+    signal?.throwIfAborted();
+    const key = file.path.toLowerCase();
+    const output = outputs.get(key);
+    const input = copied.get(key);
+    const sameWorkspaceBase = file.previous && input?.label.startsWith('workspace:') &&
+      (priorInputs ? priorInputs[key] === input.hash : !inputsChanged);
+    if ((!sameWorkspaceBase && [...copied.values()].some((input) => filePathsConflict(input.rel, file.path))) ||
+        (!output && [...outputs.keys()].some((rel) => filePathsConflict(rel, file.path)))) continue;
+    try {
+      const rel = sandboxFilePath(output?.path || file.path, 'sandbox draft path');
+      if (!mapped.has(key)) {
+        const dest = await checkedPath(outputRoot(key), rel, { makeDirs: true, missing: true });
+        const existing = await fs.lstat(dest).catch((e) => { if (e.code === 'ENOENT') return null; throw e; });
+        if (!existing || (file.previous && !checkpoint)) await atomicWriteFile(dest, file.buf);
+      }
+      // Mapped drafts are visible to read_file, outside the executable test tree and its fresh batches.
+      drafts.set(key, { ...file, path: rel });
+    } catch {
+      noteSeed?.(`底稿 ${file.path} 无法安全写入新沙箱，已跳过。`);
+    }
+  }
+
   const baselineFor = (key) => {
     const text = baseTexts?.get(key);
-    return copied.get(key) ?? (text === undefined ? null : { hash: digest(text), bytes: Buffer.byteLength(text) });
+    const draft = drafts.get(key);
+    return copied.get(key) ?? (draft && { hash: draft.hash, bytes: draft.buf.length }) ??
+      (text === undefined ? null : { hash: digest(text), bytes: Buffer.byteLength(text) });
   };
   const touched = new Set();
   const touchedHashes = new Map();
@@ -765,7 +800,7 @@ export async function runSandboxTask({
         } else if (sameGeneration || oldGeneration || handoffCheckpoint) {
           if (recorded !== hash) continue;
         } else {
-          if (requiresTest) continue;
+          if (requiresTest || repairFeedback || seedKeys.has(key)) continue;
           const input = copied.get(key);
           const retainsBaseline = input?.label.startsWith('workspace:') && priorInputs?.[key] === input.hash;
           if ((inputsChanged || currentCheckpoint) && !retainsBaseline) continue;
@@ -802,8 +837,14 @@ export async function runSandboxTask({
       preserved.length && `RESUMED SANDBOX PROGRESS: 以下输出文件已保留上次写入内容，请直接在此基础上继续检查、补全与测试，不要推倒重写。\n${preserved.join('\n')}`,
       checkpointNote,
       humanGuidance && `HUMAN GUIDANCE (user direction for this resume):\n${humanGuidance}`,
-      repairFeedback && `REVIEW REPAIR FEEDBACK:\n${repairFeedback}`,
-  ]);
+      repairFeedback && `REVIEW REPAIR FEEDBACK:\n${repairFeedback}\nUse exact edits on the prior outputs and preserve unaffected content. Re-submit unchanged direct outputs byte-for-byte and rerun required tests against the current real inputs.`,
+  ], sharedContract);
+  const baseUserContent = messages[1].content;
+  const draftSources = [...new Set([...drafts.values()].map((file) => file.previous ? 'previous iteration' : seededFrom))];
+  const draftNote = drafts.size && `\n\nPREVIOUS DRAFT (from ${draftSources.join(', ')}, revise in place per new instruction)\n` +
+    '以下文件继承自上一轮产出作为初始底稿。请按本轮指令定点修改，优先使用 edit_file，保留无需修改的内容。' +
+    '直接输出须由本轮明确提交并验证，fromScratch 输出须由本轮通过的测试重新生成。\n' +
+    [...drafts].map(([key, { path: rel }]) => rel + (mapped.has(key) || !outputs.has(key) ? ' (read-only reference)' : '')).join('\n');
   const testLogs = sameGeneration && Array.isArray(checkpoint.testLogs) ? checkpoint.testLogs.slice(-4) : [];
   const calls = [];
   const seenListings = new Set();
@@ -817,12 +858,17 @@ export async function runSandboxTask({
     const rel = relPath(rawPath);
     const key = rel.toLowerCase();
     const batch = verified.get(key)?.batch;
-    if (mapped.has(key) && !batch) throw new Error('Mapped output has not been verified');
-    const abs = await checkedPath(outputRoot(key), batch ? batchSource(key, batch) : outputs.get(key)?.path || rel);
-    if ((await fs.stat(abs)).size > Math.max(limits.maxArtifactBytes, limits.maxInputBytesPerCall)) {
-      throw new Error('File is too large to read using sandbox tools');
+    let buf;
+    if (mapped.has(key) && !batch) {
+      buf = drafts.get(key)?.buf;
+      if (!buf) throw new Error('Mapped output has not been verified');
+    } else {
+      const abs = await checkedPath(outputRoot(key), batch ? batchSource(key, batch) : outputs.get(key)?.path || rel);
+      if ((await fs.stat(abs)).size > Math.max(limits.maxArtifactBytes, limits.maxInputBytesPerCall)) {
+        throw new Error('File is too large to read using sandbox tools');
+      }
+      buf = await fs.readFile(abs);
     }
-    const buf = await fs.readFile(abs);
     const lines = utf8.decode(buf).split(/\r?\n/);
     const last = Math.min(end, start + MAX_READ_LINES - 1, lines.length);
     const fullText = lines.slice(start - 1, last).join('\n');
@@ -1352,6 +1398,7 @@ export async function runSandboxTask({
         const compactThreshold = Math.floor(inputCap * COMPACT_TRIGGER_RATIO);
         const compactTarget = Math.floor(inputCap * COMPACT_TARGET_RATIO);
         const requestTokens = Math.min(maxTokens, outputLeft);
+        messages[1].content = baseUserContent + (draftNote || '');
         const request = sandboxRequest(endpoint.model, messages, requestTokens);
         let body = JSON.stringify(request);
         if (Buffer.byteLength(body) > compactThreshold) {
@@ -1364,6 +1411,11 @@ export async function runSandboxTask({
             const withIndex = JSON.stringify({ ...request, messages: indexedMessages });
             if (Buffer.byteLength(withIndex) <= compactThreshold) body = withIndex;
           }
+        }
+        if (Buffer.byteLength(body) > inputCap && draftNote) {
+          messages[1].content = baseUserContent;
+          body = JSON.stringify(request);
+          noteSeed?.('底稿文件列表超出沙箱调用的可用输入预算，已省略列表。');
         }
         if (Buffer.byteLength(body) > inputCap && messages.length > 2) {
           const feedback = ['Host compacted an oversized exchange. Continue with small tool calls.',

@@ -1027,7 +1027,8 @@ function renderDashboardHtml() {
   if (run.stage === 'EXECUTED' || run.stage === 'REVIEW_BLOCKED') {
     leftCtrls.push(`
       <select id="dash-effort-select" class="select-sm" title="独立审查推理深度">
-        <option value="" ${state.dashReviewEffort ? '' : 'selected'}>审查深度随渠道</option>
+        <option value="" ${state.dashReviewEffort ? '' : 'selected'}>${run.reviewReasoningEffortOverride
+          ? `沿用审查深度（${esc(run.reviewReasoningEffortOverride)}）` : '审查深度随渠道'}</option>
         ${['low', 'medium', 'high', 'xhigh', 'max'].map((e) => `<option value="${e}" ${state.dashReviewEffort === e ? 'selected' : ''}>审查深度: ${e}</option>`).join('')}
       </select>
     `);
@@ -1232,6 +1233,7 @@ function renderDashboardHtml() {
               <code class="tag">${esc(n.role)}</code>
               <span class="badge ${stageBadgeClass(n.status)}">${n.status === 'running' ? '<span class="pulse-dot"></span>' : ''}${esc(n.status)}</span>
               ${n.inheritedFrom ? `<span class="badge badge-ok" title="继承自 ${esc(n.inheritedFrom)}">已继承</span>` : ''}
+              ${n.seededFrom && n.status !== 'completed' ? `<span class="badge badge-info" title="底稿来自 ${esc(n.seededFrom)}">带底稿修订</span>` : ''}
               ${n.blockReason ? `<code class="tag">${esc(n.blockReason)}</code>` : ''}
               ${n.verification ? `<span class="tag">已验证 ${esc(n.verification.verifiedCount)}/${esc(n.verification.totalOutputs)}</span>` : ''}
               <span class="tag tag-subtle">${esc(routeStr)}</span>

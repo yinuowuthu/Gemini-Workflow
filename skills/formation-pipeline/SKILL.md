@@ -23,6 +23,9 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
   用户确认后，主会话调用 formation_plan_lock
     -> plan.name 必须使用清晰可读的中文任务名（如“商飞1124报告修订与排队建模”），禁止仅用英文缩写或代号
     -> 严格校验 JSON DAG 计划 + 输入/输出白名单 + 报告路径白名单
+    -> 有两个及以上并行节点或存在跨节点装配时，必须在 plan.sharedContract 统一锁定共享文件名、摘要和图表标签的唯一归属、统计口径与分组数、表格列头、格式和分辨率门槛。读取上游产物时声明 dependsOn 和 inputs。
+    -> 装配、模板和质检节点须在 dependsOn 和 inputs 接入验收所需的真实上游文件。按锁定计划用真实文件验证完整集合、文件名、数量及标签和摘要等共享定义的归属。合成夹具只补充边界测试。缺少真实输入时列出具体文件，修正计划后再验收。
+    -> 将原始目标明确要求的 PDF、DOCX、XLSX、PPTX、HTML 等成品路径逐项加入 allowedReportOutputs，锁计划后核对 planWarnings。
     -> 按预算拆分：节点 ≤ 12，单次输入 ≤ 384 KiB，总输入 ≤ 256 MiB，单产物 ≤ 128 KiB，单节点全部产物合计 ≤ 256 KiB。code 沙箱每段最多 50 轮，整轮默认最多 1000 次调用、60 分钟。
        锁计划时预检工作区输入，并估算非沙箱节点内联的上游产物大小。大文档可先用 docx_index.py 转成索引或切片。
     -> 职责解耦与防连坐：Stage 2 专注代码、数据计算、绘图脚本与 Word 排版脚本，正式中文报告正文默认留到 Stage 4 由 Gemini 撰写；若确需 Stage 2 产初稿，严禁把 `code` 排版脚本挂在 `write` 节点下游（脚本应通过 CLI 参数读取文本），防止改两行文字导致下游代码节点连坐重跑
@@ -56,7 +59,7 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
   1) 核验状态与写报告：先调 formation_status 核验 REVIEW_PASSED 与白名单，再派发 `gemini-reporter` 子代理（tools 硬锁为 read_file/write_file/edit_file，无 run_command）或在 Gemini 主会话写稿
      - 派发时必须在 Prompt 中显式提供 runId、隔离区产物完整相对路径（.formation/runs/<runId>/tasks/...）与 allowedReportOutputs 白名单；所有中间脚本/JSON 放 _work/
      - PreToolUse 钩子核验 review_gate.json 的 status==REVIEW_PASSED 与哈希一致性后，
-       仅放行 plan.json 中声明的 allowedReportOutputs 与 _work/
+       仅放行已锁定的 allowedReportOutputs 与 _work/
      - 严格按 speak-human + brief.md + cn-academic-docx 成稿；需要跑 Python/Visio 脚本时先在 _work/ 生成并质检
   2) 先在活动锁内完成质检与合并（质检失败保留活动锁，绝不提前关闭）：
      - 中文稿：lint_text.py
@@ -70,8 +73,9 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
 
 - `formation_plan_lock({ workspaceRoot, userGoal, plan, allowedReportOutputs?, allowedApplyTargets?, specPath?, inheritFromRunId? })`
   - 锁计划时必填非空的 `userGoal`。最多 6000 字符，更长的需求请在 `userGoal` 概述，完整规格写入 `specPath`。既有运行可以按原锁定内容继续。API Review 整包上限为 256 KiB，包含目标、规格、计划、产物和测试证据。
-  - 局部修改计划并复用已完成产物时，必须在新计划传入同一工作区的 `inheritFromRunId`。返回的 `inheritedTasks` 已通过契约、依赖、输入指纹、产物与证据校验，面板显示「已继承」。回面板跑完 `pendingTasks`，再把全部产物提交 Stage 3 独立 Review。**严禁主对话为了节省 token 绕过 Stage 2/3 自行拼装交付。**
-  - `plan` 结构：`{ version: 1, name, tasks: [{ id, role: "code"|"write"|"research"|"figure"|"review", instruction, dependsOn?, inputs?: [{ from: "workspace"|"task", path, task? }], outputs: [{ path, format?: "text"|"json"|"python"|"svg", mustContain?: [...] }] }] }`
+  - 局部修改计划时，传入同一工作区的 `inheritFromRunId`。`inheritedTasks` 已通过契约、依赖、输入指纹、产物与证据校验，面板显示「已继承」。`seededTasks` 在上一轮可核验的 UTF-8 文本上修订，面板显示「带底稿修订」。共享契约变化时，拥有可用旧稿的节点进入底稿修订。`pendingTasks` 包含所有待执行节点，含 `seededTasks`。跑完待执行节点后，把全部产物提交 Stage 3 独立 Review。**严禁主对话为了节省 token 绕过 Stage 2/3 自行拼装交付。**
+  - 仅补录 `allowedReportOutputs` 或 `allowedApplyTargets` 时，提交原计划与更新后的完整白名单。若节点均可完全继承，新运行直接进入 `EXECUTED`，可在面板触发新的 Stage 3 审查。
+  - `plan` 结构为 `{ version: 1, name, sharedContract?, tasks: [{ id, role: "code"|"write"|"research"|"figure"|"review", instruction, dependsOn?, inputs?: [{ from: "workspace"|"task", path, task? }], outputs: [{ path, format?: "text"|"json"|"python"|"svg", mustContain?: [...] }] }] }`。`sharedContract` 最多 4000 字符，所有 Stage 2 节点和 Stage 3 审查都能读取。
   - `plan` 中禁止出现 `provider`、`model`、`script`、`limits` 等字段（服务端直接拒绝）。
   - **节点拆分与路径对齐原则（防 50 轮超载）**：
     - 改代码（写脚本+单测）与跑全量仿真/产出多份数据表应拆为串联节点，单节点职责单一、声明产物尽量 ≤ 4 个核心文件；
@@ -83,7 +87,7 @@ description: 四阶段硬权限多模型编队执行规程（Antigravity Opus �
 - `formation_resume({ workspaceRoot, runId, guidance? })`
   - 校验 `plan + roles + limits` 指纹和已完成节点产物哈希，跳过未变化节点继续执行，不清零预算；可选传入 `guidance`（字符串或 `taskId -> string`）作为人工纠偏意见注入续跑，不消耗 `reviewRepairs` 次数。
 - `formation_review({ workspaceRoot, runId, focus?, images?, reasoningEffort? })`
-  - 按配置的渠道审查全部产物及经哈希校验的沙箱测试证据，写入 `review_gate.json`。默认渠道为本机 Codex CLI 只读沙箱。省略 `reasoningEffort` 时沿用渠道配置，`images` 仅用于 Codex CLI。
+  - 按配置的渠道审查全部产物及经哈希校验的沙箱测试证据，写入 `review_gate.json`。默认渠道为本机 Codex CLI 只读沙箱。CLI 复审省略 `reasoningEffort` 时，优先沿用当前运行上次显式指定的档位，其次使用渠道配置。`images` 仅用于 Codex CLI。
 - `formation_status({ workspaceRoot, runId? })`
   - 查询当前激活或指定 `runId` 的阶段、预算、节点状态与闸门状态。
 - `formation_apply({ workspaceRoot, runId, mappings: [{ taskId, outputPath, targetPath }], dryRun? })`

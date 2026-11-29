@@ -84,6 +84,7 @@ export function packHandoffBundle(payload) {
     ...(typeof payload.reviewGateRaw === 'string' && { reviewGateRaw: payload.reviewGateRaw }),
     taskFiles: Array.isArray(payload.taskFiles) ? payload.taskFiles : [],
     sandboxFiles: Array.isArray(payload.sandboxFiles) ? payload.sandboxFiles : [],
+    ...(Array.isArray(payload.seedFiles) && payload.seedFiles.length && { seedFiles: payload.seedFiles }),
     ...(Array.isArray(payload.presentationFiles) && { presentationFiles: payload.presentationFiles }),
     workspaceInputs: Array.isArray(payload.workspaceInputs) ? payload.workspaceInputs : [],
   };
@@ -159,6 +160,7 @@ export function unpackHandoffBundle(gzBuffer) {
     reviewGateRaw: body.reviewGateRaw,
     taskFiles: validateFileEntries(body.taskFiles || [], 'taskFiles'),
     sandboxFiles: validateFileEntries(body.sandboxFiles || [], 'sandboxFiles'),
+    ...(body.seedFiles !== undefined && { seedFiles: validateFileEntries(body.seedFiles, 'seedFiles') }),
     presentationFiles: body.presentationFiles === undefined ? undefined : validateFileEntries(body.presentationFiles, 'presentationFiles'),
     workspaceInputs: validateFileEntries(body.workspaceInputs || [], 'workspaceInputs'),
   };

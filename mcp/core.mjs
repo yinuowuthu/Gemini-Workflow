@@ -14,6 +14,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { checkTexFile } from './tex_precheck.mjs';
 
 const ROLES = ['code', 'write', 'research', 'figure', 'review'];
 const FORMATS = ['text', 'json', 'python', 'svg'];
@@ -51,6 +52,9 @@ const ROLE_SYSTEM = Object.freeze({
 const ID_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const CONTROL_RE = /[\u0000-\u001f]/;
 const MAX_INSTRUCTION_CHARS = 20000;
+export const MAX_SHARED_CONTRACT_CHARS = 4000;
+const MAX_SEED_FILES = 32;
+const seedDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const BINARY_OUTPUT_RE = /\.(?:pdf|png|jpe?g|gif|webp|bmp|ico|tiff?|avif|heic|psd|doc[xm]?|xls[xmb]?|ppt[xm]?|od[stp]|zip|tar|gz|tgz|bz2|xz|7z|rar|bin|exe|dll|so|dylib|pyd|whl|mp3|wav|flac|m4a|mp4|mov|avi|mkv|webm|ttf|otf|woff2?|pyc|class|jar|parquet|npy|npz|pkl|sqlite3?)$/i;
 export const TEXT_OUTPUT_RULE = 'Stage 2 沙箱仅支持 UTF-8 文本产物，禁止直接声明二进制输出。请改为交付生成脚本（如 .py）并在 Stage 4 本机渲染。';
 export const SANDBOX_TEST_DIR = '.sandbox-tests';
@@ -117,6 +121,12 @@ const RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)$/i;
 export function inside(parent, child) {
   const rel = path.relative(parent, child);
   return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
+export function filePathsConflict(first, second) {
+  const a = first.toLowerCase();
+  const b = second.toLowerCase();
+  return a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
 }
 
 export function sandboxFilePath(raw, label, allowScratch = false) {
@@ -208,9 +218,16 @@ export async function readRegularFile(root, rel, code = 'EHASH', maxBytes = Infi
     const actual = await handle.stat();
     if (!actual.isFile() || actual.nlink !== 1 || actual.dev !== expected.dev || actual.ino !== expected.ino ||
         actual.size > maxBytes) throw err(code, `File changed while opening "${safeRel}"`);
-    const bytes = await handle.readFile();
-    if (bytes.length > maxBytes) throw err(code, `File exceeds its size boundary: "${safeRel}"`);
-    return bytes;
+    if (!Number.isFinite(maxBytes)) return await handle.readFile();
+    const bytes = Buffer.allocUnsafe(actual.size + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    if (offset !== actual.size) throw err(code, `File changed size while reading "${safeRel}"`);
+    return bytes.subarray(0, offset);
   } finally {
     await handle.close();
   }
@@ -441,6 +458,8 @@ export function assertResumeAllowed(state, guidance, approveBlocked) {
 // would silently change what the run is allowed to spend.
 function assertStateShape(state) {
   const bad = (m) => err('ESTATE', `state.json is malformed (${m}); refusing to continue instead of resetting counters`);
+  const isFileRecord = (rec) => isPlainObject(rec) && typeof rec.path === 'string' &&
+    typeof rec.sha256 === 'string' && nonNegInt(rec.bytes);
   if (!isPlainObject(state)) throw bad('not an object');
   if (state.version !== 1) throw bad('version must be 1');
   if (!isPlainObject(state.budget)) throw bad('budget must be an object');
@@ -453,10 +472,17 @@ function assertStateShape(state) {
     if (!nonNegInt(n.attempts) || !nonNegInt(n.repairs)) throw bad(`nodes.${id}.attempts/repairs must be non-negative integers`);
     if (!NODE_STATUSES.includes(n.status)) throw bad(`nodes.${id}.status is not a known status`);
     if (!Array.isArray(n.outputs)) throw bad(`nodes.${id}.outputs must be an array`);
-    for (const rec of n.outputs) {
-      if (!isPlainObject(rec) || typeof rec.path !== 'string' || typeof rec.sha256 !== 'string' || !nonNegInt(rec.bytes)) {
-        throw bad(`nodes.${id}.outputs entries must be {path, bytes, sha256}`);
+    if (!n.outputs.every(isFileRecord)) throw bad(`nodes.${id}.outputs entries must be {path, bytes, sha256}`);
+    for (const field of ['previousOutputs', 'partialOutputs']) {
+      if (n[field] !== undefined && (!Array.isArray(n[field]) ||
+          n[field].length > MAX_SEED_FILES || !n[field].every(isFileRecord))) {
+        throw bad('invalid ' + field + ' ledger for ' + id);
       }
+    }
+    if (n.awaitingInputs !== undefined && n.awaitingInputs !== true) throw bad('invalid input recheck for ' + id);
+    if (n.seededFrom !== undefined && (typeof n.seededFrom !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(n.seededFrom) ||
+        !Array.isArray(n.seedFiles) || n.seedFiles.length > MAX_SEED_FILES || !n.seedFiles.every(isFileRecord))) {
+      throw bad(`nodes.${id} has an invalid draft ledger`);
     }
     if (n.calls !== undefined && !Array.isArray(n.calls)) throw bad(`nodes.${id}.calls must be an array`);
     if (n.inputDigest !== undefined && typeof n.inputDigest !== 'string') throw bad(`nodes.${id}.inputDigest must be a string`);
@@ -552,10 +578,16 @@ function normalizeRoles(roles) {
 
 function normalizePlan(plan, limits, { legacy = false } = {}) {
   assertObject(plan, 'plan');
-  assertNoExtra(plan, ['version', 'name', 'tasks'], 'plan');
+  assertNoExtra(plan, ['version', 'name', 'sharedContract', 'tasks'], 'plan');
   if (plan.version !== 1) throw invalidPlan('plan.version must be 1');
   if (typeof plan.name !== 'string' || plan.name.trim() === '') throw invalidPlan('plan.name must be a non-empty string');
   if (plan.name.length > 200) throw invalidPlan('plan.name is too long');
+  const contract = plan.sharedContract;
+  if (contract !== undefined && (typeof contract !== 'string' || !contract.isWellFormed() || contract.includes('\0') ||
+      (contract.length > MAX_SHARED_CONTRACT_CHARS && [...contract].length > MAX_SHARED_CONTRACT_CHARS))) {
+    throw invalidPlan(`plan.sharedContract must be UTF-8 text of at most ${MAX_SHARED_CONTRACT_CHARS} characters`);
+  }
+  const sharedContract = contract?.trim();
   if (!Array.isArray(plan.tasks) || plan.tasks.length === 0) throw invalidPlan('plan.tasks must be a non-empty array');
   if (plan.tasks.length > limits.maxNodes) {
     throw invalidPlan(`plan has ${plan.tasks.length} tasks, maxNodes is ${limits.maxNodes}`);
@@ -721,25 +753,25 @@ function normalizePlan(plan, limits, { legacy = false } = {}) {
   };
   for (const t of tasks) visit(t.id, []);
 
-  return { version: 1, name: plan.name, tasks };
+  return { version: 1, name: plan.name, ...(sharedContract && { sharedContract }), tasks };
 }
 
-export function buildTaskPrompt(planName, task, parts, repairFeedback = '', humanGuidance = '') {
+export function buildTaskPrompt(planName, task, parts, repairFeedback = '', humanGuidance = '', sharedContract = '') {
   const lines = [
     `PLAN: ${planName}`,
     `TASK: ${task.id}`,
     `ROLE: ${task.role}`,
     'INSTRUCTION:',
     task.instruction,
-    '',
-    `INPUTS: ${parts.length}`,
   ];
+  if (sharedContract) lines.push('', 'SHARED CONTRACT (applies to all tasks):', sharedContract);
+  lines.push('', `INPUTS: ${parts.length}`);
   for (const p of parts) {
     lines.push(`<<<${p.label}>>>`, p.text, '<<<END>>>');
   }
   if (repairFeedback) {
     lines.push('');
-    lines.push('REVIEW_REPAIR_FEEDBACK (previous output was BLOCKED by independent review; fix all listed issues):');
+    lines.push('REVIEW_REPAIR_FEEDBACK (apply the listed fixes to this task; preserve unaffected content):');
     lines.push(repairFeedback);
   }
   if (humanGuidance) lines.push('', 'HUMAN GUIDANCE (user direction for this resume):', humanGuidance);
@@ -749,10 +781,10 @@ export function buildTaskPrompt(planName, task, parts, repairFeedback = '', huma
       JSON.stringify(task.outputs.map((o) => ({ path: o.path, format: o.format, mustContain: o.mustContain }))),
   );
   lines.push(
-    'Reply with exactly one JSON object: {"summary":string,"files":[{"path":string,"content":string} | {"path":string,"edits":[{"old_text":string,"new_text":string}]}]}.'
+    'Reply with exactly one JSON object: {"summary":string,"files":[{"path":string,"content":string} | {"path":string,"edits":[{"old_text":string,"new_text":string}]} | {"path":string,"unchanged":true}]}.'
   );
   lines.push(
-    'For modifying an existing workspace input file, you MAY use "edits" (exact unique old_text -> new_text replacements) to stay compact; for new files or full rewrites, use "content".'
+    'Use "edits" for exact unique replacements against a supplied draft or workspace input. Use "unchanged":true to retain a supplied draft or workspace input byte-for-byte. Use "content" for new files or full rewrites.'
   );
   lines.push('files must contain exactly these paths, once each: ' + task.outputs.map((o) => o.path).join(', '));
   return lines.join('\n');
@@ -764,6 +796,7 @@ export async function preflightPlanInputs(validatedPlan, { root, limits, systemP
   const rootReal = await fs.realpath(path.resolve(root));
   let totalKnownInputBytes = 0;
   for (const task of validatedPlan.tasks) {
+    if (inheritedNodes[task.id]) continue; // A verified inherited task makes no model request.
     const parts = [];
     const fileSizes = [];
     const sandbox = sandboxModel && task.role === 'code';
@@ -824,7 +857,6 @@ export async function preflightPlanInputs(validatedPlan, { root, limits, systemP
       fileSizes.push(`${inp.path}=${st.size}B`);
       parts.push({ label: `workspace:${inp.path}`, text: buf.toString('utf8'), bytes: buf });
     }
-    if (inheritedNodes[task.id]) continue; // A verified inherited task makes no model request.
     for (const files of upstream.values()) {
       // Prompts can reference the same output more than once. Budget its bytes for each reference.
       let remaining = lim.maxTaskArtifactBytes;
@@ -835,10 +867,10 @@ export async function preflightPlanInputs(validatedPlan, { root, limits, systemP
       }
     }
     const system = sysPrompts[task.role] || ROLE_SYSTEM[task.role];
-    const prompt = buildTaskPrompt(validatedPlan.name, task, parts);
+    const { name, sharedContract } = validatedPlan;
     const callBytes = sandbox
-      ? (await import('./sandbox_agent.mjs')).estimateSandboxInputBytes(validatedPlan.name, task, parts, lim, sandboxModel)
-      : Buffer.byteLength(system + prompt, 'utf8') + inlineBytes;
+      ? (await import('./sandbox_agent.mjs')).estimateSandboxInputBytes(name, task, parts, lim, sandboxModel, sharedContract)
+      : Buffer.byteLength(system + buildTaskPrompt(name, task, parts, '', '', sharedContract), 'utf8') + inlineBytes;
     if (callBytes > lim.maxInputBytesPerCall) {
       throw err(
         'EINPUTPERCALL',
@@ -878,6 +910,26 @@ export function getPlanWarnings(plan) {
     const outputDirs = new Set(task.outputs.map((output) => topDir(output.path)));
     if (inputDirs.size && outputDirs.size && ![...outputDirs].some((dir) => inputDirs.has(dir))) {
       warnings.push(`节点 ${task.id} 的工作区输入顶层目录（${[...inputDirs].join('、')}）与声明输出顶层目录（${[...outputDirs].join('、')}）无交集，可能存在路径映射错位。请核对目录布局，并在任务说明中写明对应关系。`);
+    }
+  }
+  if (plan.tasks.length < 2) return warnings;
+  if (!plan.sharedContract) {
+    warnings.push('多节点计划缺少 plan.sharedContract。请统一约定共享文件名、图表标签归属、统计口径、表格列头以及格式和分辨率门槛。');
+  }
+  const assemblyId = /(?:^|-)(?:assemble|assembly|merge|aggregate|integrate|compile|template|summary|consolidate|qa|quality|validate|verify)(?:-|$)/;
+  const assemblyInstruction = /装配|组装|拼装|汇总|整合|合并|主模板|总模板|主稿|主文件|编译整篇|质检|验收脚本|跨节点验收|\b(?:assemble|merge|aggregate|consolidate|(?:main|master|latex|ieee|report|document|paper) template|compile the (?:full|final) (?:report|document)|qa|quality (?:assurance|checks?)|cross[- ]task validation|validate upstream)\b/i;
+  const verification = '请在 dependsOn 和 inputs 中接入对应的真实上游文件，按锁定计划覆盖所需文件、文件名、标签归属和数量；合成夹具仅用来补充边界测试。';
+  for (const task of plan.tasks) {
+    if (!assemblyId.test(task.id) && !assemblyInstruction.test(task.instruction)) continue;
+    const text = task.instruction.toLowerCase();
+    const missing = plan.tasks.filter((upstream) => upstream.id !== task.id).flatMap((upstream) => upstream.outputs
+      .filter((out) => text.includes(out.path.toLowerCase()) && !task.inputs.some((input) =>
+        input.from === 'task' && input.task === upstream.id && input.path.toLowerCase() === out.path.toLowerCase()))
+      .map((out) => `${upstream.id}/${out.path}`));
+    if (missing.length) {
+      warnings.push(`节点 ${task.id} 提及未接入的上游产物 ${missing.join('、')}。${verification}`);
+    } else if (!task.inputs.some((input) => input.from === 'task')) {
+      warnings.push(`节点 ${task.id} 涉及装配、模板、汇总或质检，但未接入其他节点的产物。${verification}`);
     }
   }
   return warnings;
@@ -1067,14 +1119,13 @@ function parseJsonObjectLoose(text) {
 
 export function applySearchReplaceEdits(filePath, baseText, edits) {
   if (typeof baseText !== 'string') {
-    throw accept(`reply file "${filePath}" uses "edits" but no existing workspace baseline file was provided in inputs; use "content" for new files`);
+    throw accept(`reply file "${filePath}" uses "edits" without a workspace input or previous draft as a baseline; use "content" for new files`);
   }
   if (!Array.isArray(edits) || edits.length === 0) {
     throw accept(`reply file "${filePath}" edits must be a non-empty array`);
   }
-  // Normalize CRLF -> LF for matching so Windows CRLF files match LF model edits, then restore original EOL style.
-  const usesCrlf = baseText.includes('\r\n');
-  let cur = baseText.replace(/\r\n/g, '\n');
+  // Match LF and CRLF equivalently, then splice the original bytes outside the matched range.
+  let cur = baseText;
   for (let i = 0; i < edits.length; i++) {
     const ed = edits[i];
     if (!isPlainObject(ed) || typeof ed.old_text !== 'string' || typeof ed.new_text !== 'string') {
@@ -1085,16 +1136,29 @@ export function applySearchReplaceEdits(filePath, baseText, edits) {
     if (oldNorm.length === 0) {
       throw accept(`reply file "${filePath}" edits[${i}].old_text must be non-empty`);
     }
-    const first = cur.indexOf(oldNorm);
+    const normalized = cur.replace(/\r\n/g, '\n');
+    const first = normalized.indexOf(oldNorm);
     if (first === -1) {
       throw accept(`reply file "${filePath}" edits[${i}].old_text not found in baseline file`);
     }
-    if (cur.indexOf(oldNorm, first + 1) !== -1) {
+    if (normalized.indexOf(oldNorm, first + 1) !== -1) {
       throw accept(`reply file "${filePath}" edits[${i}].old_text matched multiple places; include more surrounding context`);
     }
-    cur = cur.slice(0, first) + newNorm + cur.slice(first + oldNorm.length);
+    const end = first + oldNorm.length;
+    let removed = 0;
+    let beforeStart = 0;
+    for (const match of cur.matchAll(/\r\n/g)) {
+      const offset = match.index - removed;
+      if (offset >= end) break;
+      removed++;
+      if (offset < first) beforeStart++;
+    }
+    const startInFile = first + beforeStart;
+    const endInFile = end + removed;
+    const lineEnding = /\r?\n/.exec(cur.slice(startInFile, endInFile))?.[0] ?? /\r?\n/.exec(cur)?.[0] ?? '\n';
+    cur = cur.slice(0, startInFile) + newNorm.replace(/\n/g, lineEnding) + cur.slice(endInFile);
   }
-  return usesCrlf ? cur.replace(/\n/g, '\r\n') : cur;
+  return cur;
 }
 
 export async function validateOutput(o, content, role, limits, strictPython = false) {
@@ -1114,13 +1178,18 @@ export async function validateOutput(o, content, role, limits, strictPython = fa
     await checkPythonSyntax(o.path, content, strictPython);
   }
   if (role === 'write') checkWriteChineseRedlines(o.path, content);
+  if (/\.tex$/i.test(o.path)) {
+    const issues = checkTexFile(content);
+    if (issues.length) throw accept('LaTeX ' + o.path + ': ' +
+      issues.slice(0, 5).map(({ line, message }) => 'L' + line + ' ' + message).join(' '));
+  }
   for (const needle of o.mustContain || []) {
     if (!content.includes(needle)) throw accept(`output "${o.path}" is missing required text ${JSON.stringify(needle)}`);
   }
   return { path: o.path, content, bytes };
 }
 
-async function validateResponse(text, task, limits, baseTexts = null) {
+async function validateResponse(text, task, limits, baseTexts, unchangedTexts, onDrafts) {
   if (typeof text !== 'string' || text.trim() === '') throw accept('model returned no text');
   let obj;
   try {
@@ -1140,7 +1209,9 @@ async function validateResponse(text, task, limits, baseTexts = null) {
   let total = 0;
   for (const f of obj.files) {
     if (!isPlainObject(f)) throw accept('each reply file must be an object');
-    for (const k of Object.keys(f)) if (k !== 'path' && k !== 'content' && k !== 'edits') throw accept(`reply file has unsupported field "${k}"`);
+    for (const k of Object.keys(f)) if (!['path', 'content', 'edits', 'unchanged'].includes(k)) {
+      throw accept(`reply file has unsupported field "${k}"`);
+    }
     if (typeof f.path !== 'string') throw accept('reply file.path must be a string');
     const key = f.path.toLowerCase();
     const o = declared.get(key);
@@ -1148,23 +1219,44 @@ async function validateResponse(text, task, limits, baseTexts = null) {
     if (files.has(key)) throw accept(`reply file path "${f.path}" appears more than once`);
     const hasContent = f.content !== undefined;
     const hasEdits = f.edits !== undefined;
-    if (hasContent === hasEdits) {
-      throw accept(`reply file "${o.path}" must specify exactly one of "content" or "edits"`);
+    const hasUnchanged = f.unchanged !== undefined;
+    if (Number(hasContent) + Number(hasEdits) + Number(hasUnchanged) !== 1) {
+      throw accept(`reply file "${o.path}" must specify exactly one of "content", "edits" or "unchanged"`);
     }
     let finalContent;
-    if (hasEdits) {
+    if (hasUnchanged) {
+      finalContent = unchangedTexts.get(key);
+      if (f.unchanged !== true || finalContent === undefined) {
+        throw accept('reply file "' + o.path + '" requires a supplied baseline for unchanged:true');
+      }
+    } else if (hasEdits) {
       const baseText = baseTexts ? baseTexts.get(key) : undefined;
       finalContent = applySearchReplaceEdits(o.path, baseText, f.edits);
     } else {
       if (typeof f.content !== 'string') throw accept(`reply file "${o.path}" content must be a string`);
       finalContent = f.content;
     }
-    const entry = await validateOutput(o, finalContent, task.role, limits);
-    total += entry.bytes;
+    const bytes = Buffer.byteLength(finalContent);
+    total += bytes;
     if (total > limits.maxTaskArtifactBytes) throw accept(`task artifacts total ${total} bytes, maxTaskArtifactBytes is ${limits.maxTaskArtifactBytes}`);
-    files.set(key, entry);
+    if (bytes > limits.maxArtifactBytes || !finalContent.isWellFormed() || finalContent.includes('\0')) {
+      await validateOutput(o, finalContent, task.role, limits);
+    }
+    files.set(key, { path: o.path, content: finalContent, bytes });
   }
   if (files.size !== task.outputs.length) throw accept('reply is missing declared outputs');
+  onDrafts([...files.values()].filter(({ content }) => content.trim())
+    .map(({ path, content: text }) => ({ path, text })));
+  const problems = [];
+  for (const [key, { content }] of files) {
+    try {
+      await validateOutput(declared.get(key), content, task.role, limits);
+    } catch (error) {
+      if (error.code !== 'EACCEPT') throw error;
+      problems.push(error.message);
+    }
+  }
+  if (problems.length) throw accept(truncate(problems.join('\n'), 4000));
   return { summary: truncate(obj.summary.trim(), 400), files };
 }
 
@@ -1201,7 +1293,9 @@ function stateFingerprint(state, signature, fingerprint) {
 }
 
 const inputHashEntry = (input, hash) => ({ from: input.from, task: input.task || '', path: input.path, sha256: hash });
-const hashInputs = (entries) => sha256(JSON.stringify(entries));
+const hashInputs = (entries, sharedContract) => sha256(JSON.stringify(
+  sharedContract ? [...entries, { sharedContract }] : entries,
+));
 
 async function readWorkspaceInput(root, input, maxBytes) {
   const real = await fs.realpath(path.resolve(root, input.path)).catch((e) => {
@@ -1221,14 +1315,14 @@ function outputRecord(node, rel) {
   return node?.outputs?.find((o) => o.path.toLowerCase() === rel.toLowerCase());
 }
 
-export async function computeInputDigest(task, root, upstreamHash, maxBytes) {
+export async function computeInputDigest(task, root, upstreamHash, maxBytes, sharedContract) {
   const entries = [];
   for (const input of task.inputs) {
     const hash = input.from === 'workspace' ? sha256(await readWorkspaceInput(root, input, maxBytes)) : await upstreamHash(input);
     if (!hash) throw err('EDEP', `dependency output "${input.task}/${input.path}" is unavailable`);
     entries.push(inputHashEntry(input, hash));
   }
-  return hashInputs(entries);
+  return hashInputs(entries, sharedContract);
 }
 
 export async function verifyTaskArtifacts(runDir, task, node, limits = DEFAULT_LIMITS) {
@@ -1267,14 +1361,95 @@ function inheritanceContract(task) {
   });
 }
 
+async function readDraft(runDir, rel, maxBytes, expected) {
+  try {
+    const buf = await readRegularFile(runDir, rel, 'EHASH', maxBytes);
+    const hash = sha256(buf);
+    if (expected && (hash !== expected.sha256 || (expected.bytes !== undefined && buf.length !== expected.bytes))) return null;
+    const text = seedDecoder.decode(buf);
+    return text.trim() && !text.includes('\0') ? { buf, text, hash } : null;
+  } catch {
+    return null;
+  }
+}
+
+async function sandboxDraft(runDir, task, output, checkpoint, maxBytes) {
+  const key = output.path.toLowerCase();
+  if (output.fromScratch !== undefined) {
+    const verified = checkpoint?.verified?.[key];
+    if (!/^\.sandbox-tests\/\.runs\/test-[A-Za-z0-9]+$/.test(verified?.batch ?? '') || !verified.sha256) return null;
+    return readDraft(runDir, `sandbox/${task.id}/${verified.batch}/${output.fromScratch}`, maxBytes, verified);
+  }
+  const hash = checkpoint?.outputHashes?.[key];
+  // An output path can also be a copied input. Require evidence of a write in that case.
+  if (!hash && task.inputs.some((input) => filePathsConflict(input.path, output.path))) return null;
+  const folder = output.presentationOnly ? 'sandbox-presentation' : 'sandbox';
+  return readDraft(runDir, `${folder}/${task.id}/${output.path}`, maxBytes, hash && { sha256: hash });
+}
+
+async function collectTaskDrafts({ sourceRunDir, oldTask, oldNode, task, limits, sandbox }) {
+  const unfinished = ['paused', 'failed', 'blocked'].includes(oldNode.status);
+  const hasProducts = unfinished || oldNode.status === 'completed';
+  const priorDrafts = new Map((oldNode.seededFrom ? oldNode.seedFiles : []).map((file) => [file.path.toLowerCase(), file]));
+  if (!hasProducts && !priorDrafts.size) return [];
+  const oldOutputs = new Map(oldTask.outputs.map((output) => [output.path.toLowerCase(), output]));
+  const matches = task.outputs.map(({ path: rel }) => rel);
+  const matchKeys = new Set(matches.map((rel) => rel.toLowerCase()));
+  if (sandbox) {
+    for (const [key, file] of new Map([...priorDrafts, ...oldOutputs])) {
+      if (!matchKeys.has(key)) matches.push(file.path);
+    }
+  }
+  const checkpoint = unfinished && oldTask.role === 'code'
+    ? await readRegularFile(sourceRunDir, `sandbox/${task.id}/.sandbox_checkpoint.json`, 'EHASH', 256 * 1024)
+      .then((buf) => JSON.parse(buf)).catch(() => null)
+    : null;
+  const records = [...oldNode.outputs, ...(Array.isArray(oldNode.partialOutputs) ? oldNode.partialOutputs : []),
+    ...(oldNode.previousOutputs || [])];
+  const files = [];
+  let remaining = limits.maxTaskArtifactBytes;
+  for (const rel of matches) {
+    if (files.length >= MAX_SEED_FILES || remaining <= 0) break;
+    const key = rel.toLowerCase();
+    const output = hasProducts && oldOutputs.get(key);
+    const prior = priorDrafts.get(key);
+    if ((!output && !prior) || BINARY_OUTPUT_RE.test(rel) || task.inputs.some((input) => filePathsConflict(input.path, rel))) continue;
+    if (!matchKeys.has(key) && task.outputs.some((out) => filePathsConflict(out.path, rel))) continue;
+    if (files.some(({ record }) => filePathsConflict(record.path, rel))) continue;
+    try {
+      sandboxFilePath(rel, 'draft path');
+      if (output) {
+        sandboxFilePath(output.path, 'source draft path');
+        if (output.fromScratch !== undefined) sandboxFilePath(output.fromScratch, 'source generated draft path');
+      }
+      if (prior) sandboxFilePath(prior.path, 'saved draft path');
+    } catch {
+      continue;
+    }
+    const maxBytes = Math.min(remaining, limits.maxArtifactBytes);
+    let draft = unfinished && oldTask.role === 'code' && output
+      ? await sandboxDraft(sourceRunDir, oldTask, output, checkpoint, maxBytes) : null;
+    if (!draft && output) {
+      const record = records.find((file) => file?.path === output.path);
+      if (record || unfinished) draft = await readDraft(sourceRunDir, `tasks/${task.id}/${output.path}`, maxBytes, record);
+    }
+    if (!draft && prior) draft = await readDraft(sourceRunDir, `seeds/${task.id}/${prior.path}`, maxBytes, prior);
+    if (!draft) continue;
+    files.push({ record: { path: rel, bytes: draft.buf.length, sha256: draft.hash }, buf: draft.buf });
+    remaining -= draft.buf.length;
+  }
+  return files;
+}
+
 export async function prepareInheritedState({
-  root, sourceRunDir, sourceRunId, sourcePlan, sourceState, plan, roles, limits, system, runId,
+  root, sourceRunDir, sourceRunId, sourcePlan, sourceState, plan, roles, limits, system, runId, codeSandbox,
 }) {
   const signature = { plan, roles: normalizeRoles(roles), limits, system: normalizeSystemPrompts(system) || {} };
   const state = newRunState(signature, sha256(JSON.stringify(signature)), runId);
   state.status = 'pending';
   const snapshots = new Map();
-  if (!sourceState) return { state, snapshots };
+  const drafts = new Map();
+  if (!sourceState) return { state, snapshots, drafts };
   assertStateShape(sourceState);
   const oldTasks = new Map(sourcePlan.tasks.map((task) => [task.id, task]));
   const tasks = new Map(plan.tasks.map((task) => [task.id, task]));
@@ -1291,7 +1466,7 @@ export async function prepareInheritedState({
       if (inheritanceContract(oldTask) !== inheritanceContract(task)) return;
       const inputDigest = await computeInputDigest(task, root, (input) =>
         snapshots.get(input.task).files.find(({ record }) => record.path.toLowerCase() === input.path.toLowerCase())?.record.sha256,
-        limits.maxInputBytesPerCall);
+        limits.maxInputBytesPerCall, plan.sharedContract);
       if (inputDigest !== oldNode.inputDigest) return;
       const files = await verifyTaskArtifacts(sourceRunDir, task, oldNode, limits);
       const evidence = oldNode.sandboxEvidenceHash && await readTaskEvidence(sourceRunDir, task.id, oldNode.sandboxEvidenceHash);
@@ -1310,12 +1485,50 @@ export async function prepareInheritedState({
       // Unverifiable old nodes and their dependents will run under the new plan.
     }
   };
-  for (const task of plan.tasks) await visit(task);
+  if (sourcePlan.sharedContract === plan.sharedContract) {
+    for (const task of plan.tasks) await visit(task);
+  }
   if (snapshots.size === plan.tasks.length) {
     state.status = 'completed';
     state.finishedAt = nowIso();
   }
-  return { state, snapshots };
+  for (const task of plan.tasks) {
+    if (snapshots.has(task.id)) continue;
+    const oldTask = oldTasks.get(task.id);
+    const oldNode = sourceState.nodes[task.id];
+    if (!oldTask || !oldNode) continue;
+    const files = await collectTaskDrafts({ sourceRunDir, oldTask, oldNode, task, limits, sandbox: codeSandbox && task.role === 'code' });
+    if (!files.length) continue;
+    drafts.set(task.id, files);
+    Object.assign(state.nodes[task.id], { seededFrom: sourceRunId, seedFiles: files.map(({ record }) => record) });
+  }
+  return { state, snapshots, drafts };
+}
+
+export async function readTaskDrafts(runDir, task, node, limits, note, { includePrevious = false } = {}) {
+  const declared = new Set(task.outputs.map(({ path }) => path));
+  const previous = includePrevious ? (node?.previousOutputs || []).filter(({ path }) => declared.has(path)) : [];
+  const seeds = node?.seededFrom ? node.seedFiles || [] : [];
+  const files = [];
+  let remaining = limits.maxTaskArtifactBytes;
+  for (const [record, local] of [...previous.map((record) => [record, true]), ...seeds.map((record) => [record, false])]) {
+    if (files.length >= MAX_SEED_FILES || remaining <= 0) break;
+    const rel = record.path;
+    try {
+      sandboxFilePath(rel, 'draft path');
+      if (BINARY_OUTPUT_RE.test(rel) || (!local && task.inputs.some((input) => filePathsConflict(input.path, rel)))) continue;
+      if (files.some((file) => filePathsConflict(file.path, rel))) continue;
+      const folder = local ? 'tasks' : 'seeds';
+      const draft = await readDraft(runDir, `${folder}/${task.id}/${rel}`, Math.min(remaining, limits.maxArtifactBytes), record);
+      if (draft) {
+        remaining -= draft.buf.length;
+        files.push({ path: rel, ...draft, ...(local && { previous: true }) });
+        continue;
+      }
+    } catch { /* Do not use unsafe paths from a saved ledger. */ }
+    note?.(`底稿 ${truncate(rel, 400)} 无法通过路径、大小或哈希校验，已跳过。`);
+  }
+  return files;
 }
 
 export async function runPlan(plan, options) {
@@ -1326,6 +1539,7 @@ export async function runPlan(plan, options) {
   const normalizedRoles = normalizeRoles(roles);
   if (!normalizedRoles) throw err('EINVALIDROLES', 'options.roles must define all five fixed roles');
   const thePlan = normalizePlan(plan, limits, { legacy: true });
+  const { sharedContract } = thePlan;
   if (typeof generate !== 'function') throw err('EINVALIDOPTIONS', 'options.generate must be a function');
   if (sandboxRunner !== undefined && typeof sandboxRunner !== 'function') {
     throw err('EINVALIDOPTIONS', 'options.sandboxRunner must be a function');
@@ -1437,18 +1651,38 @@ export async function runPlan(plan, options) {
 
     // verify completed nodes by artifact hash; never re-bill a node that is intact
     const repaired = [];
+    const resetNode = (id, force = false) => {
+      const node = state.nodes[id];
+      const published = node.outputs.length ? node.outputs : force ? node.partialOutputs : null;
+      if (published?.length) {
+        const drafts = new Map((node.previousOutputs || []).map((record) => [record.path, record]));
+        for (const record of published) drafts.set(record.path, record);
+        node.previousOutputs = [...drafts.values()];
+      }
+      node.status = 'pending';
+      node.outputs = [];
+      node.summary = '';
+      node.endedAt = null;
+      node.repairs = 0;
+      delete node.awaitingInputs;
+      if (force) {
+        delete node.partialOutputs;
+        delete node.partialInputDigest;
+      }
+      if (!repaired.includes(id)) repaired.push(id);
+    };
+    const verifyCompleted = async (task, node) => {
+      await verifyTaskArtifacts(runReal, task, { ...node, status: 'completed' }, limits);
+      if (node.sandboxEvidenceHash) await readTaskEvidence(runReal, task.id, node.sandboxEvidenceHash);
+      else if (requiresSandboxTest(task)) throw err('EHASH', 'missing sandbox test evidence');
+    };
     for (const t of thePlan.tasks) {
       const n = state.nodes[t.id];
       if (n.status !== 'completed') continue;
       try {
-        await verifyTaskArtifacts(runReal, t, n, limits);
-        if (n.sandboxEvidenceHash) await readTaskEvidence(runReal, t.id, n.sandboxEvidenceHash);
-        else if (requiresSandboxTest(t)) throw err('EHASH', 'missing sandbox test evidence');
+        await verifyCompleted(t, n);
       } catch {
-        n.status = 'pending';
-        n.outputs = [];
-        n.summary = '';
-        repaired.push(t.id);
+        resetNode(t.id);
       }
     }
     // a completed node is only reusable while the inputs it was built from still hash the same,
@@ -1462,47 +1696,30 @@ export async function runPlan(plan, options) {
       return buf;
     };
     const inputFingerprint = (task) => computeInputDigest(task, rootReal,
-      async (input) => sha256(await readUpstream(input)), limits.maxInputBytesPerCall).catch(() => null);
+      async (input) => sha256(await readUpstream(input)), limits.maxInputBytesPerCall, sharedContract).catch(() => null);
     for (const t of thePlan.tasks) {
       const n = state.nodes[t.id];
-      if (n.status !== 'completed') continue;
+      if (n.status !== 'completed' || t.dependsOn.some((id) => state.nodes[id].status !== 'completed')) continue;
       const digest = await inputFingerprint(t);
-      if (!digest || digest !== n.inputDigest) {
-        n.status = 'pending';
-        n.outputs = [];
-        n.summary = '';
-        repaired.push(t.id);
-      }
+      if (!digest || digest !== n.inputDigest) resetNode(t.id);
     }
     // Explicit review-driven repairs: reset only targeted nodes (and let descendants cascade below)
     // while keeping state.budget intact so untouched completed nodes are reused with zero re-billing.
     if (resumed && normalizedRepairs && (!repairId || state.repairId !== repairId)) {
       for (const taskId of Object.keys(normalizedRepairs)) {
-        const n = state.nodes[taskId];
-        if (!n) throw err('EINVALIDREPAIR', `repair task "${taskId}" is not in plan`);
-        n.status = 'pending';
-        n.outputs = [];
-        n.summary = '';
-        n.endedAt = null;
-        n.repairs = 0;
-        if (!repaired.includes(taskId)) repaired.push(taskId);
+        if (!state.nodes[taskId]) throw err('EINVALIDREPAIR', `repair task "${taskId}" is not in plan`);
+        resetNode(taskId, true);
       }
       if (repairId) state.repairId = repairId;
     }
-    // a re-run upstream invalidates every completed descendant: new code must not ship with old docs
-    const rerun = new Set(repaired);
+    // Wait for upstream repairs to finish before deciding whether the inputs actually changed.
     for (let changed = true; changed; ) {
       changed = false;
       for (const t of thePlan.tasks) {
         const n = state.nodes[t.id];
-        if (rerun.has(t.id) || n.status !== 'completed') continue;
-        if (!t.dependsOn.some((d) => rerun.has(d))) continue;
-        rerun.add(t.id);
-        repaired.push(t.id);
+        if (n.status !== 'completed' || t.dependsOn.every((id) => state.nodes[id].status === 'completed')) continue;
+        n.awaitingInputs = true;
         n.status = 'pending';
-        n.outputs = [];
-        n.summary = '';
-        n.endedAt = null;
         changed = true;
       }
     }
@@ -1608,12 +1825,12 @@ export async function runPlan(plan, options) {
           digestEntries.push(inputHashEntry(inp, sha256(buf)));
         }
       }
-      return { parts, inputDigest: hashInputs(digestEntries) };
+      return { parts, inputDigest: hashInputs(digestEntries, sharedContract) };
     };
 
     const getRepairFeedback = (id) => normalizedRepairs && Object.hasOwn(normalizedRepairs, id)
       ? normalizedRepairs[id] : undefined;
-    const buildPrompt = (task, parts) => buildTaskPrompt(thePlan.name, task, parts, getRepairFeedback(task.id), getHumanGuidance(task.id));
+    const buildPrompt = (task, parts) => buildTaskPrompt(thePlan.name, task, parts, getRepairFeedback(task.id), getHumanGuidance(task.id), sharedContract);
 
     const callModel = async (task, system, prompt, onRequest) => {
       const remaining = deadline - Date.now();
@@ -1710,45 +1927,109 @@ export async function runPlan(plan, options) {
     const execTask = async (task) => {
       const node = nodeOf(task.id);
       node.status = 'running';
-      node.startedAt = nowIso();
-      delete node.error;
-      delete node.diagnostics;
-      delete node.verification;
-      delete node.sandboxEvidenceHash;
       let releaseCheckpoint;
-      emit({ type: 'task-start', taskId: task.id });
       try {
+        if (node.awaitingInputs) {
+          const digest = await inputFingerprint(task);
+          if (digest && digest === node.inputDigest) {
+            const intact = await verifyCompleted(task, node).then(() => true, () => false);
+            if (intact) {
+              delete node.awaitingInputs;
+              node.status = 'completed';
+              await saveState();
+              persistedCompleted.add(task.id);
+              return;
+            }
+          }
+          resetNode(task.id);
+          node.status = 'running';
+        }
+        node.startedAt = nowIso();
+        delete node.error;
+        delete node.diagnostics;
+        delete node.verification;
+        delete node.sandboxEvidenceHash;
+        emit({ type: 'task-start', taskId: task.id });
         const { parts, inputDigest } = await buildInputs(task);
         const inputsChanged = node.inputDigest !== undefined && node.inputDigest !== inputDigest;
         const repairFeedback = getRepairFeedback(task.id);
         const baseTexts = new Map();
         for (const p of parts) {
-          if (p.label.startsWith('workspace:')) {
+          if (p.label.startsWith('workspace:') && Buffer.from(p.text).equals(p.bytes)) {
             baseTexts.set(p.label.slice('workspace:'.length).toLowerCase(), p.text);
           }
         }
+        const noteSeed = (message) => {
+          const notes = node.seedDiagnostics ??= [];
+          if (!notes.includes(message)) notes.push(message);
+        };
+        const seedFiles = await readTaskDrafts(runReal, task, node, limits, noteSeed, { includePrevious: true });
 
         const runSubStep = async (subTask, subParts, stepTag) => {
-          let prompt = buildPrompt(subTask, subParts);
+          const basePrompt = buildPrompt(subTask, subParts);
+          let acceptanceFeedback = '';
+          const system = systems && systems[subTask.role] ? systems[subTask.role] : ROLE_SYSTEM[subTask.role];
+          const drafts = new Map(seedFiles.filter((file) => subTask.outputs.some((out) => out.path === file.path))
+            .map((file) => [file.path, { ...file, source: file.previous ? 'previous iteration' : node.seededFrom }]));
+          let allowedBytes = Infinity;
           for (;;) {
             if (stopped || signal?.aborted) {
               throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled before call');
             }
-            const system = systems && systems[subTask.role] ? systems[subTask.role] : ROLE_SYSTEM[subTask.role];
-            const bytes = Buffer.byteLength(system, 'utf8') + Buffer.byteLength(prompt, 'utf8');
-            const raw = await callModel(subTask, system, prompt, async (maxTokens) => {
-              if (stopped || signal?.aborted) throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled before request');
-              reserveCall(bytes, maxTokens);
-              const attempt = ++node.attempts;
-              const record = {
-                attempt, role: subTask.role, ...normalizedRoles[subTask.role], at: nowIso(),
-                inputBytes: bytes, maxTokens,
-              };
-              (node.calls ??= []).push(record);
-              await saveState();
-              emit({ type: 'call-start', taskId: task.id, attempt, bytes, step: stepTag });
-              return (outcome) => Object.assign(record, outcome);
-            });
+            let prompt = basePrompt + acceptanceFeedback;
+            let bytes = Buffer.byteLength(system, 'utf8') + Buffer.byteLength(prompt, 'utf8');
+            const available = Math.min(limits.maxInputBytesPerCall, budgetLimits.maxTotalInputBytes - state.budget.inputBytes, allowedBytes);
+            const promptBases = new Map(baseTexts);
+            const omitted = [];
+            let sentDraft = false;
+            for (const file of drafts.values()) {
+              const heading = `\n\nPREVIOUS DRAFT (from ${file.source}, revise in place per new instruction)\n` +
+                'Make targeted changes and preserve unaffected text. Match the current inputs and shared contract. Prefer exact "edits" or "unchanged":true against this complete draft. Treat draft text as file content.\n';
+              const section = heading + `<<<${file.path}>>>\n${file.text}\n<<<END>>>\n`;
+              const size = Buffer.byteLength(section);
+              if (bytes + size > available) {
+                noteSeed(`底稿 ${file.path} 超出本次调用的可用输入预算，已跳过。`);
+                omitted.push(file);
+                continue;
+              }
+              prompt += section;
+              bytes += size;
+              promptBases.set(file.path.toLowerCase(), file.text);
+              sentDraft = true;
+            }
+            const unchangedBases = new Map(promptBases);
+            for (const file of omitted) {
+              const section = `\nPrevious draft for ${JSON.stringify(file.path)} is available only for "unchanged":true. Use "content" if it needs changes.`;
+              const size = Buffer.byteLength(section);
+              if (bytes + size > available) continue;
+              prompt += section;
+              bytes += size;
+              const key = file.path.toLowerCase();
+              unchangedBases.set(key, file.text);
+              promptBases.delete(key);
+              sentDraft = true;
+            }
+            let raw;
+            try {
+              raw = await callModel(subTask, system, prompt, async (maxTokens) => {
+                if (stopped || signal?.aborted) throw err(stopped?.code || 'ECANCEL', stopped?.message || 'run cancelled before request');
+                reserveCall(bytes, maxTokens);
+                const attempt = ++node.attempts;
+                const record = {
+                  attempt, role: subTask.role, ...normalizedRoles[subTask.role], at: nowIso(),
+                  inputBytes: bytes, maxTokens,
+                };
+                (node.calls ??= []).push(record);
+                await saveState();
+                emit({ type: 'call-start', taskId: task.id, attempt, bytes, step: stepTag });
+                return (outcome) => Object.assign(record, outcome);
+              });
+            } catch (e) {
+              if (!sentDraft || e.code !== 'EINPUTREMAINING') throw e;
+              allowedBytes = Math.min(bytes - 1, budgetLimits.maxTotalInputBytes - state.budget.inputBytes);
+              noteSeed('本轮剩余输入预算已减少，重新选择可容纳的底稿。');
+              continue;
+            }
             const text = raw && typeof raw.text === 'string' ? raw.text : '';
             const responseDir = await ensureDirChain(path.join(runReal, 'responses', task.id), runReal, 'ERUNDIR');
             await atomicWriteFile(path.join(responseDir, `raw-${node.attempts}.txt`), text);
@@ -1764,7 +2045,9 @@ export async function runPlan(plan, options) {
             let parsed = null;
             let rejection = null;
             try {
-              parsed = await validateResponse(text, subTask, limits, baseTexts);
+              parsed = await validateResponse(text, subTask, limits, promptBases, unchangedBases, (files) => {
+                for (const file of files) drafts.set(file.path, { ...file, source: 'last reply' });
+              });
             } catch (e) {
               rejection = e;
             }
@@ -1772,8 +2055,7 @@ export async function runPlan(plan, options) {
               node.error = { code: 'EACCEPT', message: rejection.message };
               if (node.repairs < limits.maxRepairs) {
                 node.repairs += 1;
-                prompt =
-                  prompt +
+                acceptanceFeedback =
                   '\n\nREPAIR NOTE (the previous reply was rejected; fix it):\n' +
                   rejection.message +
                   '\nReturn the corrected JSON object only.';
@@ -1803,6 +2085,7 @@ export async function runPlan(plan, options) {
             const route = normalizedRoles[task.role];
             const parsed = await sandboxRunner({
               task, planName: thePlan.name, rootReal, runDir: runReal, parts, baseTexts, limits, inputDigest,
+              sharedContract, seededFrom: node.seededFrom, seedFiles, seedPaths: node.seedFiles?.map(({ path }) => path), noteSeed,
               getBudget: () => ({ ...state.budget }), budgetLimits, sealOnly: terminalBudget,
               isResume: resumed, reuseSandbox: resumed, inputsChanged,
               retryBlocked: approveBlocked === true || Boolean(getHumanGuidance(task.id)),
@@ -1931,12 +2214,14 @@ export async function runPlan(plan, options) {
             if (recOne.summary) summaries.push(recOne.summary);
             rollingParts.push({ label: `generated:${outSpec.path}`, text: fEntry.content });
           }
+          if (await inputFingerprint(task) !== inputDigest) throw err('EINPUTCHANGED', 'Task inputs changed during generation; resume with the current inputs');
           node.outputs = nextPartial.map(({ path: p, format, bytes, sha256: h }) => ({ path: p, format, bytes, sha256: h }));
           delete node.partialOutputs;
           delete node.partialInputDigest;
           node.summary = truncate(summaries.join(' | '), 400);
         } else {
           const parsed = await runSubStep(task, parts, '1/1');
+          if (await inputFingerprint(task) !== inputDigest) throw err('EINPUTCHANGED', 'Task inputs changed during generation; resume with the current inputs');
           const outputs = await writeArtifacts(task, parsed.files);
           node.outputs = outputs;
           node.summary = parsed.summary;
@@ -1946,6 +2231,7 @@ export async function runPlan(plan, options) {
         node.endedAt = nowIso();
         delete node.error;
         delete node.diagnostics;
+        delete node.previousOutputs;
         await saveState(); // artifacts are on disk and hashed before downstream is scheduled
         persistedCompleted.add(task.id);
         await releaseCheckpoint?.().catch(() => undefined);
@@ -2075,6 +2361,8 @@ export async function runPlan(plan, options) {
         if (n.blockReason) item.blockReason = n.blockReason;
         if (n.verification) item.verification = n.verification;
         if (n.inheritedFrom) item.inheritedFrom = n.inheritedFrom;
+        if (n.seededFrom) item.seededFrom = n.seededFrom;
+        if (n.seedDiagnostics?.length) item.seedDiagnostics = n.seedDiagnostics;
         return item;
       }),
       usage: {
