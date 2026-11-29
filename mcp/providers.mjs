@@ -67,7 +67,7 @@ export const WORKER_SYSTEM = Object.freeze({
 export const REVIEW_OUTPUT_SCHEMA = Object.freeze({
   type: 'object',
   additionalProperties: false,
-  required: ['verdict', 'summary', 'blocking_issues', 'non_blocking', 'evidence'],
+  required: ['verdict', 'summary', 'blocking_issues', 'minor_patches', 'non_blocking', 'evidence'],
   properties: {
     verdict: { type: 'string', enum: ['PASS', 'BLOCK'] },
     summary: { type: 'string' },
@@ -84,6 +84,34 @@ export const REVIEW_OUTPUT_SCHEMA = Object.freeze({
           fix: { type: 'string' },
           taskIds: { type: 'array', items: { type: 'string' } },
           kind: { type: 'string', enum: ['logic', 'contract', 'format', 'redline', 'test', 'plan', 'other'] },
+        },
+      },
+    },
+    minor_patches: {
+      type: 'array',
+      maxItems: 3,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['taskId', 'path', 'reason', 'edits'],
+        properties: {
+          taskId: { type: 'string' },
+          path: { type: 'string' },
+          reason: { type: 'string' },
+          edits: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 6,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['old_text', 'new_text'],
+              properties: {
+                old_text: { type: 'string' },
+                new_text: { type: 'string' },
+              },
+            },
+          },
         },
       },
     },

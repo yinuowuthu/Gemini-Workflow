@@ -5780,3 +5780,252 @@ test('an explicit repair restarts non-sandbox code steps instead of accepting a 
   assert.deepEqual(steps, [1, 2, 1, 2, 3]);
   assert.equal(await fs.readFile(path.join(runDir, 'tasks/code/step-1.txt'), 'utf8'), 'fixed output');
 });
+
+test('review minor_patches apply atomically, refresh hashes, and unlock formation_apply', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const fetchImpl = async () => ({
+    ok: true, status: 200,
+    text: async () => JSON.stringify({
+      choices: [{ message: { content: JSON.stringify({
+        summary: 'draft written',
+        files: [{ path: 'paper.tex', content: '\\section{Intro}\nWe evaluate Method A on Dataset X.\n' }],
+      }) } }],
+    }),
+  });
+  const codexImpl = async () => ({
+    text: JSON.stringify({
+      verdict: 'PASS',
+      summary: 'Only one localized wording fix needed; applied via minor_patches.',
+      blocking_issues: [],
+      minor_patches: [{
+        taskId: 'draft',
+        path: 'paper.tex',
+        reason: 'Align dataset name with plan.',
+        edits: [{ old_text: 'Dataset X', new_text: 'Dataset Y' }],
+      }],
+      non_blocking: [],
+      evidence: ['checked tasks/draft/paper.tex'],
+    }),
+  });
+  const svc = createFormationService({ env: testEnv(ws), fetchImpl, codexImpl });
+  const locked = await svc.planLock({
+    workspaceRoot: ws,
+    userGoal: 'Produce paper.tex',
+    plan: {
+      version: 1, name: '小补丁直通测试',
+      tasks: [{ id: 'draft', role: 'write', instruction: 'Write paper.tex', outputs: [{ path: 'paper.tex', format: 'text' }] }],
+    },
+    allowedApplyTargets: ['paper.tex'],
+  });
+  assert.equal((await svc.executeRun({ workspaceRoot: ws, runId: locked.runId, isResume: false })).ok, true);
+  const rev = await svc.reviewRun({ workspaceRoot: ws, runId: locked.runId });
+  assert.equal(rev.ok, true);
+  assert.equal(rev.stage, 'REVIEW_PASSED');
+  assert.equal(rev.applied_minor_patches.length, 1);
+  assert.equal(rev.applied_minor_patches[0].taskId, 'draft');
+  const updated = await fs.readFile(path.join(locked.runDir, 'tasks/draft/paper.tex'), 'utf8');
+  assert.match(updated, /Dataset Y/);
+  const applied = await svc.applyOutputs({
+    workspaceRoot: ws, runId: locked.runId, dryRun: false,
+    mappings: [{ taskId: 'draft', outputPath: 'paper.tex', targetPath: 'paper.tex' }],
+  });
+  assert.equal(applied.ok, true);
+  assert.match(await fs.readFile(path.join(ws, 'paper.tex'), 'utf8'), /Dataset Y/);
+});
+
+test('review minor_patches roll back atomically to BLOCK on validation failure or requireTest tasks', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const fetchImpl = async () => ({
+    ok: true, status: 200,
+    text: async () => JSON.stringify({
+      choices: [{ message: { content: JSON.stringify({
+        summary: 'draft written',
+        files: [{ path: 'paper.tex', content: '\\caption{Accuracy is 71.2\\% on test.}\n' }],
+      }) } }],
+    }),
+  });
+  let badPatch = {
+    taskId: 'draft',
+    path: 'paper.tex',
+    reason: 'Break percent escaping',
+    edits: [{ old_text: '71.2\\%', new_text: '71.2%' }],
+  };
+  const codexImpl = async () => ({
+    text: JSON.stringify({
+      verdict: 'PASS',
+      summary: 'Attempt minor patch',
+      blocking_issues: [],
+      minor_patches: [badPatch],
+      non_blocking: [],
+      evidence: [],
+    }),
+  });
+  const svc = createFormationService({ env: testEnv(ws), fetchImpl, codexImpl });
+  const locked = await svc.planLock({
+    workspaceRoot: ws,
+    userGoal: 'Produce paper.tex',
+    plan: {
+      version: 1, name: '小补丁回滚测试',
+      tasks: [{ id: 'draft', role: 'write', instruction: 'Write paper.tex', outputs: [{ path: 'paper.tex', format: 'text' }] }],
+    },
+  });
+  assert.equal((await svc.executeRun({ workspaceRoot: ws, runId: locked.runId, isResume: false })).ok, true);
+  const rev = await svc.reviewRun({ workspaceRoot: ws, runId: locked.runId });
+  assert.equal(rev.ok, false);
+  assert.equal(rev.stage, 'REVIEW_BLOCKED');
+  assert.equal(rev.verdict, 'BLOCK');
+  assert.equal(rev.blocking_issues.length, 1);
+  // Original file must remain completely untouched
+  assert.equal(await fs.readFile(path.join(locked.runDir, 'tasks/draft/paper.tex'), 'utf8'), '\\caption{Accuracy is 71.2\\% on test.}\n');
+
+  // Also verify unmatched old_text rolls back cleanly
+  badPatch = {
+    taskId: 'draft',
+    path: 'paper.tex',
+    reason: 'Non-existent text',
+    edits: [{ old_text: 'DOES NOT EXIST', new_text: 'NEW' }],
+  };
+  const rev2 = await svc.reviewRun({ workspaceRoot: ws, runId: locked.runId });
+  assert.equal(rev2.stage, 'REVIEW_BLOCKED');
+  assert.equal(await fs.readFile(path.join(locked.runDir, 'tasks/draft/paper.tex'), 'utf8'), '\\caption{Accuracy is 71.2\\% on test.}\n');
+
+  // Verify upstream output consumed by a downstream task is rejected by minor_patches
+  await svc.closeRun({ workspaceRoot: ws, runId: locked.runId, reason: 'reset for chain test' });
+  let step = 0;
+  const svcChain = createFormationService({
+    env: testEnv(ws),
+    fetchImpl: async () => {
+      step += 1;
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({
+            summary: 'ok',
+            files: [step === 1 ? { path: 'a.txt', content: 'upstream v1' } : { path: 'b.txt', content: 'downstream v1' }],
+          }) } }],
+        }),
+      };
+    },
+    codexImpl: async () => ({
+      text: JSON.stringify({
+        verdict: 'PASS',
+        summary: 'Try patching upstream a.txt',
+        blocking_issues: [],
+        minor_patches: [{ taskId: 'up', path: 'a.txt', reason: 'tweak upstream', edits: [{ old_text: 'v1', new_text: 'v2' }] }],
+        non_blocking: [],
+        evidence: [],
+      }),
+    }),
+  });
+  const chainLock = await svcChain.planLock({
+    workspaceRoot: ws,
+    userGoal: 'Chain test',
+    plan: {
+      version: 1, name: '上游补丁拦截测试',
+      sharedContract: 'up outputs a.txt, down consumes a.txt',
+      tasks: [
+        { id: 'up', role: 'write', instruction: 'Write a.txt', outputs: [{ path: 'a.txt', format: 'text' }] },
+        { id: 'down', role: 'write', dependsOn: ['up'], inputs: [{ from: 'task', task: 'up', path: 'a.txt' }], instruction: 'Write b.txt', outputs: [{ path: 'b.txt', format: 'text' }] },
+      ],
+    },
+  });
+  assert.equal((await svcChain.executeRun({ workspaceRoot: ws, runId: chainLock.runId, isResume: false })).ok, true);
+  const chainRev = await svcChain.reviewRun({ workspaceRoot: ws, runId: chainLock.runId });
+  assert.equal(chainRev.stage, 'REVIEW_BLOCKED');
+  assert.match(chainRev.summary, /下游节点/);
+  assert.equal(await fs.readFile(path.join(chainLock.runDir, 'tasks/up/a.txt'), 'utf8'), 'upstream v1');
+});
+
+test('re-review anchors on PREVIOUS_REVIEW.md and useStrongModelForRepair escalates single-turn repair to review model', async (t) => {
+  const ws = await mkWorkspace();
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  let apiCalls = 0;
+  const fetchImpl = async () => {
+    apiCalls += 1;
+    return {
+      ok: true, status: 200,
+      text: async () => JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({
+          summary: 'initial draft',
+          files: [{ path: 'notes.md', content: 'Initial math derivation v1.' }],
+        }) } }],
+      }),
+    };
+  };
+  let reviewCalls = 0;
+  let strongRepairCalls = 0;
+  let sawPrevReviewFile = false;
+  const codexImpl = async ({ prompt, cwd, outputSchema }) => {
+    if (!outputSchema) {
+      strongRepairCalls += 1;
+      assert.match(prompt, /PREVIOUS DRAFT[\s\S]*Initial math derivation v1/);
+      return {
+        text: JSON.stringify({
+          summary: 'fixed by strong model',
+          files: [{ path: 'notes.md', content: 'Verified math derivation v2.' }],
+        }),
+      };
+    }
+    reviewCalls += 1;
+    if (reviewCalls === 1) {
+      return {
+        text: JSON.stringify({
+          verdict: 'BLOCK',
+          summary: 'Math derivation needs tightening.',
+          blocking_issues: [{
+            location: 'tasks/draft/notes.md:1',
+            issue: 'Derivation is incomplete.',
+            impact: 'Reader cannot verify proof.',
+            fix: 'Complete derivation in notes.md.',
+            taskIds: ['draft'],
+            kind: 'logic',
+          }],
+          minor_patches: [],
+          non_blocking: [],
+          evidence: ['checked tasks/draft/notes.md'],
+        }),
+      };
+    }
+    const prevContent = await fs.readFile(path.join(cwd, 'PREVIOUS_REVIEW.md'), 'utf8');
+    sawPrevReviewFile = prevContent.includes('Derivation is incomplete.') && prevContent.includes('已变更=[draft]');
+    assert.match(prompt, /复审防漂移纪律/);
+    return {
+      text: JSON.stringify({
+        verdict: 'PASS',
+        summary: 'All prior blocking issues resolved.',
+        blocking_issues: [],
+        minor_patches: [],
+        non_blocking: [],
+        evidence: ['verified tasks/draft/notes.md'],
+      }),
+    };
+  };
+  const svc = createFormationService({ env: testEnv(ws), fetchImpl, codexImpl });
+  const locked = await svc.planLock({
+    workspaceRoot: ws,
+    userGoal: 'Write math notes',
+    plan: {
+      version: 1, name: '强模型修订与复审锚定测试',
+      tasks: [{ id: 'draft', role: 'write', instruction: 'Write notes.md', outputs: [{ path: 'notes.md', format: 'text' }] }],
+    },
+  });
+  assert.equal((await svc.executeRun({ workspaceRoot: ws, runId: locked.runId, isResume: false })).ok, true);
+  assert.equal(apiCalls, 1);
+  assert.equal((await svc.reviewRun({ workspaceRoot: ws, runId: locked.runId })).stage, 'REVIEW_BLOCKED');
+
+  const dash = await svc.getDashboardView({ workspaceRoot: ws, runId: locked.runId });
+  assert.equal(dash.run.strongRepairModel, 'gpt-6.2-sol');
+
+  const repaired = await svc.executeRun({
+    workspaceRoot: ws, runId: locked.runId, isResume: true,
+    autoRoute: true, autoReview: true, useStrongModelForRepair: true,
+  });
+  assert.equal(repaired.ok, true);
+  assert.equal(repaired.review.verdict, 'PASS');
+  assert.equal(strongRepairCalls, 1);
+  assert.equal(apiCalls, 1); // Did NOT call Paratera Flash during escalated repair!
+  assert.equal(sawPrevReviewFile, true);
+  assert.equal(await fs.readFile(path.join(locked.runDir, 'tasks/draft/notes.md'), 'utf8'), 'Verified math derivation v2.');
+});

@@ -173,6 +173,7 @@ let state = {
   dashFingerprint: '',
   dashReviewEffort: '',
   dashReviewImages: null,
+  dashStrongRepair: false,
   dashManualRepair: false,
   dashRepairKey: '',
   dashRepairChecked: Object.create(null),
@@ -368,6 +369,7 @@ async function refreshDashboard(silent = false) {
       state.dashResumeConfirmed = false;
       state.dashReviewImages = null;
       state.dashReviewEffort = '';
+      state.dashStrongRepair = false;
     } else if (state.dashResumeConfirmed && (state.dashRun?.stage !== data.run?.stage ||
         JSON.stringify(resumeRiskNodes(state.dashRun)) !== JSON.stringify(resumeRiskNodes(data.run)))) {
       state.dashResumeConfirmed = false;
@@ -459,7 +461,10 @@ async function runIntervention(action) {
       args.autoRoute = true;
       args.autoReview = true;
       args.maxAutoRounds = 2;
-      okMsg = '自动修复并复审闭环已在后台启动（最多 2 轮），看板将自动更新进度。';
+      if (state.dashStrongRepair && run.strongRepairModel) args.useStrongModelForRepair = true;
+      okMsg = args.useStrongModelForRepair
+        ? `自动修复并复审闭环已在后台启动（单轮节点由 ${run.strongRepairModel} 定点修订，最多 2 轮），看板将自动更新进度。`
+        : '自动修复并复审闭环已在后台启动（最多 2 轮），看板将自动更新进度。';
     } else if (action === 'repair') {
       const repairTasks = (run.nodes || [])
         .filter((n) => state.dashRepairChecked[n.id])
@@ -472,7 +477,10 @@ async function runIntervention(action) {
       toolName = 'formation_resume';
       args.repairTasks = repairTasks;
       args.async = true;
-      okMsg = `局部修复重跑已在后台启动（${repairTasks.map((t) => t.id).join(', ')}），看板将自动实时更新。`;
+      if (state.dashStrongRepair && run.strongRepairModel) args.useStrongModelForRepair = true;
+      okMsg = args.useStrongModelForRepair
+        ? `局部修复重跑已在后台启动（${repairTasks.map((t) => t.id).join(', ')}；单轮节点由 ${run.strongRepairModel} 定点修订），看板将自动实时更新。`
+        : `局部修复重跑已在后台启动（${repairTasks.map((t) => t.id).join(', ')}），看板将自动实时更新。`;
     } else if (action === 'review') {
       toolName = 'formation_review';
       args.async = true;
@@ -1032,7 +1040,10 @@ function renderDashboardHtml() {
         ${['low', 'medium', 'high', 'xhigh', 'max'].map((e) => `<option value="${e}" ${state.dashReviewEffort === e ? 'selected' : ''}>审查深度: ${e}</option>`).join('')}
       </select>
     `);
-    reviewAttachmentsHtml = `<label class="field" style="margin-top:12px">
+    const strongRepairToggleHtml = (canRepair || canManualRepair) && run.strongRepairModel
+      ? `<label class="check-row" style="margin:8px 0 0"><input type="checkbox" id="dash-strong-repair" ${state.dashStrongRepair ? 'checked' : ''} /><span>用强模型（<code>${esc(run.strongRepairModel)}</code>）定点修订单轮节点（<code>write</code>/<code>research</code>/<code>figure</code>），沙箱代码节点保持原渠道</span></label>`
+      : '';
+    reviewAttachmentsHtml = `${strongRepairToggleHtml}<label class="field" style="margin-top:12px">
       <span class="field-label">审查附图（Codex CLI，每行一个工作区相对路径）</span>
       <textarea id="dash-review-images" rows="2" placeholder="_work/preview/figure.png">${esc(state.dashReviewImages ?? (run.reviewImages || []).join('\n'))}</textarea>
     </label>`;
@@ -1274,6 +1285,14 @@ function renderDashboardHtml() {
     const truncHtml = Array.isArray(rev.truncated) && rev.truncated.length
       ? `<div class="callout callout-err">${icon('alert')}<span>审查截断告警：${esc(rev.truncated.join('；'))}</span></div>`
       : '';
+    const minorPatchesHtml = Array.isArray(rev.applied_minor_patches) && rev.applied_minor_patches.length
+      ? `<div class="callout callout-ok" style="flex-direction:column;align-items:flex-start;gap:4px">
+          <div>${icon('checkCircle')}<strong>审查小补丁已由宿主自动应用并复检通过（${rev.applied_minor_patches.length} 份文件）</strong></div>
+          <ul class="meta-text" style="margin:2px 0;padding-left:20px">${rev.applied_minor_patches.map((p) =>
+            `<li><code>${esc(p.taskId)}/${esc(p.path)}</code> · ${esc(p.editCount || 1)} 处替换${p.reason ? ` · ${esc(p.reason)}` : ''}</li>`
+          ).join('')}</ul>
+        </div>`
+      : '';
     reviewHtml = `
       <section class="sec">
         <div class="sec-head">
@@ -1289,6 +1308,7 @@ function renderDashboardHtml() {
           </div>
           <div class="review-summary">${esc(rev.summary || '')}</div>
           ${truncHtml}
+          ${minorPatchesHtml}
           ${blockingHtml}
         </div>
       </section>
@@ -2017,6 +2037,9 @@ function render() {
   document.getElementById('dash-resume-confirm')?.addEventListener('change', (e) => {
     state.dashResumeConfirmed = e.target.checked;
     syncResumeButton();
+  });
+  document.getElementById('dash-strong-repair')?.addEventListener('change', (e) => {
+    state.dashStrongRepair = e.target.checked;
   });
   root.querySelectorAll('[data-dash-act]').forEach((btn) => {
     btn.addEventListener('click', () => runIntervention(btn.dataset.dashAct));

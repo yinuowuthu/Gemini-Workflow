@@ -1877,6 +1877,7 @@ export async function runPlan(plan, options) {
           if (!providerTracksRequests) await beforeRequest(maxTokens);
           controller.signal.throwIfAborted();
           return generate({
+            taskId: task.id,
             role: task.role,
             provider: normalizedRoles[task.role].provider,
             model: normalizedRoles[task.role].model,
